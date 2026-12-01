@@ -1,0 +1,12 @@
+[package]
+name = "brev-embed"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "brev"
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+brev-core = { path = "../brev-core" }

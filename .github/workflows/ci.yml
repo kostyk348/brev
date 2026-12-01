@@ -23,6 +23,11 @@ jobs:
       - name: VM diff (bytecode must not change meaning)
         if: runner.os == 'Linux'
         run: python3 tests/vm_diff.py
+      - name: Embedding ABI from C
+        if: runner.os == 'Linux'
+        run: |
+          cc -O2 -o /tmp/embed examples/embed.c -Ltarget/release -lbrev
+          LD_LIBRARY_PATH=target/release /tmp/embed
       - name: Smoke - factorial
         run: cargo run --release --quiet -- run examples/fact.brev
       - name: Smoke - pipeline

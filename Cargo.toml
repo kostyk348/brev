@@ -1,9 +1,10 @@
 [workspace]
-members = ["crates/brev-core", "crates/brev-cli"]
+members = [
+    "crates/brev-embed","crates/brev-core", "crates/brev-cli"]
 resolver = "2"
 
 [workspace.package]
-version = "0.18.0"
+version = "0.19.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/kostyk348/brev"

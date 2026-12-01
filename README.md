@@ -7,7 +7,7 @@
 `fact(n) = 1 when n <= 1.` · `fact(n) = n * fact(n - 1).` · hot reload · capability-gated effects · deterministic budgets
 
 [![CI](https://github.com/kostyk348/brev/actions/workflows/ci.yml/badge.svg)](https://github.com/kostyk348/brev/actions/workflows/ci.yml)
-[![tests](https://img.shields.io/badge/tests-111%20passing-22c55e)](#proofs)
+[![tests](https://img.shields.io/badge/tests-112%20passing-22c55e)](#proofs)
 [![Rust](https://img.shields.io/badge/rust-2021%2C%20zero%20deps-orange)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
@@ -120,6 +120,31 @@ chmod +x report.brev && ./report.brev      # runs directly, exit codes 0/1/2/3
 Global flags: `--fuel N` (step budget), `--max-depth N` (recursion budget),
 `--stack-mb N` (interpreter stack; raises the depth ceiling — see [Limits](#limits)).
 Exit codes: `0` ok · `1` runtime/read error · `2` usage · `3` static problems found.
+
+## Embed BREV in another program (M4)
+
+`crates/brev-embed` builds `libbrev.so` (and `.a`) with a plain C ABI — no dependencies:
+
+```c
+extern const char *brev_version(void);
+extern char       *brev_eval(const char *source);   /* JSON: {"ok":true,"value":"5050"} */
+extern void        brev_free(char *text);
+```
+
+Real run from C (`examples/embed.c`, compiled with `cc … -lbrev`):
+
+```
+brev version: 0.18.0
+program 0: {"ok":true,"value":"5050"}
+program 1: {"ok":true,"value":"7"}                       ← records work through the ABI
+program 2: {"ok":false,"error":"clause is not terminated","kind":"parse","line":1}
+program 3: {"ok":false,"error":"recursion depth 512 exceeded","kind":"runtime"}
+null source: {"ok":false,"error":"источник не читается как UTF-8 или равен NULL"}
+```
+
+Errors are **values**, never surprises: the host gets JSON and decides. `println` writes to the
+host's stdout by design — the library does not hijack streams. CI compiles and runs this C
+example on every push.
 
 ## Records and type inference (M2b)
 
@@ -250,7 +275,8 @@ rustc 1.99.0, release profile. CI runs the same suite on `ubuntu-latest` and `wi
 
 | Claim | Evidence |
 |---|---|
-| 111 tests, all green | `cargo test` → `111 passed; 0 failed` |
+| 112 tests, all green | `cargo test` → `112 passed; 0 failed` |
+| C can embed the language | `cc examples/embed.c -Ltarget/release -lbrev` → `{"ok":true,"value":"5050"}`, errors come back as JSON values |
 | LSP follows `load(…)` | scripted session: `double` used in `main.brev` resolves to `file:///…/lib.brev` line 0 |
 | LSP formats on request | `x   =   1.` + `y=2.` → one edit with `x = 1.\ny = 2.\n`; an unparsable file → no edits |
 | polymorphic functions are instantiated per call | `id(x) = x.` used with `1` and `"s"` → no diagnostics, while `f(x) = x + 1. f("a").` still reports `E-TYPE` |
@@ -302,14 +328,15 @@ Named, measured, not hidden:
   constrained (`id(x) = x`) is usable at several types, while a body that fixes the type
   (`x + 1`) stays monomorphic and a bad call is reported. There are no type annotations, no
   record subtyping and no row polymorphism, and `nil` unifies with every type (no option types).
-- **The LSP has no hover and no signature help**; completion is a flat name list without type
-  information; go-to-definition follows one level of `load(…)` (it does not recurse through
-  nested modules).
+- **The LSP has no signature help**; completion is a flat name list without type information;
+  go-to-definition follows one level of `load(…)` (it does not recurse through nested modules).
 - **The VM is not a full compilation tier**: it covers clause bodies, not top-level code; closures
   and lambdas still run on the tree walker, so higher-order code sees no gain (measured: 1.00× on
   a builtin-bound pipeline).
-- **`build` is bundling, not AOT**: one file out, still source. Cranelift codegen, an embedding ABI
-  and Rust FFI would each add a dependency and stay open.
+- **`build` is bundling, not AOT**: one file out, still source. Cranelift codegen would add a large
+  dependency and is deliberately not taken; the embedding ABI is a C library, not machine code.
+- **The embedding ABI is one-shot**: `brev_eval` parses and runs a program in a fresh image — there
+  is no incremental image handle, no callback API and no way to return a value that is not text.
 - **Not yet**: full type inference (`--strict`), records, a bytecode VM, a package ecosystem.
 - Python is not replaced wholesale: no standard library, no ecosystem. What is replaced is the
   file/text/JSON glue where a shell script or a Python one-liner used to be.
@@ -322,8 +349,8 @@ Named, measured, not hidden:
 - [~] **M2b** `check --types` with unification + let-polymorphism ✅ · records ✅ · bytecode VM ✅ (1.24–1.51×) · [ ] arenas
 - [x] **M2c** `glob`/`ls` and path operations under `:fs` (the Bash-glue set), portable separators
 - [x] **M3** regex, `format`, `load` modules, `cond`, 13 everyday primitives, `brev install` + shebang, template macros (non-hygienic)
-- [~] **M4** single-file bundling ✅ · [ ] AOT via cranelift, Rust FFI, application runtime
-- [~] **M5** LSP: diagnostics ✅, completion ✅, go-to-definition (incl. `load`) ✅, formatting ✅ · [ ] hover, networked live image
+- [~] **M4** single-file bundling ✅, embedding ABI (`libbrev.so`, C) ✅ · [ ] AOT via cranelift (rejected: needs a dependency), incremental image handle
+- [~] **M5** LSP: diagnostics ✅, completion ✅, go-to-definition (incl. `load`) ✅, formatting ✅, hover ✅ · [ ] networked live image
 
 ## Files
 

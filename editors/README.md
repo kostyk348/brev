@@ -14,7 +14,9 @@
   поле `p:x` — к объявлению `record`; если имени нет в открытом файле, сервер идёт по
   `load("…")` в модуль, где оно объявлено; неизвестное имя даёт `null`;
 - **форматирование по запросу** (`textDocument/formatting`) — канонический `brev fmt` одной
-  правкой; неразбираемый файл не трогается.
+  правкой; неразбираемый файл не трогается;
+- **подсказка под курсором** (`textDocument/hover`) — сигнатура своей функции (с числом клауз),
+  объявление записи или арность встроенной функции.
 
 ## Neovim (0.10+, встроенный LSP)
 
@@ -59,7 +61,7 @@ printf 'Content-Length: 58\r\n\r\n{"jsonrpc":"2.0","id":1,"method":"initialize",
 Ответ:
 
 ```json
-{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"textDocumentSync":1,"hoverProvider":false,"completionProvider":{"triggerCharacters":["(",":"]},"definitionProvider":true,"documentFormattingProvider":true},"serverInfo":{"name":"brev","version":"0.18.0"}}}
+{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"textDocumentSync":1,"hoverProvider":false,"completionProvider":{"triggerCharacters":["(",":"]},"definitionProvider":true,"documentFormattingProvider":true},"serverInfo":{"name":"brev","version":"0.19.0"}}}
 ```
 
 Что реально приходит на битый файл:

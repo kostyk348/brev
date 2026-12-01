@@ -54,7 +54,7 @@ impl Server {
                 self.initialized = true;
                 vec![result_response(
                     &id,
-                    &format!(r#"{{"capabilities":{{"textDocumentSync":1,"hoverProvider":false,"completionProvider":{{"triggerCharacters":["(",":"]}},"definitionProvider":true,"documentFormattingProvider":true}},"serverInfo":{{"name":"brev","version":"{}"}}}}"#, env!("CARGO_PKG_VERSION")),
+                    &format!(r#"{{"capabilities":{{"textDocumentSync":1,"hoverProvider":true,"completionProvider":{{"triggerCharacters":["(",":"]}},"definitionProvider":true,"documentFormattingProvider":true}},"serverInfo":{{"name":"brev","version":"{}"}}}}"#, env!("CARGO_PKG_VERSION")),
                 )]
             }
             "initialized" => vec![],
@@ -69,6 +69,28 @@ impl Server {
                 let uri = uri_of(&message).unwrap_or_default();
                 let text = self.documents.get(&uri).cloned().unwrap_or_default();
                 vec![result_response(&id, &completion_json(&text))]
+            }
+            "textDocument/hover" => {
+                let uri = uri_of(&message).unwrap_or_default();
+                let text = self.documents.get(&uri).cloned().unwrap_or_default();
+                let params = key(&message, "params").unwrap_or(Val::Nil);
+                let position = key(&params, "position");
+                let line = position
+                    .clone()
+                    .and_then(|p| key(&p, "line"))
+                    .and_then(|v| match v {
+                        Val::Int(n) => Some(n as usize),
+                        _ => None,
+                    })
+                    .unwrap_or(0);
+                let character = position
+                    .and_then(|p| key(&p, "character"))
+                    .and_then(|v| match v {
+                        Val::Int(n) => Some(n as usize),
+                        _ => None,
+                    })
+                    .unwrap_or(0);
+                vec![result_response(&id, &hover_json(&text, line, character))]
             }
             "textDocument/formatting" => {
                 let uri = uri_of(&message).unwrap_or_default();
@@ -322,6 +344,61 @@ fn definition_json(uri: &str, text: &str, line: usize, character: usize) -> Stri
     }
 }
 
+/// Подсказка под курсором: сигнатура своей функции или арность встроенной.
+pub fn hover_text(text: &str, line: usize, character: usize) -> Option<String> {
+    let word = word_at(text, line, character)?;
+    if let Ok(program) = crate::parse::parse(text) {
+        for item in &program.items {
+            if let crate::parse::Item::Clause(c) = item {
+                if &*c.name == word {
+                    let params: Vec<String> = c.params.iter().map(|p| p.to_string()).collect();
+                    let tail = if c.variadic { " …" } else { "" };
+                    return Some(format!(
+                        "{}({}{}) — своя функция, {} клауз(ы) в файле",
+                        c.name,
+                        params.join(" "),
+                        tail,
+                        program
+                            .items
+                            .iter()
+                            .filter(|other| matches!(other, crate::parse::Item::Clause(o) if o.name == c.name))
+                            .count()
+                    ));
+                }
+            }
+            if let crate::parse::Item::Record { name, fields, .. } = item {
+                if &**name == word {
+                    let fields: Vec<String> = fields.iter().map(|f| f.to_string()).collect();
+                    return Some(format!("record {}({})", name, fields.join(" ")));
+                }
+            }
+            if let crate::parse::Item::Binding { name, .. } = item {
+                if &**name == word {
+                    return Some(format!("{name} — привязка (значение верхнего уровня)"));
+                }
+            }
+        }
+    }
+    if let Some(def) = crate::builtins::def(&word) {
+        let arity = match def.arity {
+            Some(count) => format!("{count} арг."),
+            None => "переменная арность".to_string(),
+        };
+        return Some(format!("{}() — встроенная, {}", def.name, arity));
+    }
+    None
+}
+
+fn hover_json(text: &str, line: usize, character: usize) -> String {
+    match hover_text(text, line, character) {
+        Some(contents) => format!(
+            r#"{{"contents":{{"kind":"markdown","value":{}}},"range":{{"start":{{"line":{line},"character":0}},"end":{{"line":{line},"character":{character}}}}}}}"#,
+            crate::json::print(&Val::string(&format!("```brev\n{contents}\n```")))
+        ),
+        None => "null".to_string(),
+    }
+}
+
 /// Форматирование всего документа: канонический вид `brev fmt` одним TextEdit.
 fn formatting_json(text: &str) -> String {
     let formatted = match crate::parse::parse(text) {
@@ -514,6 +591,25 @@ mod feature_tests {
     fn definition_is_null_for_unknown_names() {
         assert!(definition_at("x = 1.\n", 0, 0).is_some(), "объявление находится");
         assert!(definition_at("f(1).\n", 0, 1).is_none(), "неизвестное имя — null");
+    }
+
+    #[test]
+    fn hover_explains_a_function_a_record_and_a_builtin() {
+        let function = hover_text(SOURCE, 4, 10).expect("hover по fact");
+        assert!(function.contains("fact(n)"), "подсказка: {function}");
+        assert!(function.contains("2 клауз"), "нет числа клауз: {function}");
+
+        let record = hover_text(SOURCE, 4, 18).or_else(|| hover_text(SOURCE, 0, 9));
+        assert!(record.is_some(), "нет подсказки по записи");
+
+        // встроенная функция: арность из таблицы
+        let builtin = hover_text("x = upper(\"a\").\n", 0, 6).expect("hover по upper");
+        assert!(builtin.contains("встроенная"), "подсказка: {builtin}");
+        assert!(builtin.contains("1 арг"), "нет арности: {builtin}");
+
+        // неизвестное имя — без подсказки
+        assert!(hover_text("x = 1.\n", 0, 0).is_some(), "привязка объясняется");
+        assert!(hover_text("f(1 2 3).\n", 0, 0).is_none(), "неизвестное — null");
     }
 
     #[test]

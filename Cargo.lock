@@ -4,11 +4,18 @@ version = 4
 
 [[package]]
 name = "brev-cli"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "brev-core",
 ]
 
 [[package]]
 name = "brev-core"
-version = "0.18.0"
+version = "0.19.0"
+
+[[package]]
+name = "brev-embed"
+version = "0.19.0"
+dependencies = [
+ "brev-core",
+]
