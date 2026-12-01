@@ -7,7 +7,7 @@
 `fact(n) = 1 when n <= 1.` · `fact(n) = n * fact(n - 1).` · hot reload · capability-gated effects · deterministic budgets
 
 [![CI](https://github.com/kostyk348/brev/actions/workflows/ci.yml/badge.svg)](https://github.com/kostyk348/brev/actions/workflows/ci.yml)
-[![tests](https://img.shields.io/badge/tests-56%20passing-22c55e)](#proofs)
+[![tests](https://img.shields.io/badge/tests-74%20passing-22c55e)](#proofs)
 [![Rust](https://img.shields.io/badge/rust-2021%2C%20zero%20deps-orange)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
@@ -26,19 +26,21 @@ An LLM writes `f(a, b)` and `a + b * c` reliably. It loses **closing brackets**,
 |---|---|
 | a clause is one statement ended by `.` | the only closing symbol in the language; blank lines and indentation mean nothing |
 | argument lists close by **arity** | `area(2 3) + area(4 5)` needs no `)` at all |
-| `when` guards instead of `if/else` ladders | each branch is one patchable line |
+| `when` guards and `cond` instead of `if/else` ladders | each branch is one patchable line; only the taken branch is evaluated |
 | `\|` pipes with a value-last rule | `xs\|filter(even?)\|map(sq)` instead of nested calls |
 | `_` placeholder | `map(_ * 2)` — a closure in five tokens, no braces |
-| `--fuel`, `--max-depth`, `caps(...)` | an agent cannot hang the process or touch the disk uninvited |
+| `--fuel`, `--max-depth`, `--stack-mb`, `caps(...)` | an agent cannot hang the process or touch the disk uninvited |
 | `dict`, `json_parse`, `json_print`, `try` | glue scripts: JSON in, dict out, failures as values — zero dependencies |
+| `matches?`/`find`/`find_all`/`replace` | a regex engine in the language: log and `/proc` parsing without a second runtime |
+| `load("lib.brev")` | modules: a library of functions shared between scripts, cycle-safe |
 | `exec(...)` under `caps(:proc)` | run a real process and get `{code out err}`; shell access stays off unless granted |
 
-Same meaning, measured on this machine: **60 lexemes (s-expressions) → 43 lexemes (BREV), −28 %**.
+Same meaning, measured: **60 lexemes (s-expressions) → 43 lexemes (BREV), −28 %**.
 
 ## Syntax at a glance
 
 ```brev
-# brev — factorial: two clauses, one guard, no closing parens
+# factorial: two clauses, one guard, no closing parens
 fact(n) = 1 when n <= 1.
 fact(n) = n * fact(n - 1).
 println("6! =", fact(6)).
@@ -48,9 +50,13 @@ even?(x) = x % 2 = 0.
 nums = range(0 10).
 println("sum of squares of evens 0..9 =", nums|filter(even?)|map(sq)|reduce(add 0)).
 
+# cond: lazy branches, no ladder
+grade(score) = cond score >= 90 then "A" score >= 75 then "B" score >= 60 then "C" else "F".
+
+# modules and formatting
 caps(:fs).
-size(path) = len(read(path)).
-println("chars:", size("examples/caps.brev")).
+load("lib/stats.brev").
+println(format("mean = {}", mean(list(4 8 15 16 23 42)))).
 ```
 
 Full grammar and the eight disambiguation rules: **[docs/SYNTAX.md](docs/SYNTAX.md)**.
@@ -60,10 +66,20 @@ Module boundaries and limits: **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
 ## Install and run
 
 ```bash
-cargo build --release          # zero dependencies, ~704 KB binary
-./target/release/brev run examples/fact.brev
-./target/release/brev repl
-./target/release/brev watch examples/live.brev   # edit & save: the image reloads in place
+cargo build --release --offline   # zero dependencies, 947 320 bytes
+brev install                      # → ~/.local/bin/brev, chmod 755, PATH hint
+```
+
+`brev install` turns the language into a real scripting one:
+
+```brev
+#!/usr/bin/env -S brev run
+caps(:fs).
+println("logs:", len(glob("/var/log/*.log"))).
+```
+
+```bash
+chmod +x report.brev && ./report.brev      # runs directly, exit codes 0/1/2/3
 ```
 
 | Command | What it does |
@@ -73,98 +89,106 @@ cargo build --release          # zero dependencies, ~704 KB binary
 | `brev repl` | live image; a blank line submits a pasted multi-clause group |
 | `brev watch <file>` | hot reload on save, image and state kept |
 | `brev fmt <file> [--write\|--check]` | canonical form; idempotent, `--check` exits 3 when a file is not canonical |
-| `brev dump <file> [--out img]` | the live image back to source: clauses and data bindings, sorted |
+| `brev dump <file> [--out img]` | definitions and data bindings back to source, sorted |
 | `brev check <file> [--json] [--fix]` | static diagnostics; `--fix` adds the missing `caps(...)` declaration |
 | `brev tokens <file...>` | token budget: chars, lines, lexemes, approximate subwords |
+| `brev install [--dir D]` | copy the binary to `~/.local/bin` (or `D`) for shebang scripts |
 | `brev caps` | list capabilities |
 
+Global flags: `--fuel N` (step budget), `--max-depth N` (recursion budget),
+`--stack-mb N` (interpreter stack; raises the depth ceiling — see [Limits](#limits)).
 Exit codes: `0` ok · `1` runtime/read error · `2` usage · `3` static problems found.
+
+## Used for real work
+
+`scripts/health.brev` in the [tools](https://github.com/kostyk348/tools) repository replaces a bash
+health check and runs straight from its shebang: binary artifacts, an allocator repro suite through
+`exec` under `:proc`, source-tree size — a report backed by measurements.
+
+```brev
+caps(:fs).
+caps(:proc).
+checks = list(
+  list("lalloc.so" is_file?("target/release/liblalloc.so") "allocator library"),
+  list("keeper" is_file?("target/release/keeper") "supervisor daemon")
+).
+line(c) = println("[ OK ] " + format("{} — {}", nth(c 0), nth(c 2))) when nth(c 1).
+line(c) = println("[FAIL] " + format("{} — {}", nth(c 0), nth(c 2))) when not(nth(c 1)).
+checks|map(line).
+```
+
+## What's in the language
+
+| Area | Primitives |
+|---|---|
+| core | clauses, `when` guards, `cond`, pipes `\|`, `_` placeholder, lambdas `\(x) body`, `if/then/else`, `and`/`or`, `try`/`attempt` |
+| numbers | `+ - * / %`, `min`, `max`, `abs`, `round`, `floor`, `ceil`, `int` |
+| strings | `+`, `len`, `upper`, `lower`, `trim`, `split`, `join`, `replace`, `contains?`, `starts?`, `ends?`, `slice`, `repeat`, `index_of`, `format` |
+| collections | `list`, `push`, `nth`, `filter`, `map`, `reduce`, `fold`, `sort`, `range`, `len` |
+| regex | `matches?`, `find`, `find_all`, `replace` — `.` `*` `+` `?` `[a-z]` `[^…]` `\d \w \s` and negations, **line-aware** `^`/`$` |
+| filesystem (`:fs`) | `read`, `write`, `ls`, `glob` (`*`, `?`, `**`, absolute and `..` paths), `exists?`, `is_dir?`, `is_file?`, `mkdir`, `size`, `basename`, `dirname`, `path_join`, `ext` |
+| data | `dict`, `get`, `set`, `keys`, `vals`, `has?`, `json_parse`, `json_print` |
+| modules | `load("path")` under `:fs`, cycle-safe, idempotent |
+| processes (`:proc`) | `exec(cmd args…)` → `{code out err}`; `args()` under `:env` |
+
+Paths always use `/` as the canonical separator: `glob`, `dirname`, `basename` and `path_join`
+accept `\` as well and return `/`, so one script runs unchanged on Linux and Windows.
 
 ## Proofs
 
-Every number below is from a real run on Windows 11, rustc 1.97.1, release profile.
+Every number below is from a real run on this machine — Linux 7.0.0, AMD Ryzen 7 7840HS,
+rustc 1.99.0, release profile. CI runs the same suite on `ubuntu-latest` and `windows-latest`.
 
 | Claim | Evidence |
 |---|---|
-| 56 tests, all green | `cargo test` → `56 passed; 0 failed` |
-| hot reload in one process | `brev watch examples/live.brev` → three `[reload]` lines after three saves: `frame: 0 10 …` → `0 100 …` → `0 1000 …` |
-| hot reload in the REPL | `fact(5).` → `120`; redefine → `fact(5).` → `99` |
-| no hangs for agents | `brev eval "spin(n) = spin(n + 1). spin(0)"` → `E-DEPTH`, `--fuel 50000` → `E-FUEL`, process exits |
-| effects are gated | `read("…")` without `caps(:fs)` → `E-CAP`, and `check` reports `E-EFFECT` |
+| 74 tests, all green | `cargo test` → `74 passed; 0 failed` |
+| CI green on two platforms | `gh run list` → `success` for the linux and windows jobs |
+| scripts run from a shebang | `brev install` → `which brev` → `./examples/shebang.brev` → `файлов .brev в /tmp: N` (N counted live), exit 0 |
+| hot reload in one process | `brev watch examples/live.brev` + three saves → `frame: 0 10` → `frame: 0 100` → `frame: 0 1000`, three `[reload]` lines |
+| `cond` evaluates only the taken branch | `cond false then undefined_fn() else 42.` → `42` |
+| regex on real data | `brev run examples/regex_report.brev` → 51 lines matched in `/proc/meminfo`, `MemTotal` → 14 GB |
+| modules reuse code | `brev run examples/modules_demo.brev` → `sum 108 mean 18 spread 38` from `lib/stats.brev` |
+| glob is portable | `len(glob("./**/*.rs"))` → 65 files in the tools repo; the same pattern written with `\` returns the same |
 | errors before execution | `area(w h) = w * h.` then `area(2)` → `E-ARITY` at parse time |
-| canonical form is idempotent | `brev fmt a.brev > b.brev` then `brev fmt b.brev > c.brev` → `diff` is empty |
-| the image round-trips | `brev dump examples/pipeline.brev --out img.brev` → `brev run img.brev` prints the same line |
-| one-command fix | `brev check f.brev --fix` → adds `caps(:fs).` after the header, re-checks to 0 problems, exit 0 |
-| glue script end to end | `brev run examples/glue.brev` → JSON → dict → persistent counter → `exec` → `attempt`/`try`, exit 0 |
-| sandbox survives `try` | `attempt(\() read("x"))` → `E-CAP` escapes the handler (denials are not catchable) |
-| 200 000-element pipeline | `0.275 s` |
-| 300 000 recursive calls | `0.228 s` |
-| binary size | `704 000` bytes, zero crates |
+| effects are gated | `read("…")` without `caps(:fs)` → `E-CAP`; `attempt(\() read("x"))` → the denial **escapes** the handler |
+| no hangs, no aborts | `spin(0)` → `E-DEPTH`; a 100 000-element map with `--fuel 1000` → `E-FUEL`; both exit 1 |
+| canonical form is idempotent | `brev fmt a > b` then `brev fmt b > c` → `diff` empty |
+| one-command fix | `brev check f.brev --fix` → `fix: added caps(:fs).`, then `ok`, exit 0 |
+| glue script end to end | `brev run examples/glue.brev` → JSON → dict → counter → `exec` → `attempt`, 0.003 s |
+| 200 000-element pipeline | 0.058 s |
+| 300 000 recursive calls | `--stack-mb 1024 --max-depth 400000` → `300000`, exit 0 (see [Limits](#limits)) |
+| binary size | 947 320 bytes, zero crates |
+
+## Limits
+
+Named, measured, not hidden:
+
+- **Recursion is bound by the native stack.** With the default 32 MB stack the ceiling is
+  **15 360 calls**: `--max-depth` above it is clamped with a warning and the process returns
+  `E-DEPTH`, never a stack-overflow abort. The ceiling scales with `--stack-mb`; 300 000 calls
+  need 1 GB and do succeed. Tail-call elimination is not implemented — use an accumulator.
+- **Regex is a subset**: `.` `*` `+` `?`, character classes, `\d \w \s` (and negations),
+  line-aware `^`/`$`, escaping. Not supported: alternation, capture groups, lazy quantifiers,
+  backreferences.
+- **`dump` writes definitions and data bindings, not side effects.** An image reloads the same
+  functions and values; the original top-level `println` clauses are not replayed.
+- **Not yet**: user-defined macros (needs quasiquotation in the reader), static types, a package
+  ecosystem, an embedding ABI, FFI, LSP.
+- Python is not replaced wholesale: no standard library, no ecosystem. What is replaced is the
+  file/text/JSON glue where a shell script or a Python one-liner used to be.
 
 ## Roadmap
 
-- [x] **M0** clauses, guards, pipes, placeholders, caps, fuel, depth, `check`, `watch`, `repl`, 44 tests
-- [x] **M1** `fmt` (idempotent canonical form), image dump back to source, `check --fix`, `\(x) body` lambdas, quoted data that re-reads
+- [x] **M0** clauses, guards, pipes, placeholders, caps, fuel, depth, `check`, `watch`, `repl`
+- [x] **M1** `fmt` (idempotent canonical form), image dump, `check --fix`, `\(x) body` lambdas, quoted data
 - [x] **M2a** `dict` + JSON (zero deps) + `try`/`attempt` + `exec` under `:proc` + string `+`
 - [ ] **M2b** types (HM, `--strict`), records, arenas, bytecode VM
-- [ ] **M2c** `glob`/`ls` and path operations under `:fs` (finishes the Bash-glue set)
-- [ ] **M3** hygienic macros with expansion in diagnostics, modules
+- [x] **M2c** `glob`/`ls` and path operations under `:fs` (the Bash-glue set), portable separators
+- [x] **M3** regex, `format`, `load` modules, `cond`, 13 everyday primitives, `brev install` + shebang · [ ] user macros
 - [ ] **M4** AOT via cranelift for frozen modules, Rust FFI, application runtime
 - [ ] **M5** networked live image, LSP
 
-## Install as a scripting language (M3)
+## Files
 
-```
-brev install                 # ~/.local/bin/brev, chmod 755, PATH hint
-#!/usr/bin/env -S brev run   # first line of the script
-./script.brev                # runs directly, exit codes 0/1/2/3
-```
-
-`examples/shebang.brev` is executable in the repo — run it as `./examples/shebang.brev`.
-
-## cond (M3)
-
-```
-grade(score) = cond score >= 90 then "A" score >= 75 then "B" score >= 60 then "C" else "F".
-```
-
-Lazy branches — only the selected one is evaluated, so `cond b = 0 then nil else a / b` is safe.
-`else` is optional (no match → `nil`). `check` and `fmt` understand the form.
-See [`examples/cond.brev`](examples/cond.brev).
-
-## Everyday primitives (M3)
-
-`min`, `max`, `abs`, `round`, `floor`, `ceil`, `sort` (numbers and strings), `contains?`,
-`starts?`, `ends?`, `slice` (strings and lists), `repeat`, `index_of` — all pure, value-last,
-so they compose in pipes: `files|sort()`, `text|contains?("error")`.
-
-## Modules and format (M3)
-
-`load("examples/lib/stats.brev")` runs another program into the current image — functions and
-data become visible to the caller; loading the same path twice is a no-op, and the loaded-path
-list in the VM breaks A→B→A cycles. `format("{} + {} = {}" 2 3 5)` substitutes positionally,
-strings land without quotes. See [`examples/modules_demo.brev`](examples/modules_demo.brev).
-
-## Regex (M3)
-
-`matches?`, `find`, `find_all`, `replace` — a zero-dependency matcher with `.`, `*`, `+`, `?`,
-`[a-z]`/`[^…]` classes, `\d \w \s` and their negations, and **line-aware** `^`/`$` anchors
-(what grep means). Not supported, by design: alternation, capture groups, lazy quantifiers.
-See [`examples/regex_report.brev`](examples/regex_report.brev).
-
-## Filesystem (M2c)
-
-`ls`, `glob` (`*`, `?`, `**`), `exists?`, `is_dir?`, `is_file?`, `mkdir`, `size`,
-`basename`, `dirname`, `path_join`, `ext` — all under `caps(:fs)`. See
-[`examples/fs_audit.brev`](examples/fs_audit.brev): a tree walk with sizes, filter and report —
-the job a bash script usually does.
-
-## What BREV deliberately is not (yet)
-
-No macros, no static types, no modules, no dictionaries, no package ecosystem. Those are named gaps
-with target milestones — see `docs/SPEC.md` §7. The claim of M0 is narrower and testable: **an agent
-can write, check, reload and debug a program without ever balancing a bracket.**
-
-Nor is it a drop-in replacement for Bash, Python or Lua today: no dictionaries or JSON, no `exec`, no
-regex, no embedding ABI. Which of those gaps is worth closing first, and why the Bash niche is the
-realistic one, is in `docs/SPEC.md` §11.
+[`.github/workflows/`](.github/workflows) · [`crates/`](crates) · [`docs/`](docs) ·
+[`examples/`](examples) · [`CHANGELOG.md`](CHANGELOG.md) · [`LICENSE`](LICENSE)

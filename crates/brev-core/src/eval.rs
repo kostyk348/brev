@@ -19,6 +19,10 @@ pub struct Vm {
     pub fuel: u64,
     pub depth: u32,
     pub max_depth: u32,
+    /// Жёсткий потолок глубины, который держит нативный стек.
+    /// `--max-depth` выше него не спасает: Rust-стек кончится раньше,
+    /// и процесс умрёт стек-оверфлоу вместо чистого E-DEPTH.
+    pub stack_ceiling: u32,
     pub trace: bool,
     pub caps: u32,
     pub args: Vec<String>,
@@ -40,6 +44,9 @@ impl Vm {
             fuel: 10_000_000,
             depth: 0,
             max_depth: 512,
+            // Потолок = 480 кадров на МБ стека: на 32 МБ это 15 360, а отказ
+            // начинается между 20 000 и 30 000 — запас ~30 %. Растёт вместе с --stack-mb.
+            stack_ceiling: stack_ceiling_for(),
             trace: false,
             caps: 0,
             args: Vec::new(),
@@ -339,12 +346,21 @@ fn bind_params(env: &Env, c: &FnClause, args: &[Val]) {
 pub fn apply(vm: &mut Vm, f: Val, args: Vec<Val>, env: &Env) -> Result<Val, Error> {
     match f {
         Val::Fn(c) => {
-            if vm.depth >= vm.max_depth {
+            if vm.depth >= vm.max_depth.min(vm.stack_ceiling) {
+                let ceiling = vm.max_depth.min(vm.stack_ceiling);
+                let why = if vm.max_depth > vm.stack_ceiling {
+                    format!(
+                        "stack ceiling {} (raise it with `--stack-mb`)",
+                        vm.stack_ceiling
+                    )
+                } else {
+                    format!("--max-depth {}", vm.max_depth)
+                };
                 return Err(Error::new(
                     ErrKind::Depth,
-                    format!("recursion depth {} exceeded", vm.max_depth),
+                    format!("recursion depth {} exceeded ({})", ceiling, why),
                 )
-                .hint("rewrite with an accumulator, or raise `--max-depth`"));
+                .hint("rewrite with an accumulator, or raise `--max-depth` / `--stack-mb`"));
             }
             let call_env = value::Scope::child(Some(c.env.clone()));
             vm.depth += 1;
@@ -452,6 +468,15 @@ fn write_out(s: &str) {
 }
 
 /// Число из значения — общий помощник для min/max/round/slice.
+/// Сколько кадров гарантирует текущий размер стека (см. `--stack-mb`).
+fn stack_ceiling_for() -> u32 {
+    let mb: u32 = std::env::var("BREV_STACK_MB_EFFECTIVE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(32);
+    mb.saturating_mul(480)
+}
+
 fn num_of(value: &Val) -> Result<f64, Error> {
     match value {
         Val::Int(number) => Ok(*number as f64),

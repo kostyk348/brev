@@ -86,6 +86,10 @@ fn parse_opts(args: &[String]) -> Opts {
                     i += 1;
                 }
             }
+            "--stack-mb" => {
+                // размер стека уже применён в `main`; здесь только пропускаем значение
+                i += 1;
+            }
             "--out" => {
                 o.out = args.get(i + 1).cloned();
                 i += 1;
@@ -109,6 +113,13 @@ fn make_vm(o: &Opts) -> Vm {
         vm.fuel = f;
     }
     if let Some(d) = o.max_depth {
+        if d > vm.stack_ceiling {
+            eprintln!(
+                "Warning: --max-depth {} is above the stack ceiling {} for this stack size; \
+                 raise it with --stack-mb (currently {} MB).",
+                d, vm.stack_ceiling, std::env::var("BREV_STACK_MB_EFFECTIVE").unwrap_or_default()
+            );
+        }
         vm.max_depth = d;
     }
     vm.trace = o.trace;
@@ -720,8 +731,19 @@ fn main() {
     // depth limit, so the whole CLI runs on a 32 MB stack: depth 512 * ~8
     // frames * ~4 KB stays well inside it, and `--max-depth` remains the only
     // limit a program can hit.
+    // `--stack-mb N` (или BREV_STACK_MB) увеличивает стек интерпретатора:
+    // глубина рекурсии ограничена нативным стеком, и потолок растёт вместе с ним.
+    let stack_mb = std::env::args()
+        .collect::<Vec<String>>()
+        .windows(2)
+        .find(|pair| pair[0] == "--stack-mb")
+        .and_then(|pair| pair[1].parse::<usize>().ok())
+        .or_else(|| std::env::var("BREV_STACK_MB").ok().and_then(|v| v.parse().ok()))
+        .unwrap_or(32)
+        .clamp(8, 1024);
+    std::env::set_var("BREV_STACK_MB_EFFECTIVE", stack_mb.to_string());
     let worker = std::thread::Builder::new()
-        .stack_size(32 * 1024 * 1024)
+        .stack_size(stack_mb * 1024 * 1024)
         .spawn(real_main)
         .expect("spawn interpreter thread");
     let code = worker.join().unwrap_or(2);
