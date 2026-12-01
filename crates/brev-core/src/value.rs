@@ -83,6 +83,10 @@ pub enum Val {
     Sym(Rc<str>),
     Key(Rc<str>),
     List(Rc<Vec<Val>>),
+    /// Insertion-ordered key/value pairs. A vector, not a hash map, because
+    /// determinism is a language guarantee: iteration order must never depend
+    /// on a hasher. Lookup is O(n) — fine for glue scripts, named as a cost.
+    Map(Rc<Vec<(Val, Val)>>),
     Fn(Rc<Closure>),
     /// Index into [`crate::builtins::BUILTINS`]; keeps `Val` 24 bytes wide.
     Builtin(usize),
@@ -101,6 +105,9 @@ impl Val {
     pub fn list(items: Vec<Val>) -> Val {
         Val::List(Rc::new(items))
     }
+    pub fn map(pairs: Vec<(Val, Val)>) -> Val {
+        Val::Map(Rc::new(pairs))
+    }
 
     pub fn type_name(&self) -> &'static str {
         match self {
@@ -112,6 +119,7 @@ impl Val {
             Val::Sym(_) => "sym",
             Val::Key(_) => "key",
             Val::List(_) => "list",
+            Val::Map(_) => "map",
             Val::Fn(_) | Val::Builtin(_) => "fn",
         }
     }
@@ -146,6 +154,13 @@ impl Val {
     pub fn as_list(&self) -> Option<&[Val]> {
         match self {
             Val::List(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    pub fn as_map(&self) -> Option<&[(Val, Val)]> {
+        match self {
+            Val::Map(v) => Some(v),
             _ => None,
         }
     }
@@ -214,6 +229,17 @@ impl fmt::Display for Val {
                 }
                 f.write_str(")")
             }
+            Val::Map(pairs) => {
+                // Re-readable: `dict("a" 1)` is exactly how the constructor is called.
+                f.write_str("dict(")?;
+                for (i, (k, v)) in pairs.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(" ")?;
+                    }
+                    write!(f, "{} {}", k, v)?;
+                }
+                f.write_str(")")
+            }
             Val::Fn(c) => write!(f, "#<fn {}>", c.name),
             Val::Builtin(i) => match crate::builtins::BUILTINS.get(*i) {
                 Some(d) => write!(f, "#<builtin {}>", d.name),
@@ -260,6 +286,16 @@ pub fn val_eq(a: &Val, b: &Val) -> bool {
         (Val::Key(x), Val::Key(y)) => x == y,
         (Val::List(x), Val::List(y)) => {
             x.len() == y.len() && x.iter().zip(y.iter()).all(|(p, q)| val_eq(p, q))
+        }
+        // Maps compare by content, not by insertion order.
+        (Val::Map(x), Val::Map(y)) => {
+            x.len() == y.len()
+                && x.iter().all(|(k, v)| {
+                    y.iter()
+                        .find(|(k2, _)| val_eq(k, k2))
+                        .map(|(_, v2)| val_eq(v, v2))
+                        .unwrap_or(false)
+                })
         }
         (Val::Fn(x), Val::Fn(y)) => Rc::ptr_eq(x, y),
         (Val::Builtin(x), Val::Builtin(y)) => x == y,

@@ -404,6 +404,20 @@ fn need_str<'a>(who: &str, v: &'a Val) -> Result<&'a str, Error> {
     v.as_str().ok_or_else(|| type_err(who, "a string", v))
 }
 
+fn need_map<'a>(who: &str, v: &'a Val) -> Result<&'a [(Val, Val)], Error> {
+    v.as_map().ok_or_else(|| type_err(who, "a dict", v))
+}
+
+/// Errors a program may handle. Capability denials and execution budgets are
+/// deliberately *not* catchable: an agent must not be able to `try` its way
+/// past the sandbox or past a fuel limit.
+fn catchable(e: &Error) -> bool {
+    matches!(
+        e.kind,
+        ErrKind::Runtime | ErrKind::Type | ErrKind::Arity | ErrKind::Unbound | ErrKind::Io
+    )
+}
+
 fn call_builtin(vm: &mut Vm, name: &str, args: Vec<Val>, env: &Env) -> Result<Val, Error> {
     // Named aliases of the infix operators: `add`/`sub`/… are the same
     // functions, reachable as values (e.g. `reduce(add 0 xs)`).
@@ -422,6 +436,16 @@ fn call_builtin(vm: &mut Vm, name: &str, args: Vec<Val>, env: &Env) -> Result<Va
     };
     match name {
         "+" => {
+            // Strings concatenate: in a glue language `"a" + b` is not a typo.
+            if !args.is_empty() && args.iter().all(|v| matches!(v, Val::Str(_))) {
+                let mut s = String::new();
+                for a in &args {
+                    if let Val::Str(x) = a {
+                        s.push_str(x);
+                    }
+                }
+                return Ok(Val::string(s));
+            }
             if all_ints(&args) {
                 let mut acc: i64 = 0;
                 for a in &args {
@@ -536,8 +560,9 @@ fn call_builtin(vm: &mut Vm, name: &str, args: Vec<Val>, env: &Env) -> Result<Va
         "list" => Ok(Val::list(args)),
         "len" => match &args[0] {
             Val::List(v) => Ok(Val::Int(v.len() as i64)),
+            Val::Map(m) => Ok(Val::Int(m.len() as i64)),
             Val::Str(s) => Ok(Val::Int(s.chars().count() as i64)),
-            other => Err(type_err("len", "a list or string", other)),
+            other => Err(type_err("len", "a list, dict or string", other)),
         },
         "nth" => {
             let items = need_list("nth", &args[0])?;
@@ -625,6 +650,114 @@ fn call_builtin(vm: &mut Vm, name: &str, args: Vec<Val>, env: &Env) -> Result<Va
                 acc = apply(vm, f.clone(), vec![acc, it], env)?;
             }
             Ok(acc)
+        }
+        "dict" => {
+            if args.len() % 2 != 0 {
+                return Err(Error::new(
+                    ErrKind::Arity,
+                    "`dict` needs an even number of arguments (key value pairs)",
+                )
+                .hint("dict(\"a\" 1 \"b\" 2)"));
+            }
+            let mut pairs: Vec<(Val, Val)> = Vec::new();
+            let mut it = args.into_iter();
+            while let (Some(k), Some(v)) = (it.next(), it.next()) {
+                match pairs.iter().position(|(k2, _)| value::val_eq(k2, &k)) {
+                    Some(p) => pairs[p].1 = v, // last duplicate wins
+                    None => pairs.push((k, v)),
+                }
+            }
+            Ok(Val::map(pairs))
+        }
+        "get" => {
+            let m = need_map("get", &args[1])?;
+            Ok(m.iter()
+                .find(|(k, _)| value::val_eq(k, &args[0]))
+                .map(|(_, v)| v.clone())
+                .unwrap_or(Val::Nil))
+        }
+        "has" => Ok(Val::Bool(
+            need_map("has", &args[1])?
+                .iter()
+                .any(|(k, _)| value::val_eq(k, &args[0])),
+        )),
+        "set" => {
+            let mut pairs = need_map("set", &args[2])?.to_vec();
+            match pairs.iter().position(|(k, _)| value::val_eq(k, &args[0])) {
+                Some(p) => pairs[p].1 = args[1].clone(),
+                None => pairs.push((args[0].clone(), args[1].clone())),
+            }
+            Ok(Val::map(pairs))
+        }
+        "del" => {
+            let pairs: Vec<(Val, Val)> = need_map("del", &args[1])?
+                .iter()
+                .filter(|(k, _)| !value::val_eq(k, &args[0]))
+                .cloned()
+                .collect();
+            Ok(Val::map(pairs))
+        }
+        "keys" => Ok(Val::list(
+            need_map("keys", &args[0])?.iter().map(|(k, _)| k.clone()).collect(),
+        )),
+        "vals" => Ok(Val::list(
+            need_map("vals", &args[0])?.iter().map(|(_, v)| v.clone()).collect(),
+        )),
+        "json_parse" => {
+            let s = need_str("json_parse", &args[0])?;
+            crate::json::parse(s)
+        }
+        "json_print" => Ok(Val::string(crate::json::print(&args[0]))),
+        "attempt" => {
+            let f = args[0].clone();
+            match apply(vm, f, Vec::new(), env) {
+                Ok(v) => Ok(Val::map(vec![(Val::string("ok"), v)])),
+                Err(e) if catchable(&e) => Ok(Val::map(vec![
+                    (Val::string("error"), Val::string(e.msg.clone())),
+                    (Val::string("code"), Val::string(e.kind.code())),
+                ])),
+                Err(e) => Err(e),
+            }
+        }
+        "try" => {
+            let f = args[0].clone();
+            let handler = args[1].clone();
+            match apply(vm, f, Vec::new(), env) {
+                Ok(v) => Ok(v),
+                Err(e) if catchable(&e) => {
+                    let msg = format!("{}: {}", e.kind.code(), e.msg);
+                    apply(vm, handler, vec![Val::string(msg)], env)
+                }
+                Err(e) => Err(e),
+            }
+        }
+        "exec" => {
+            if args.is_empty() {
+                return Err(arity_err("exec", 1, 0).hint("exec(\"prog\" \"arg\" ...)"));
+            }
+            let prog = need_str("exec", &args[0])?.to_string();
+            let mut cmd = std::process::Command::new(&prog);
+            for a in &args[1..] {
+                cmd.arg(need_str("exec", a)?);
+            }
+            match cmd.output() {
+                Ok(o) => {
+                    let code = o.status.code().unwrap_or(-1) as i64;
+                    Ok(Val::map(vec![
+                        (Val::string("code"), Val::Int(code)),
+                        (Val::string("out"), Val::string(String::from_utf8_lossy(&o.stdout).into_owned())),
+                        (Val::string("err"), Val::string(String::from_utf8_lossy(&o.stderr).into_owned())),
+                    ]))
+                }
+                Err(e) => Ok(Val::map(vec![
+                    (Val::string("code"), Val::Int(-1)),
+                    (Val::string("out"), Val::string("")),
+                    (
+                        Val::string("err"),
+                        Val::string(format!("exec {:?} failed: {}", prog, e)),
+                    ),
+                ])),
+            }
         }
         "str" => {
             let mut s = String::new();
@@ -877,5 +1010,111 @@ mod tests {
         let b = run(&mut vm, &env, "push(a 3).").unwrap();
         assert_eq!(b.to_string(), "(1 2 3)");
         assert_eq!(run(&mut vm, &env, "a.").unwrap().to_string(), "(1 2)");
+    }
+
+    #[test]
+    fn plus_concatenates_strings() {
+        let (mut vm, env) = fresh();
+        let v = run(&mut vm, &env, "\"a\" + \"b\" + str(3).").unwrap();
+        assert_eq!(v.render(), "ab3");
+        // mixed types stay an error with an actionable hint
+        let e = run(&mut vm, &env, "\"a\" + 1.").unwrap_err();
+        assert_eq!(e.kind, ErrKind::Type);
+    }
+
+    #[test]
+    fn dict_operations_are_persistent_and_ordered() {
+        let (mut vm, env) = fresh();
+        let v = run(
+            &mut vm,
+            &env,
+            "d = dict(\"b\" 2 \"a\" 1).\nset(\"c\" 3 d)|\\(m) join(\",\" keys(m)).",
+        )
+        .unwrap();
+        assert_eq!(v.render(), "b,a,c");
+        // the original binding is untouched
+        let orig = run(&mut vm, &env, "join(\",\" keys(d)).").unwrap();
+        assert_eq!(orig.render(), "b,a");
+        let g = run(&mut vm, &env, "get(\"a\" d).").unwrap();
+        assert_eq!(g.to_string(), "1");
+        let missing = run(&mut vm, &env, "get(\"zz\" d).").unwrap();
+        assert_eq!(missing.to_string(), "nil");
+        let has = run(&mut vm, &env, "has(\"b\" d).").unwrap();
+        assert_eq!(has.to_string(), "true");
+        let without = run(&mut vm, &env, "len(del(\"b\" d)).").unwrap();
+        assert_eq!(without.to_string(), "1");
+    }
+
+    #[test]
+    fn json_round_trip_through_the_language() {
+        let (mut vm, env) = fresh();
+        let v = run(
+            &mut vm,
+            &env,
+            "s = \"{\\\"a\\\":[1,2],\\\"b\\\":true}\".\njson_print(json_parse(s)).",
+        )
+        .unwrap();
+        assert_eq!(v.render(), "{\"a\":[1,2],\"b\":true}");
+        let n = run(&mut vm, &env, "get(\"b\" json_parse(\"{\\\"b\\\":7}\")).").unwrap();
+        assert_eq!(n.to_string(), "7");
+    }
+
+    #[test]
+    fn attempt_catches_program_errors_but_not_capability_denials() {
+        let (mut vm, env) = fresh();
+        let v = run(
+            &mut vm,
+            &env,
+            "r = attempt(\\() 1 / 0).\nget(\"code\" r).",
+        )
+        .unwrap();
+        assert_eq!(v.render(), "E-RUNTIME");
+
+        let ok = run(&mut vm, &env, "attempt(\\() 42).\n1.").unwrap();
+        assert_eq!(ok.to_string(), "1");
+
+        // capability denial must escape the handler
+        let e = run(&mut vm, &env, "attempt(\\() read(\"x\")).").unwrap_err();
+        assert_eq!(e.kind, ErrKind::Capability);
+    }
+
+    #[test]
+    fn try_calls_the_handler_with_the_message() {
+        let (mut vm, env) = fresh();
+        let v = run(
+            &mut vm,
+            &env,
+            "try(\\() error(\"boom\"), \\(e) str(\"caught: \" e)).",
+        )
+        .unwrap();
+        let s = v.render();
+        assert!(s.starts_with("caught: E-RUNTIME"), "{}", s);
+        assert!(s.contains("boom"), "{}", s);
+    }
+
+    #[test]
+    fn exec_reports_a_missing_program_without_panicking() {
+        let (mut vm, env) = fresh();
+        vm.allow_cap(Cap::Proc);
+        let v = run(
+            &mut vm,
+            &env,
+            "r = exec(\"definitely-not-a-real-program-xyz 42\").\nget(\"code\" r).",
+        )
+        .unwrap();
+        assert_eq!(v.to_string(), "-1");
+    }
+
+    #[test]
+    fn exec_runs_a_real_process() {
+        let (mut vm, env) = fresh();
+        vm.allow_cap(Cap::Proc);
+        let src = if cfg!(windows) {
+            "r = exec(\"cmd\" \"/c\" \"echo\" \"hi\").\ntrim(get(\"out\" r))."
+        } else {
+            "r = exec(\"sh\" \"-c\" \"echo hi\").\ntrim(get(\"out\" r))."
+        };
+        let v = run(&mut vm, &env, src).unwrap();
+        assert_eq!(v.render(), "hi");
     }
 }

@@ -237,6 +237,18 @@ fn value_expr(v: &Val, out: &mut String) {
             out.push('\'');
             data(v, out);
         }
+        Val::Map(pairs) => {
+            out.push_str("dict(");
+            for (i, (k, v)) in pairs.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                value_expr(k, out);
+                out.push(' ');
+                value_expr(v, out);
+            }
+            out.push(')');
+        }
         Val::Fn(_) | Val::Builtin(_) => out.push_str("nil"),
         other => out.push_str(&other.to_string()),
     }

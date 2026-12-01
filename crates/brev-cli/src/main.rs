@@ -649,10 +649,12 @@ fn cmd_caps() -> i32 {
     println!("capability   grants");
     println!("------------ ------------------------------------");
     println!(":fs          read(path) write(path data)");
+    println!(":proc        exec(\"prog\" \"arg\" ...) -> {{code out err}}");
     println!(":time        now()");
     println!(":rand        rand()");
     println!(":env         env(\"KEY\") args()");
-    println!("declare:     caps(:fs :time).");
+    println!("declare:     caps(:fs :proc).");
+    println!("note:        cap denials are NOT catchable by try/attempt");
     0
 }
 

@@ -7,7 +7,7 @@
 `fact(n) = 1 when n <= 1.` · `fact(n) = n * fact(n - 1).` · hot reload · эффекты под capabilities · детерминированные бюджеты
 
 [![CI](https://github.com/kostyk348/brev/actions/workflows/ci.yml/badge.svg)](https://github.com/kostyk348/brev/actions/workflows/ci.yml)
-[![tests](https://img.shields.io/badge/tests-44%20passing-22c55e)](#пруфы)
+[![tests](https://img.shields.io/badge/tests-56%20passing-22c55e)](#пруфы)
 [![Rust](https://img.shields.io/badge/rust-2021%2C%20zero%20deps-orange)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
@@ -30,6 +30,8 @@ LLM надёжно пишет `f(a, b)` и `a + b * c`. Ломается он н
 | конвейер `\|` (значение последним аргументом) | `xs\|filter(even?)\|map(sq)` вместо вложенных вызовов |
 | заготовка `_` | `map(_ * 2)` — замыкание в пяти токенах, без `{}` |
 | `--fuel`, `--max-depth`, `caps(...)` | агент не может подвесить процесс или молча полезть на диск |
+| `dict`, `json_parse`, `json_print`, `try` | клей-скрипты: JSON на входе, словарь на выходе, ошибки как значения — без зависимостей |
+| `exec(...)` под `caps(:proc)` | запуск реального процесса и `{code out err}`; шелл закрыт, пока не выдан |
 
 Один и тот же смысл, замер на этой машине: **60 лексем (s-expr) → 43 лексемы (BREV), −28 %**.
 
@@ -58,7 +60,7 @@ println("символов:", size("examples/caps.brev")).
 ## Сборка и запуск
 
 ```bash
-cargo build --release          # ноль зависимостей, бинарник ~606 КБ
+cargo build --release          # ноль зависимостей, бинарник ~704 КБ
 ./target/release/brev run examples/fact.brev
 ./target/release/brev repl
 ./target/release/brev watch examples/live.brev   # правишь и сохраняешь — образ перезагружается на месте
@@ -84,7 +86,7 @@ cargo build --release          # ноль зависимостей, бинарн
 
 | Утверждение | Доказательство |
 |---|---|
-| 44 тестов зелёные | `cargo test` → `44 passed; 0 failed` |
+| 44 тестов зелёные | `cargo test` → `56 passed; 0 failed` |
 | hot reload в одном процессе | `brev watch examples/live.brev` → три `[reload]` после трёх сохранений: `frame: 0 10 …` → `0 100 …` → `0 1000 …` |
 | hot reload в REPL | `fact(5).` → `120`; переопределили → `fact(5).` → `99` |
 | агент не подвешивает процесс | `brev eval "spin(n) = spin(n + 1). spin(0)"` → `E-DEPTH`; `--fuel 50000` → `E-FUEL`; процесс завершился |
@@ -93,15 +95,19 @@ cargo build --release          # ноль зависимостей, бинарн
 | канонический вид идемпотентен | `brev fmt a.brev > b.brev`, затем `brev fmt b.brev > c.brev` → `diff` пуст |
 | образ переживает round-trip | `brev dump examples/pipeline.brev --out img.brev` → `brev run img.brev` печатает ту же строку |
 | автофикс одной командой | `brev check f.brev --fix` → дописывает `caps(:fs).` после заголовка, повторная проверка чистая, exit 0 |
-| конвейер на 200 000 элементов | `0.353 с` |
-| 300 000 рекурсивных вызовов | `0.178 с` |
-| размер бинарника | `605 696` байта, ноль крейтов |
+| клей-скрипт целиком | `brev run examples/glue.brev` → JSON → словарь → персистентный счётчик → `exec` → `attempt`/`try`, exit 0 |
+| песочница не обходится `try` | `attempt(\() read("x"))` → `E-CAP` выходит из обработчика (отказы не ловятся) |
+| конвейер на 200 000 элементов | `0.275 с` |
+| 300 000 рекурсивных вызовов | `0.228 с` |
+| размер бинарника | `704 000` байта, ноль крейтов |
 
 ## Дорожная карта
 
 - [x] **M0** клаузы, охраны, конвейер, `_`, caps, fuel, глубина, `check`, `watch`, `repl`, 44 тестов
 - [x] **M1** `fmt` (идемпотентный канонический вид), дамп образа в исходник, `check --fix`, лямбды `\(x) body`, цитируемые данные, которые читаются обратно
-- [ ] **M2** типы (HM, `--strict`), арены, байткод-VM
+- [x] **M2a** `dict` + JSON (без зависимостей) + `try`/`attempt` + `exec` под `:proc` + строковый `+`
+- [ ] **M2b** типы (HM, `--strict`), records, арены, байткод-VM
+- [ ] **M2c** `glob`/`ls` и операции над путями под `:fs` (добивает Bash-клей)
 - [ ] **M3** гигиенические макросы с раскрытием в диагностике, модули
 - [ ] **M4** AOT через cranelift для «замороженных» модулей, FFI к Rust, рантайм приложений
 - [ ] **M5** сетевой живой образ, LSP

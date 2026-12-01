@@ -11,6 +11,7 @@ pub enum Cap {
     Time,
     Rand,
     Env,
+    Proc,
 }
 
 impl Cap {
@@ -21,6 +22,7 @@ impl Cap {
             Cap::Time => 1 << 1,
             Cap::Rand => 1 << 2,
             Cap::Env => 1 << 3,
+            Cap::Proc => 1 << 4,
         }
     }
     pub fn key(self) -> &'static str {
@@ -30,6 +32,7 @@ impl Cap {
             Cap::Time => "time",
             Cap::Rand => "rand",
             Cap::Env => "env",
+            Cap::Proc => "proc",
         }
     }
     pub fn from_key(k: &str) -> Option<Cap> {
@@ -38,12 +41,13 @@ impl Cap {
             "time" => Cap::Time,
             "rand" => Cap::Rand,
             "env" => Cap::Env,
+            "proc" => Cap::Proc,
             _ => return None,
         })
     }
     /// Every capability an agent could be granted, for `brev caps` / docs.
-    pub fn all() -> [Cap; 4] {
-        [Cap::Fs, Cap::Time, Cap::Rand, Cap::Env]
+    pub fn all() -> [Cap; 5] {
+        [Cap::Fs, Cap::Proc, Cap::Time, Cap::Rand, Cap::Env]
     }
 }
 
@@ -96,6 +100,19 @@ pub const BUILTINS: &[BuiltinDef] = &[
     b("map", Some(2), Cap::Pure),
     b("filter", Some(2), Cap::Pure),
     b("reduce", Some(3), Cap::Pure),
+    // dictionaries and JSON (no dependencies)
+    b("dict", None, Cap::Pure),
+    b("get", Some(2), Cap::Pure),
+    b("set", Some(3), Cap::Pure),
+    b("has", Some(2), Cap::Pure),
+    b("del", Some(2), Cap::Pure),
+    b("keys", Some(1), Cap::Pure),
+    b("vals", Some(1), Cap::Pure),
+    b("json_parse", Some(1), Cap::Pure),
+    b("json_print", Some(1), Cap::Pure),
+    // error containment: `attempt` returns a map, `try` calls a handler
+    b("attempt", Some(1), Cap::Pure),
+    b("try", Some(2), Cap::Pure),
     // strings
     b("str", None, Cap::Pure),
     b("join", Some(2), Cap::Pure),
@@ -116,6 +133,7 @@ pub const BUILTINS: &[BuiltinDef] = &[
     // effects (gated)
     b("read", Some(1), Cap::Fs),
     b("write", Some(2), Cap::Fs),
+    b("exec", None, Cap::Proc),
     b("now", Some(0), Cap::Time),
     b("rand", Some(0), Cap::Rand),
     b("env", Some(1), Cap::Env),

@@ -7,7 +7,7 @@
 `fact(n) = 1 when n <= 1.` · `fact(n) = n * fact(n - 1).` · hot reload · capability-gated effects · deterministic budgets
 
 [![CI](https://github.com/kostyk348/brev/actions/workflows/ci.yml/badge.svg)](https://github.com/kostyk348/brev/actions/workflows/ci.yml)
-[![tests](https://img.shields.io/badge/tests-44%20passing-22c55e)](#proofs)
+[![tests](https://img.shields.io/badge/tests-56%20passing-22c55e)](#proofs)
 [![Rust](https://img.shields.io/badge/rust-2021%2C%20zero%20deps-orange)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
@@ -30,6 +30,8 @@ An LLM writes `f(a, b)` and `a + b * c` reliably. It loses **closing brackets**,
 | `\|` pipes with a value-last rule | `xs\|filter(even?)\|map(sq)` instead of nested calls |
 | `_` placeholder | `map(_ * 2)` — a closure in five tokens, no braces |
 | `--fuel`, `--max-depth`, `caps(...)` | an agent cannot hang the process or touch the disk uninvited |
+| `dict`, `json_parse`, `json_print`, `try` | glue scripts: JSON in, dict out, failures as values — zero dependencies |
+| `exec(...)` under `caps(:proc)` | run a real process and get `{code out err}`; shell access stays off unless granted |
 
 Same meaning, measured on this machine: **60 lexemes (s-expressions) → 43 lexemes (BREV), −28 %**.
 
@@ -58,7 +60,7 @@ Module boundaries and limits: **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
 ## Install and run
 
 ```bash
-cargo build --release          # zero dependencies, ~606 KB binary
+cargo build --release          # zero dependencies, ~704 KB binary
 ./target/release/brev run examples/fact.brev
 ./target/release/brev repl
 ./target/release/brev watch examples/live.brev   # edit & save: the image reloads in place
@@ -84,7 +86,7 @@ Every number below is from a real run on Windows 11, rustc 1.97.1, release profi
 
 | Claim | Evidence |
 |---|---|
-| 44 tests, all green | `cargo test` → `44 passed; 0 failed` |
+| 56 tests, all green | `cargo test` → `56 passed; 0 failed` |
 | hot reload in one process | `brev watch examples/live.brev` → three `[reload]` lines after three saves: `frame: 0 10 …` → `0 100 …` → `0 1000 …` |
 | hot reload in the REPL | `fact(5).` → `120`; redefine → `fact(5).` → `99` |
 | no hangs for agents | `brev eval "spin(n) = spin(n + 1). spin(0)"` → `E-DEPTH`, `--fuel 50000` → `E-FUEL`, process exits |
@@ -93,15 +95,19 @@ Every number below is from a real run on Windows 11, rustc 1.97.1, release profi
 | canonical form is idempotent | `brev fmt a.brev > b.brev` then `brev fmt b.brev > c.brev` → `diff` is empty |
 | the image round-trips | `brev dump examples/pipeline.brev --out img.brev` → `brev run img.brev` prints the same line |
 | one-command fix | `brev check f.brev --fix` → adds `caps(:fs).` after the header, re-checks to 0 problems, exit 0 |
-| 200 000-element pipeline | `0.353 s` |
-| 300 000 recursive calls | `0.178 s` |
-| binary size | `605 696` bytes, zero crates |
+| glue script end to end | `brev run examples/glue.brev` → JSON → dict → persistent counter → `exec` → `attempt`/`try`, exit 0 |
+| sandbox survives `try` | `attempt(\() read("x"))` → `E-CAP` escapes the handler (denials are not catchable) |
+| 200 000-element pipeline | `0.275 s` |
+| 300 000 recursive calls | `0.228 s` |
+| binary size | `704 000` bytes, zero crates |
 
 ## Roadmap
 
 - [x] **M0** clauses, guards, pipes, placeholders, caps, fuel, depth, `check`, `watch`, `repl`, 44 tests
 - [x] **M1** `fmt` (idempotent canonical form), image dump back to source, `check --fix`, `\(x) body` lambdas, quoted data that re-reads
-- [ ] **M2** types (HM, `--strict`), arenas, bytecode VM
+- [x] **M2a** `dict` + JSON (zero deps) + `try`/`attempt` + `exec` under `:proc` + string `+`
+- [ ] **M2b** types (HM, `--strict`), records, arenas, bytecode VM
+- [ ] **M2c** `glob`/`ls` and path operations under `:fs` (finishes the Bash-glue set)
 - [ ] **M3** hygienic macros with expansion in diagnostics, modules
 - [ ] **M4** AOT via cranelift for frozen modules, Rust FFI, application runtime
 - [ ] **M5** networked live image, LSP

@@ -18,6 +18,7 @@ pub mod check;
 pub mod error;
 pub mod eval;
 pub mod fmt;
+pub mod json;
 pub mod parse;
 pub mod value;
 

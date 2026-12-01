@@ -1,0 +1,21 @@
+# brev — glue script: JSON in, dict out, a subprocess, an error caught as a value
+caps(:proc).
+
+weather = json_parse("{\"city\":\"SPb\",\"temp\":-3,\"wind\":[2,4,6]}").
+println("city:", get("city" weather), "| temp:", get("temp" weather)).
+println("wind:", join(", ", get("wind" weather))).
+println("json again:", json_print(set("ok" true weather))).
+
+# persistent updates: the old dict is untouched
+bump(d) = set("n" add(1 get("n" d)) d).
+c0 = dict("n" 0).
+c3 = bump(bump(bump(c0))).
+println("counter:", get("n" c3), "| old still:", get("n" c0)).
+
+# a subprocess under :proc — code, stdout, stderr come back as a dict
+r = exec("cmd" "/c" "ver").
+println("exec code:", get("code" r), "| bytes out:", len(get("out" r))).
+
+# failures are values, not control flow
+println("div:", get("code" attempt(\() 1 / 0))).
+println("caught:", try(\() error("boom"), \(e) "handled: " + e)).

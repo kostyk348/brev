@@ -1060,9 +1060,15 @@ pub fn attach(value: Val, stage: Val) -> Val {
     }
     match stage {
         Val::List(items) => {
-            let mut v = (*items).clone();
-            v.push(value);
-            Val::List(Rc::new(v))
+            let callable = matches!(items.first(), Some(Val::Sym(h)) if is_head_name(h));
+            if callable {
+                let mut v = (*items).clone();
+                v.push(value);
+                Val::List(Rc::new(v))
+            } else {
+                // a lambda (or any non-name head) is applied to the piped value
+                Val::list(vec![Val::List(items.clone()), value])
+            }
         }
         other => Val::list(vec![other, value]),
     }

@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.3.0 — 2026-12-01 (M2a: glue)
+
+The slice that makes BREV usable as a script instead of only as a language demo.
+
+### Language
+
+- **Dictionaries**: `dict(k v ...)`, `get`, `set`, `has`, `del`, `keys`, `vals`, `len`. Values, not
+  references: `set` returns a new dict. Insertion order is preserved, so iteration is deterministic.
+- **JSON without dependencies**: `json_parse`, `json_print` — objects become dicts, key order kept,
+  duplicate keys collapse (last wins), depth limit 128, surrogate pairs handled.
+- **Failures as values**: `attempt(f)` → `{ok: v}` or `{error, code}`; `try(f handler)`. Capability
+  denials (`E-CAP`) and budgets (`E-FUEL`, `E-DEPTH`) are **not** catchable — a handler cannot
+  escape the sandbox.
+- **Processes**: `exec(prog args...)` → `{code, out, err}` under the new `:proc` capability.
+- **String `+`**: `"a" + "b"` concatenates; mixed types stay an error.
+
+### Fixed
+
+- Pipe stages whose result is a lambda were appended as an extra argument instead of applied;
+  `xs|\(m) f(m)` now applies the lambda to the piped value.
+
+### Proof
+
+- 56 tests; `examples/glue.brev` runs end to end (JSON → dict → counter → `exec` → `attempt`),
+  0.180 s release; 200 000-element pipeline 0.275 s; 300 000 calls 0.228 s; 704 000-byte binary.
+
 ## 0.2.0 — 2026-12-01 (M1)
 
 Tooling that makes the image and the source interchangeable.
