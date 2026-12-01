@@ -1,0 +1,22 @@
+# fs_audit.brev — то, что раньше писали на bash: обход, размеры, фильтр, отчёт.
+# Запуск: brev run examples/fs_audit.brev
+caps(:fs).
+
+files = glob("crates/**/*.rs").
+println("Rust-файлов:", len(files)).
+
+sizes = files|map(\(f) size(f)).
+total = sizes|reduce(add 0).
+println("Байт всего:", total).
+println("Средний размер:", total / len(files)).
+
+big = files|filter(\(f) size(f) > 2000).
+println("Крупных (>2 КБ):", len(big)).
+names = big|map(\(f) basename(f) + " [" + str(size(f)) + " Б]").
+println("Их список:", names|join(", ")).
+
+println("Первый каталог:", dirname(nth(files 0))).
+println("Расширение первого:", ext(nth(files 0))).
+println("Собранный путь:", path_join("crates" "brev-core" "src" "eval.rs")).
+println("Существует?", exists?("crates/brev-core/src/eval.rs")).
+println("Это каталог?", is_dir?("crates")).

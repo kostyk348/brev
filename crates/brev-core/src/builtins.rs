@@ -132,6 +132,18 @@ pub const BUILTINS: &[BuiltinDef] = &[
     b("error", Some(1), Cap::Pure),
     // effects (gated)
     b("read", Some(1), Cap::Fs),
+    // M2c: пути и каталоги — то, из чего состоит bash-скрипт
+    b("ls", Some(1), Cap::Fs),
+    b("glob", Some(1), Cap::Fs),
+    b("exists?", Some(1), Cap::Fs),
+    b("is_dir?", Some(1), Cap::Fs),
+    b("is_file?", Some(1), Cap::Fs),
+    b("mkdir", Some(1), Cap::Fs),
+    b("size", Some(1), Cap::Fs),
+    b("basename", Some(1), Cap::Fs),
+    b("dirname", Some(1), Cap::Fs),
+    b("path_join", None, Cap::Fs),
+    b("ext", Some(1), Cap::Fs),
     b("write", Some(2), Cap::Fs),
     b("exec", None, Cap::Proc),
     b("now", Some(0), Cap::Time),

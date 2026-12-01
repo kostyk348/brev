@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.0 (M2c) — файловая система для bash-ниши
+
+- 11 новых примитивов под `caps(:fs)`: `ls`, `glob` (`*`, `?`, `**`), `exists?`,
+  `is_dir?`, `is_file?`, `mkdir`, `size`, `basename`, `dirname`, `path_join`, `ext`.
+- `glob` — свой матчер без зависимостей: сегментный обход, `**` рекурсивно,
+  результат отсортирован и дедуплицирован (детерминизм сохраняется).
+- `examples/fs_audit.brev` — рабочий скрипт вместо bash: обход дерева, размеры,
+  фильтр, отчёт. Проверка: 60 тестов зелёные.
+
 ## 0.3.1 — 2026-12-01
 
 - **Fixed**: `brev run app.brev | head` panicked with `failed printing to stdout` when the reader

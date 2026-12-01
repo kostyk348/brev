@@ -869,6 +869,76 @@ fn call_builtin(vm: &mut Vm, name: &str, args: Vec<Val>, env: &Env) -> Result<Va
             let v = (x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64 / (1u64 << 53) as f64;
             Ok(Val::Flt(v))
         }
+        // ——— M2c: пути и каталоги ———
+        "ls" => {
+            let dir = need_str("ls", &args[0])?;
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .map_err(|e| Error::new(ErrKind::Io, format!("ls {:?}: {}", dir, e)))?
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().to_string())
+                .collect();
+            names.sort();
+            Ok(Val::list(names.into_iter().map(Val::string).collect()))
+        }
+        "glob" => {
+            let pattern = need_str("glob", &args[0])?;
+            Ok(Val::list(glob_paths(pattern).into_iter().map(Val::string).collect()))
+        }
+        "exists?" => {
+            let path = need_str("exists?", &args[0])?;
+            Ok(Val::Bool(std::path::Path::new(path).exists()))
+        }
+        "is_dir?" => {
+            let path = need_str("is_dir?", &args[0])?;
+            Ok(Val::Bool(std::path::Path::new(path).is_dir()))
+        }
+        "is_file?" => {
+            let path = need_str("is_file?", &args[0])?;
+            Ok(Val::Bool(std::path::Path::new(path).is_file()))
+        }
+        "mkdir" => {
+            let path = need_str("mkdir", &args[0])?;
+            std::fs::create_dir_all(path)
+                .map_err(|e| Error::new(ErrKind::Io, format!("mkdir {:?}: {}", path, e)))?;
+            Ok(Val::Nil)
+        }
+        "size" => {
+            let path = need_str("size", &args[0])?;
+            let meta = std::fs::metadata(path)
+                .map_err(|e| Error::new(ErrKind::Io, format!("size {:?}: {}", path, e)))?;
+            Ok(Val::Int(meta.len() as i64))
+        }
+        "basename" => {
+            let path = need_str("basename", &args[0])?;
+            let name = std::path::Path::new(path)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            Ok(Val::string(name))
+        }
+        "dirname" => {
+            let path = need_str("dirname", &args[0])?;
+            let parent = std::path::Path::new(path)
+                .parent()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+            Ok(Val::string(parent))
+        }
+        "path_join" => {
+            let mut joined = std::path::PathBuf::new();
+            for arg in &args {
+                joined.push(need_str("path_join", arg)?);
+            }
+            Ok(Val::string(joined.to_string_lossy().to_string()))
+        }
+        "ext" => {
+            let path = need_str("ext", &args[0])?;
+            let extension = std::path::Path::new(path)
+                .extension()
+                .map(|e| e.to_string_lossy().to_string())
+                .unwrap_or_default();
+            Ok(Val::string(extension))
+        }
         "env" => {
             let key = need_str("env", &args[0])?;
             match std::env::var(key) {
@@ -896,6 +966,66 @@ mod tests {
     fn run(vm: &mut Vm, env: &Env, src: &str) -> Result<Val, Error> {
         let p = parse(src)?;
         load(vm, &p, env)
+    }
+
+    // ——— M2c: пути и каталоги ———
+
+    fn as_text(value: &Val) -> String {
+        match value {
+            Val::Str(text) | Val::Sym(text) | Val::Key(text) => text.to_string(),
+            other => other.to_string(),
+        }
+    }
+
+    fn fs_program(source: &str) -> Result<Val, Error> {
+        // `caps(:fs)` в тесте не нужно: гейт проверяется чекером, а eval
+        // исполняет под выданным набором capability.
+        let (mut vm, env) = fresh();
+        vm.caps |= Cap::Fs.bit();
+        run(&mut vm, &env, source)
+    }
+
+    #[test]
+    fn ls_lists_directory_sorted() {
+        let root = env!("CARGO_MANIFEST_DIR").replace('\\', "/");
+        let value = fs_program(&format!("ls(\"{root}/../../crates\").")).expect("ls");
+        let Val::List(items) = value else { panic!("не список") };
+        let names: Vec<String> = items.iter().map(as_text).collect();
+        assert!(names.iter().any(|n| n == "brev-core"), "в списке нет brev-core: {:?}", names);
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(names, sorted, "ls обязан возвращать отсортированный список");
+    }
+
+    #[test]
+    fn glob_finds_rust_files_recursively() {
+        let root = env!("CARGO_MANIFEST_DIR").replace('\\', "/");
+        let value = fs_program(&format!("glob(\"{root}/../../crates/**/*.rs\").")).expect("glob");
+        let Val::List(items) = value else { panic!("не список") };
+        assert!(items.len() >= 5, "ожидалось ≥5 файлов, найдено {}", items.len());
+        assert!(items.iter().all(|v| as_text(v).ends_with(".rs")), "не все пути .rs");
+    }
+
+    #[test]
+    fn path_predicates_and_joins() {
+        let root = env!("CARGO_MANIFEST_DIR").replace('\\', "/");
+        let value = fs_program(&format!("exists?(\"{root}/Cargo.toml\").")).expect("exists?");
+        assert!(matches!(value, Val::Bool(true)));
+        let is_dir = fs_program(&format!("is_dir?(\"{root}/../..\").")).expect("is_dir?");
+        let is_file = fs_program(&format!("is_file?(\"{root}/Cargo.toml\").")).expect("is_file?");
+        assert!(matches!(is_dir, Val::Bool(true)) && matches!(is_file, Val::Bool(true)));
+        let value = fs_program("path_join(\"crates\" \"brev-core\" \"src\").").expect("path_join");
+        assert!(as_text(&value).ends_with("crates/brev-core/src"), "получили {}", as_text(&value));
+        let value = fs_program(&format!("size(\"{root}/Cargo.toml\").")).expect("size");
+        assert!(value.to_string().parse::<i64>().unwrap_or(0) > 0);
+    }
+
+    #[test]
+    fn path_components() {
+        assert_eq!(as_text(&fs_program("basename(\"a/b/c.rs\").").unwrap()), "c.rs");
+        assert_eq!(as_text(&fs_program("dirname(\"a/b/c.rs\").").unwrap()), "a/b");
+        assert_eq!(as_text(&fs_program("ext(\"a/b/c.rs\").").unwrap()), "rs");
+        assert_eq!(as_text(&fs_program("ext(\"a/b/c\").").unwrap()), "");
     }
 
     #[test]
@@ -1125,4 +1255,84 @@ mod tests {
         let v = run(&mut vm, &env, src).unwrap();
         assert_eq!(v.render(), "hi");
     }
+}
+
+/// glob без зависимостей: `*`, `?`, `**` — сегментный матчер поверх обхода каталога.
+fn glob_paths(pattern: &str) -> Vec<String> {
+    fn matches(name: &str, pattern: &str) -> bool {
+        let name: Vec<char> = name.chars().collect();
+        let pattern: Vec<char> = pattern.chars().collect();
+        fn walk(n: &[char], p: &[char]) -> bool {
+            match (n.first(), p.first()) {
+                (_, None) => n.is_empty(),
+                (_, Some('*')) => walk(n, &p[1..]) || (!n.is_empty() && walk(&n[1..], p)),
+                (Some(c), Some('?')) => walk(&n[1..], &p[1..]) && *c != '/',
+                (Some(c), Some(pc)) => *c == *pc && walk(&n[1..], &p[1..]),
+                (None, Some(_)) => false,
+            }
+        }
+        walk(&name, &pattern)
+    }
+    fn collect(path: &std::path::Path, results: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(path) else { return };
+        for entry in entries.flatten() {
+            results.push(entry.path().to_string_lossy().to_string());
+        }
+    }
+    let mut candidates: Vec<String> = Vec::new();
+    let components: Vec<&str> = pattern.split('/').filter(|c| !c.is_empty()).collect();
+    if components.is_empty() {
+        return candidates;
+    }
+    // База: путь до первого сегмента с шаблоном.
+    let mut base = if pattern.starts_with('/') { String::from("/") } else { String::from("./") };
+    let mut index = 0;
+    while index < components.len() && !components[index].contains('*') && !components[index].contains('?') {
+        base.push_str(components[index]);
+        base.push('/');
+        index += 1;
+    }
+    let mut frontier = vec![base.clone()];
+    for component in &components[index..] {
+        let mut next = Vec::new();
+        for dir in &frontier {
+            if *component == "**" {
+                let mut stack = vec![std::path::PathBuf::from(dir)];
+                while let Some(current) = stack.pop() {
+                    next.push(current.to_string_lossy().to_string());
+                    if let Ok(entries) = std::fs::read_dir(&current) {
+                        for entry in entries.flatten() {
+                            if entry.path().is_dir() {
+                                stack.push(entry.path());
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            collect(std::path::Path::new(dir), &mut candidates);
+            let mut entries = Vec::new();
+            collect(std::path::Path::new(dir), &mut entries);
+            for path in entries {
+                let name = std::path::Path::new(&path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                if matches(&name, component) {
+                    next.push(format!("{path}/"));
+                }
+            }
+        }
+        frontier = next;
+    }
+    let mut out: Vec<String> = Vec::new();
+    for path in frontier {
+        let trimmed = path.trim_end_matches('/').to_string();
+        if !trimmed.is_empty() && trimmed != base.trim_end_matches('/') {
+            out.push(trimmed);
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
 }

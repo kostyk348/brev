@@ -112,6 +112,13 @@ Every number below is from a real run on Windows 11, rustc 1.97.1, release profi
 - [ ] **M4** AOT via cranelift for frozen modules, Rust FFI, application runtime
 - [ ] **M5** networked live image, LSP
 
+## Filesystem (M2c)
+
+`ls`, `glob` (`*`, `?`, `**`), `exists?`, `is_dir?`, `is_file?`, `mkdir`, `size`,
+`basename`, `dirname`, `path_join`, `ext` — all under `caps(:fs)`. See
+[`examples/fs_audit.brev`](examples/fs_audit.brev): a tree walk with sizes, filter and report —
+the job a bash script usually does.
+
 ## What BREV deliberately is not (yet)
 
 No macros, no static types, no modules, no dictionaries, no package ecosystem. Those are named gaps
