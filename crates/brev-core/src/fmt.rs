@@ -16,6 +16,13 @@ pub fn format_program(p: &Program) -> String {
     let mut out = String::new();
     for item in &p.items {
         match item {
+            Item::Macro { name, params, template, .. } => {
+                let params: Vec<String> = params.iter().map(|p| p.to_string()).collect();
+                out.push_str(&format!("macro {}({}) = ", name, params.join(" ")));
+                render_quasi(template, &mut out);
+                out.push('.');
+                out.push('\n');
+            }
             Item::Clause(c) => {
                 out.push_str(&c.name);
                 params_text(&c.params, c.variadic, &mut out);
@@ -146,6 +153,28 @@ fn arg_text(v: &Val, is_last: bool) -> String {
     let mut s = String::new();
     expr(v, 0, &mut s);
     s
+}
+
+/// Печать шаблона макроса: списки в скобках, `unquote` — как `,имя`.
+/// Инфиксный печататель тут не годится: `,x + ,x` не читается обратно,
+/// а `(+ ,x ,x)` — читается.
+fn render_quasi(template: &Val, out: &mut String) {
+    fn text(v: &Val) -> String {
+        match v {
+            Val::List(items) if !items.is_empty() => {
+                if let Val::Sym(head) = &items[0] {
+                    if &**head == "unquote" && items.len() == 2 {
+                        return format!(",{}", text(&items[1]));
+                    }
+                }
+                let parts: Vec<String> = items.iter().map(text).collect();
+                format!("({})", parts.join(" "))
+            }
+            other => other.to_string(),
+        }
+    }
+    out.push('`');
+    out.push_str(&text(template));
 }
 
 fn render(v: &Val) -> (String, u8) {

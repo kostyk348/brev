@@ -30,6 +30,8 @@ pub struct Vm {
     /// Уже загруженные модули (абсолютные пути): повторный `load` — без эффекта,
     /// поэтому цикл A→B→A не зацикливается.
     pub loaded: Vec<String>,
+    /// Пользовательские макросы: имя → (параметры, шаблон с `unquote`).
+    pub macros: Vec<(String, Vec<String>, Val)>,
 }
 
 impl Default for Vm {
@@ -51,6 +53,7 @@ impl Vm {
             caps: 0,
             args: Vec::new(),
             loaded: Vec::new(),
+            macros: Vec::new(),
             rng: 0x2545_F491_4F6C_DD1D,
         }
     }
@@ -141,6 +144,13 @@ pub fn load(vm: &mut Vm, program: &Program, env: &Env) -> Result<Val, Error> {
                 last = v;
             }
             Item::Expr(e) => last = eval(vm, e, env)?,
+            Item::Macro { name, params, template, .. } => {
+                let params: Vec<String> = params.iter().map(|p| p.to_string()).collect();
+                let name = name.to_string();
+                // Переопределение заменяет прежний макрос — как и у функций.
+                vm.macros.retain(|(existing, _, _)| existing != &name);
+                vm.macros.push((name, params, template.clone()));
+            }
             Item::Clause(_) => {}
         }
     }
@@ -168,6 +178,23 @@ pub fn eval(vm: &mut Vm, form: &Val, env: &Env) -> Result<Val, Error> {
                 if let Some(r) = special(vm, name, &items[1..], env) {
                     return r;
                 }
+                // Пользовательский макрос: аргументы подставляются как ФОРМЫ,
+                // поэтому невыбранная ветка не вычисляется.
+                if let Some(index) = vm.macros.iter().position(|(m, _, _)| m == &**name) {
+                    let (_, params, template) = vm.macros[index].clone();
+                    let forms = &items[1..];
+                    if forms.len() != params.len() {
+                        return Err(Error::new(
+                            ErrKind::Arity,
+                            format!("macro `{}` expects {} form(s), got {}", name, params.len(), forms.len()),
+                        )
+                        .hint("a macro takes exactly as many forms as it declares parameters"));
+                    }
+                    let bindings: Vec<(String, Val)> =
+                        params.iter().cloned().zip(forms.iter().cloned()).collect();
+                    let expanded = expand(&template, &bindings)?;
+                    return eval(vm, &expanded, env);
+                }
             }
             let f = eval(vm, &items[0], env)?;
             let mut args = Vec::with_capacity(items.len().saturating_sub(1));
@@ -186,6 +213,8 @@ fn special(vm: &mut Vm, name: &str, args: &[Val], env: &Env) -> Option<Result<Va
         "quote" => quote_form(args),
         "if" => if_form(vm, args, env),
         "cond" => cond_form(vm, args, env),
+        // `\`form` вне определения макроса: строит данные, вычисляя `,expr`.
+        "quasiquote" => quasi_value(vm, &args[0], env),
         "lambda" => lambda_form(args, env),
         "and" => and_form(vm, args, env),
         "or" => or_form(vm, args, env),
@@ -201,6 +230,28 @@ fn quote_form(args: &[Val]) -> Result<Val, Error> {
         return Err(arity_err("quote", 1, args.len()));
     }
     Ok(args[0].clone())
+}
+
+/// Значение квазицитаты: `,expr` вычисляется, остальное остаётся данными.
+fn quasi_value(vm: &mut Vm, form: &Val, env: &Env) -> Result<Val, Error> {
+    match form {
+        Val::List(items) if !items.is_empty() => {
+            if let Val::Sym(head) = &items[0] {
+                if &**head == "unquote" {
+                    let Some(inner) = items.get(1) else {
+                        return Err(Error::new(ErrKind::Read, "`unquote` без формы".to_string()));
+                    };
+                    return eval(vm, inner, env);
+                }
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for item in items.iter() {
+                out.push(quasi_value(vm, item, env)?);
+            }
+            Ok(Val::list(out))
+        }
+        other => Ok(other.clone()),
+    }
 }
 
 /// cond: пары «условие значение», лениво; `else` — необязательный хвост.
@@ -340,6 +391,44 @@ fn bind_params(env: &Env, c: &FnClause, args: &[Val]) {
         for (p, a) in c.params.iter().zip(args.iter()) {
             value::define_rc(env, p.clone(), a.clone());
         }
+    }
+}
+
+/// Раскрытие шаблона: `(unquote name)` заменяется формой аргумента.
+/// Вложенная квазицитата не поддерживается — это названная граница.
+pub fn expand(template: &Val, bindings: &[(String, Val)]) -> Result<Val, Error> {
+    match template {
+        Val::List(items) if !items.is_empty() => {
+            if let Val::Sym(head) = &items[0] {
+                if &**head == "unquote" {
+                    let Some(form) = items.get(1) else {
+                        return Err(Error::new(ErrKind::Read, "`unquote` без формы".to_string())
+                            .hint("write `,name`"));
+                    };
+                    let Val::Sym(target) = form else {
+                        return Err(Error::new(
+                            ErrKind::Read,
+                            "`unquote` принимает только имя параметра макроса".to_string(),
+                        )
+                        .hint("`,x` — где x объявлен в параметрах macro"));
+                    };
+                    return match bindings.iter().find(|(name, _)| name == &**target) {
+                        Some((_, value)) => Ok(value.clone()),
+                        None => Err(Error::new(
+                            ErrKind::Unbound,
+                            format!("`unquote` неизвестного параметра `{}`", target),
+                        )
+                        .hint("параметр должен быть объявлен в macro str(x) = ...")),
+                    };
+                }
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for item in items.iter() {
+                out.push(expand(item, bindings)?);
+            }
+            Ok(Val::list(out))
+        }
+        other => Ok(other.clone()),
     }
 }
 
@@ -1186,6 +1275,33 @@ fn call_builtin(vm: &mut Vm, name: &str, args: Vec<Val>, env: &Env) -> Result<Va
 mod tests {
     use super::*;
     use crate::parse::parse;
+
+    // ——— M3: пользовательские макросы ———
+
+    #[test]
+    fn macro_expands_and_evaluates() {
+        assert_eq!(value_of("macro twice(x) = `(+ ,x ,x).\ntwice(21)."), "42");
+        assert_eq!(
+            value_of("macro unless(c t) = `(if ,c nil ,t).\nunless(1 > 2 \"да\").").trim_matches('"'),
+            "да"
+        );
+    }
+
+    #[test]
+    fn macro_arguments_are_forms_so_branches_stay_lazy() {
+        // невыбранная ветка не вычисляется: неизвестное имя не всплывает
+        assert_eq!(
+            value_of("macro unless(c t) = `(if ,c nil ,t).\nunless(true undefined_fn())."),
+            "nil"
+        );
+    }
+
+    #[test]
+    fn macro_arity_is_checked_before_expansion() {
+        let (mut vm, env) = fresh();
+        let error = run(&mut vm, &env, "macro u(c t) = `(if ,c nil ,t).\nu(1).").expect_err("арность");
+        assert!(error.msg.contains("expects 2 form"), "сообщение: {}", error.msg);
+    }
 
     // ——— M3: cond ———
 

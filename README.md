@@ -7,7 +7,7 @@
 `fact(n) = 1 when n <= 1.` · `fact(n) = n * fact(n - 1).` · hot reload · capability-gated effects · deterministic budgets
 
 [![CI](https://github.com/kostyk348/brev/actions/workflows/ci.yml/badge.svg)](https://github.com/kostyk348/brev/actions/workflows/ci.yml)
-[![tests](https://img.shields.io/badge/tests-74%20passing-22c55e)](#proofs)
+[![tests](https://img.shields.io/badge/tests-80%20passing-22c55e)](#proofs)
 [![Rust](https://img.shields.io/badge/rust-2021%2C%20zero%20deps-orange)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
@@ -33,6 +33,7 @@ An LLM writes `f(a, b)` and `a + b * c` reliably. It loses **closing brackets**,
 | `dict`, `json_parse`, `json_print`, `try` | glue scripts: JSON in, dict out, failures as values — zero dependencies |
 | `matches?`/`find`/`find_all`/`replace` | a regex engine in the language: log and `/proc` parsing without a second runtime |
 | `load("lib.brev")` | modules: a library of functions shared between scripts, cycle-safe |
+| `macro unless(c t) = `(if ,c nil ,t).` | your own control forms; arguments are **forms**, so unselected branches never run |
 | `exec(...)` under `caps(:proc)` | run a real process and get `{code out err}`; shell access stays off unless granted |
 
 Same meaning, measured: **60 lexemes (s-expressions) → 43 lexemes (BREV), −28 %**.
@@ -62,6 +63,25 @@ println(format("mean = {}", mean(list(4 8 15 16 23 42)))).
 Full grammar and the eight disambiguation rules: **[docs/SYNTAX.md](docs/SYNTAX.md)**.
 Requirements and trade-offs: **[docs/SPEC.md](docs/SPEC.md)**.
 Module boundaries and limits: **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
+
+## Macros
+
+```brev
+macro unless(c t) = `(if ,c nil ,t).
+macro my_or(a b) = `(if ,a true ,b).
+
+unless(1 > 2 "hit").            # → "hit"
+unless(1 < 2 noisy("never")).   # the argument is a form: `noisy` is not called
+```
+
+A macro takes **forms**, not values: the template is copied with `,name` replaced by the
+argument form, and the result is evaluated in the caller's scope. That is what makes
+`unless`, `my_or`, `twice` behave like real control forms.
+
+**Not hygienic.** A name written inside a template resolves in the caller's scope, so a
+template can capture a caller variable of the same name. There is no `gensym` and no nested
+quasiquote. Those are named limits, not accidents — see [Limits](#limits).
+See [`examples/macros.brev`](examples/macros.brev).
 
 ## Install and run
 
@@ -129,6 +149,7 @@ checks|map(line).
 | filesystem (`:fs`) | `read`, `write`, `ls`, `glob` (`*`, `?`, `**`, absolute and `..` paths), `exists?`, `is_dir?`, `is_file?`, `mkdir`, `size`, `basename`, `dirname`, `path_join`, `ext` |
 | data | `dict`, `get`, `set`, `keys`, `vals`, `has?`, `json_parse`, `json_print` |
 | modules | `load("path")` under `:fs`, cycle-safe, idempotent |
+| macros | `macro name(params…) = `template` with `,param` substitution; arguments are forms, evaluated only when the expansion reaches them |
 | processes (`:proc`) | `exec(cmd args…)` → `{code out err}`; `args()` under `:env` |
 
 Paths always use `/` as the canonical separator: `glob`, `dirname`, `basename` and `path_join`
@@ -141,11 +162,13 @@ rustc 1.99.0, release profile. CI runs the same suite on `ubuntu-latest` and `wi
 
 | Claim | Evidence |
 |---|---|
-| 74 tests, all green | `cargo test` → `74 passed; 0 failed` |
+| 80 tests, all green | `cargo test` → `80 passed; 0 failed` |
 | CI green on two platforms | `gh run list` → `success` for the linux and windows jobs |
 | scripts run from a shebang | `brev install` → `which brev` → `./examples/shebang.brev` → `файлов .brev в /tmp: N` (N counted live), exit 0 |
 | hot reload in one process | `brev watch examples/live.brev` + three saves → `frame: 0 10` → `frame: 0 100` → `frame: 0 1000`, three `[reload]` lines |
 | `cond` evaluates only the taken branch | `cond false then undefined_fn() else 42.` → `42` |
+| macros are user-defined control forms | `brev run examples/macros.brev` → `unless(1 > 2 …) → сработало`, `twice(21) → 42`, `my_or → true true` |
+| macro arguments stay unevaluated | `unless(true undefined_fn())` → `nil`, no `E-UNBOUND`: the unused branch is never evaluated |
 | regex on real data | `brev run examples/regex_report.brev` → 51 lines matched in `/proc/meminfo`, `MemTotal` → 14 GB |
 | modules reuse code | `brev run examples/modules_demo.brev` → `sum 108 mean 18 spread 38` from `lib/stats.brev` |
 | glob is portable | `len(glob("./**/*.rs"))` → 65 files in the tools repo; the same pattern written with `\` returns the same |
@@ -172,8 +195,11 @@ Named, measured, not hidden:
   backreferences.
 - **`dump` writes definitions and data bindings, not side effects.** An image reloads the same
   functions and values; the original top-level `println` clauses are not replayed.
-- **Not yet**: user-defined macros (needs quasiquotation in the reader), static types, a package
-  ecosystem, an embedding ABI, FFI, LSP.
+- **Macros are templates, not hygienic macros.** `,name` substitutes a form into a template that
+  is then evaluated in the caller's scope; a template symbol can capture a caller variable of the
+  same name. No `gensym`, no nested quasiquote, no macro-expansion trace in diagnostics.
+- **Not yet**: static types (`--strict`), records, a bytecode VM, a package ecosystem, an
+  embedding ABI, FFI, LSP.
 - Python is not replaced wholesale: no standard library, no ecosystem. What is replaced is the
   file/text/JSON glue where a shell script or a Python one-liner used to be.
 
@@ -184,7 +210,7 @@ Named, measured, not hidden:
 - [x] **M2a** `dict` + JSON (zero deps) + `try`/`attempt` + `exec` under `:proc` + string `+`
 - [ ] **M2b** types (HM, `--strict`), records, arenas, bytecode VM
 - [x] **M2c** `glob`/`ls` and path operations under `:fs` (the Bash-glue set), portable separators
-- [x] **M3** regex, `format`, `load` modules, `cond`, 13 everyday primitives, `brev install` + shebang · [ ] user macros
+- [x] **M3** regex, `format`, `load` modules, `cond`, 13 everyday primitives, `brev install` + shebang, template macros (non-hygienic)
 - [ ] **M4** AOT via cranelift for frozen modules, Rust FFI, application runtime
 - [ ] **M5** networked live image, LSP
 

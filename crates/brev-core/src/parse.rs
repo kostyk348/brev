@@ -33,6 +33,8 @@ pub enum Tok {
     Backslash,
     Op(&'static str),
     Quote,
+    Backtick,
+    Comma,
     Underscore,
     KwIf,
     KwCond,
@@ -75,8 +77,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Error> {
             i += 1;
             continue;
         }
-        // commas are noise: accepted, never significant
-        if c.is_whitespace() || c == ',' {
+        if c.is_whitespace() {
             i += 1;
             continue;
         }
@@ -97,6 +98,14 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Error> {
             }
             '\'' => {
                 out.push(Token { tok: Tok::Quote, line });
+                i += 1;
+            }
+            '`' => {
+                out.push(Token { tok: Tok::Backtick, line });
+                i += 1;
+            }
+            ',' => {
+                out.push(Token { tok: Tok::Comma, line });
                 i += 1;
             }
             '\\' => {
@@ -265,6 +274,14 @@ pub struct Clause {
 
 pub enum Item {
     Clause(Clause),
+    /// `macro name(p1 p2) = `template.` — шаблон с квазицитированием:
+    /// внутри обратной кавычки `,x` подставляет форму аргумента.
+    Macro {
+        name: Rc<str>,
+        params: Vec<Rc<str>>,
+        template: Val,
+        line: u32,
+    },
     Binding { name: Rc<str>, body: Val, line: u32 },
     Expr(Val),
 }
@@ -287,6 +304,7 @@ impl Program {
         for it in &self.items {
             match it {
                 Item::Clause(c) => out.push(c.name.to_string()),
+                Item::Macro { name, .. } => out.push(name.to_string()),
                 Item::Binding { name, .. } => out.push(name.to_string()),
                 Item::Expr(_) => {}
             }
@@ -456,7 +474,7 @@ impl Parser {
     fn program(&mut self) -> Result<Program, Error> {
         let mut items = Vec::new();
         loop {
-            while matches!(self.peek(), Tok::Dot) {
+            while matches!(self.peek(), Tok::Dot | Tok::Comma) {
                 self.bump();
             }
             if matches!(self.peek(), Tok::Eof) {
@@ -469,6 +487,43 @@ impl Parser {
 
     fn item(&mut self) -> Result<Item, Error> {
         let line = self.line();
+        // `macro` — зарезервированное слово в начале клаузы.
+        if matches!(self.peek(), Tok::Name(n) if &**n == "macro") {
+            if let Tok::Name(name) = self.at(1).clone() {
+                if matches!(self.at(2), Tok::LParen) {
+                    self.bump(); // macro
+                    self.bump(); // имя
+                    let (params, _variadic) = self.params()?;
+                    if !matches!(self.peek(), Tok::Op("=")) {
+                        return Err(Error::new(ErrKind::Read, "expected `=` after the macro name")
+                            .at(line)
+                            .hint("macro unless(c t) = `if ,c then nil else ,t."));
+                    }
+                    self.bump();
+                    let raw = self.expr()?;
+                    // Тело макроса обязано быть квазицитатой: `…` — иначе
+                    // подставлять формы нечем.
+                    let template = match &raw {
+                        Val::List(items)
+                            if items.len() == 2
+                                && matches!(&items[0], Val::Sym(h) if &**h == "quasiquote") =>
+                        {
+                            items[1].clone()
+                        }
+                        _ => {
+                            return Err(Error::new(
+                                ErrKind::Read,
+                                "a macro body must be a quasiquote template".to_string(),
+                            )
+                            .at(line)
+                            .hint("macro unless(c t) = `if ,c then nil else ,t."))
+                        }
+                    };
+                    self.dot()?;
+                    return Ok(Item::Macro { name, params, template, line });
+                }
+            }
+        }
         if let Tok::Name(name) = self.peek().clone() {
             if matches!(self.at(1), Tok::Op("=")) {
                 self.bump(); // name
@@ -543,6 +598,9 @@ impl Parser {
         let mut params = Vec::new();
         let mut variadic = false;
         loop {
+            while matches!(self.peek(), Tok::Comma) {
+                self.bump(); // `f(a, b)` и `f(a b)` — одно и то же
+            }
             match self.peek().clone() {
                 Tok::RParen => {
                     self.bump();
@@ -748,6 +806,11 @@ impl Parser {
                 self.bump();
                 Ok(e)
             }
+            Tok::Backtick => {
+                self.bump();
+                let form = self.quasi()?;
+                Ok(Val::list(vec![Val::sym("quasiquote"), form]))
+            }
             Tok::KwCond => {
                 // cond — цепочка ленивых веток: cond c1 then v1 ... else v.
                 // Клауза заканчивается `.`, поэтому границы видны без скобок.
@@ -808,6 +871,90 @@ impl Parser {
         }
     }
 
+    /// Квазицитата: как `data()`, но `,expr` превращается в `(unquote expr)`.
+    fn quasi(&mut self) -> Result<Val, Error> {
+        let line = self.line();
+        match self.peek().clone() {
+            // Внутри шаблона `if`/`cond` разбираются как в обычном коде,
+            // чтобы `,x` можно было ставить и в условие, и в ветку.
+            Tok::KwIf => {
+                self.bump();
+                let cond = self.quasi()?;
+                if !matches!(self.peek(), Tok::KwThen) {
+                    return Err(Error::new(ErrKind::Read, "expected `then` in a macro template")
+                        .at(line)
+                        .hint("if cond then a else b"));
+                }
+                self.bump();
+                let a = self.quasi()?;
+                if !matches!(self.peek(), Tok::KwElse) {
+                    return Err(Error::new(ErrKind::Read, "expected `else` in a macro template")
+                        .at(line));
+                }
+                self.bump();
+                let b = self.quasi()?;
+                Ok(Val::list(vec![Val::sym("if"), cond, a, b]))
+            }
+            Tok::KwCond => {
+                self.bump();
+                let mut parts: Vec<Val> = vec![Val::sym("cond")];
+                loop {
+                    if matches!(self.peek(), Tok::KwElse) {
+                        self.bump();
+                        parts.push(self.quasi()?);
+                        break;
+                    }
+                    if matches!(self.peek(), Tok::Dot | Tok::Eof | Tok::RParen) {
+                        break;
+                    }
+                    let condition = self.quasi()?;
+                    if !matches!(self.peek(), Tok::KwThen) {
+                        return Err(Error::new(ErrKind::Read, "expected `then` in a macro template")
+                            .at(line));
+                    }
+                    self.bump();
+                    let value = self.quasi()?;
+                    parts.push(condition);
+                    parts.push(value);
+                }
+                Ok(Val::list(parts))
+            }
+            Tok::Comma => {
+                self.bump();
+                let inner = self.expr()?;
+                Ok(Val::list(vec![Val::sym("unquote"), inner]))
+            }
+            Tok::LParen => {
+                self.bump();
+                let mut items = Vec::new();
+                loop {
+                    match self.peek() {
+                        Tok::RParen => {
+                            self.bump();
+                            break;
+                        }
+                        Tok::Eof => {
+                            return Err(Error::new(ErrKind::Read, "unclosed quasiquote list")
+                                .at(line)
+                                .hint("close it with `)`"))
+                        }
+                        Tok::KwIf => {
+                            self.bump();
+                            items.push(Val::sym("if"));
+                        }
+                        Tok::KwCond => {
+                            self.bump();
+                            items.push(Val::sym("cond"));
+                        }
+                        _ => items.push(self.quasi()?),
+                    }
+                }
+                Ok(Val::list(items))
+            }
+            _ => self.data(),
+        }
+    }
+
     /// Data reader for `'…`: accepts literals, symbols, operator tokens and
     /// parenthesised lists, so a printed form parses back to the same value.
     fn data(&mut self) -> Result<Val, Error> {
@@ -826,6 +973,9 @@ impl Parser {
                             return Err(Error::new(ErrKind::Read, "unclosed data list")
                                 .at(line)
                                 .hint("close it with `)`"))
+                        }
+                        Tok::Comma => {
+                            self.bump(); // `'(a, b)` — та же пара
                         }
                         Tok::Dot => {
                             return Err(Error::new(ErrKind::Read, "`.` inside quoted data")
@@ -942,6 +1092,9 @@ impl Parser {
         if let Some(k) = known {
             if !variadic {
                 while args.len() < k {
+                    while matches!(self.peek(), Tok::Comma) {
+                        self.bump();
+                    }
                     match self.peek() {
                         Tok::RParen => {
                             if self.stage {
@@ -989,6 +1142,9 @@ impl Parser {
         }
         // unknown or variadic callee: the parser cannot close it for you
         loop {
+            while matches!(self.peek(), Tok::Comma) {
+                self.bump(); // вариативный вызов: `f(a, b)` = `f(a b)`
+            }
             match self.peek() {
                 Tok::RParen => {
                     self.bump();
@@ -1116,8 +1272,36 @@ mod tests {
         match &p.items[0] {
             Item::Clause(c) => c.body.to_string(),
             Item::Binding { body, .. } => body.to_string(),
+            Item::Macro { template, .. } => template.to_string(),
             Item::Expr(e) => e.to_string(),
         }
+    }
+
+    // ——— макросы: шаблон и `,подстановка` ———
+
+    #[test]
+    fn macro_template_keeps_unquotes() {
+        let p = parse_ok("macro unless(c t) = `(if ,c nil ,t).");
+        match &p.items[0] {
+            Item::Macro { name, params, template, .. } => {
+                assert_eq!(&**name, "unless");
+                assert_eq!(params.len(), 2);
+                assert_eq!(template.to_string(), "(if unquote(c) nil unquote(t))");
+            }
+            _ => panic!("ожидался macro"),
+        }
+    }
+
+    #[test]
+    fn macro_body_must_be_a_quasiquote() {
+        let err = super::parse("macro bad(x) = x + 1.").expect_err("шаблон без `");
+        assert!(err.msg.contains("quasiquote"), "сообщение: {}", err.msg);
+    }
+
+    #[test]
+    fn commas_are_still_noise_outside_templates() {
+        assert_eq!(body_of("x = f(a, b)."), "f(a b)");
+        assert_eq!(body_of("x = '(1, 2)."), "(quote (1 2))");
     }
 
     #[test]

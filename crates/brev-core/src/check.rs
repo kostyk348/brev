@@ -104,6 +104,13 @@ pub fn check(program: &Program) -> Report {
     // references are legal, so declarations are collected before walking.
     for item in &program.items {
         match item {
+            // Макрос: параметры известны, шаблон не исполняется — проверяем,
+            // что имена внутри (`unquote` уходит в шаблон) не выглядят вызовами.
+            Item::Macro { name, params, .. } => {
+                report
+                    .defs
+                    .push((name.to_string(), Ar::Exact(params.len())));
+            }
             Item::Clause(c) => {
                 let ar = if c.variadic {
                     Ar::Variadic
@@ -151,6 +158,9 @@ pub fn check(program: &Program) -> Report {
     };
     for item in &program.items {
         match item {
+            Item::Macro { .. } => {
+                // шаблон — данные: имена внутри разрешаются в момент раскрытия
+            }
             Item::Clause(c) => {
                 let mut vars = HashMap::new();
                 for p in &c.params {

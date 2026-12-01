@@ -1,0 +1,18 @@
+# macros.brev — свои управляющие формы: шаблон с подстановкой `,имя`.
+caps(:fs).
+
+# while ещё нет в языке — но его можно определить макросом
+macro unless(c t) = `(if ,c nil ,t).
+macro my_or(a b) = `(if ,a true ,b).
+macro twice(x) = `(+ ,x ,x).
+
+noisy(tag) = println("ВЕТКА:", tag).
+
+println("unless(1 > 2 …) →", unless(1 > 2 "сработало")).
+unless(1 < 2 noisy("не сработает — аргумент не вычисляется")).
+unless(1 > 2 noisy("сработает")).
+println("my_or →", my_or(false true), my_or(true false)).
+println("twice(21) →", twice(21)).
+
+# аргументы — формы, а не значения: ветку можно не вычислять вовсе
+println("twice(x) не падает на делении:", twice(6 / 2)).

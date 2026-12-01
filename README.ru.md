@@ -7,7 +7,7 @@
 `fact(n) = 1 when n <= 1.` · `fact(n) = n * fact(n - 1).` · hot reload · эффекты под capabilities · детерминированные бюджеты
 
 [![CI](https://github.com/kostyk348/brev/actions/workflows/ci.yml/badge.svg)](https://github.com/kostyk348/brev/actions/workflows/ci.yml)
-[![tests](https://img.shields.io/badge/tests-74%20passing-22c55e)](#пруфы)
+[![tests](https://img.shields.io/badge/tests-80%20passing-22c55e)](#пруфы)
 [![Rust](https://img.shields.io/badge/rust-2021%2C%20zero%20deps-orange)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
@@ -33,6 +33,7 @@ LLM надёжно пишет `f(a, b)` и `a + b * c`. Ломается он н
 | `dict`, `json_parse`, `json_print`, `try` | клей-скрипты: JSON на входе, словарь на выходе, ошибки как значения |
 | `matches?`/`find`/`find_all`/`replace` | regex внутри языка: разбор логов и `/proc` без второго рантайма |
 | `load("lib.brev")` | модули: библиотека функций на несколько скриптов, с защитой от циклов |
+| `macro unless(c t) = `(if ,c nil ,t).` | свои управляющие формы; аргументы — **формы**, невыбранные ветки не вычисляются |
 | `exec(...)` под `caps(:proc)` | запуск реального процесса и `{code out err}`; шелл закрыт, пока не выдан |
 
 Один и тот же смысл, замер: **60 лексем (s-expr) → 43 лексемы (BREV), −28 %**.
@@ -62,6 +63,25 @@ println(format("среднее = {}", mean(list(4 8 15 16 23 42)))).
 Полная грамматика и восемь правил однозначности — **[docs/SYNTAX.md](docs/SYNTAX.md)**.
 Требования и конфликты — **[docs/SPEC.md](docs/SPEC.md)**.
 Границы модулей и пределы — **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
+
+## Макросы
+
+```brev
+macro unless(c t) = `(if ,c nil ,t).
+macro my_or(a b) = `(if ,a true ,b).
+
+unless(1 > 2 "сработало").        # → "сработало"
+unless(1 < 2 noisy("никогда")).   # аргумент — форма: noisy не вызывается
+```
+
+Макрос получает **формы**, а не значения: шаблон копируется с подстановкой `,имя`, результат
+вычисляется в области вызова. Поэтому `unless`, `my_or`, `twice` ведут себя как настоящие
+управляющие формы.
+
+**Макросы не гигиеничны.** Имя из шаблона разрешается в области вызывающего кода, то есть
+шаблон может «поймать» одноимённую переменную. Ни `gensym`, ни вложенной квазицитаты нет —
+это названные границы, а не случайность, см. [Пределы](#пределы).
+См. [`examples/macros.brev`](examples/macros.brev).
 
 ## Сборка и запуск
 
@@ -129,6 +149,7 @@ checks|map(line).
 | файлы (`:fs`) | `read`, `write`, `ls`, `glob` (`*`, `?`, `**`, абсолютные пути и `..`), `exists?`, `is_dir?`, `is_file?`, `mkdir`, `size`, `basename`, `dirname`, `path_join`, `ext` |
 | данные | `dict`, `get`, `set`, `keys`, `vals`, `has?`, `json_parse`, `json_print` |
 | модули | `load("path")` под `:fs`, без циклов, идемпотентно |
+| макросы | `macro имя(параметры…) = `шаблон` с подстановкой `,параметр`; аргументы — формы, вычисляются только если до них дошло раскрытие |
 | процессы (`:proc`) | `exec(cmd args…)` → `{code out err}`; `args()` под `:env` |
 
 Канонический разделитель пути — `/`: `glob`, `dirname`, `basename` и `path_join` принимают и `\`,
@@ -141,11 +162,13 @@ rustc 1.99.0, release. CI гоняет тот же набор на `ubuntu-lates
 
 | Утверждение | Доказательство |
 |---|---|
-| 74 теста зелёные | `cargo test` → `74 passed; 0 failed` |
+| 80 тестов зелёные | `cargo test` → `80 passed; 0 failed` |
 | CI зелёный на двух платформах | `gh run list` → `success` и для linux-, и для windows-job |
 | скрипт запускается из shebang | `brev install` → `which brev` → `./examples/shebang.brev` → `файлов .brev в /tmp: N` (считается на месте), exit 0 |
 | hot reload в одном процессе | `brev watch examples/live.brev` + три сохранения → `frame: 0 10` → `frame: 0 100` → `frame: 0 1000`, три строки `[reload]` |
 | `cond` считает только выбранную ветку | `cond false then undefined_fn() else 42.` → `42` |
+| макросы — свои управляющие формы | `brev run examples/macros.brev` → `unless(1 > 2 …) → сработало`, `twice(21) → 42`, `my_or → true true` |
+| аргументы макроса не вычисляются заранее | `unless(true undefined_fn())` → `nil`, без `E-UNBOUND`: неиспользованная ветка не считается |
 | regex на реальных данных | `brev run examples/regex_report.brev` → 51 строка из `/proc/meminfo`, `MemTotal` → 14 ГБ |
 | модули переиспользуют код | `brev run examples/modules_demo.brev` → `сумма 108 среднее 18 разброс 38` из `lib/stats.brev` |
 | glob переносим | `len(glob("./**/*.rs"))` → 65 файлов в репозитории tools; тот же шаблон с `\` даёт столько же |
@@ -172,8 +195,11 @@ rustc 1.99.0, release. CI гоняет тот же набор на `ubuntu-lates
   квантификаторы, обратные ссылки.
 - **`dump` пишет определения и привязки данных, не побочные эффекты.** Образ поднимает те же
   функции и значения; исходные `println` верхнего уровня не проигрываются.
-- **Пока нет**: пользовательских макросов (нужно квазицитирование в ридере), статических типов,
-  экосистемы пакетов, ABI для встраивания, FFI, LSP.
+- **Макросы — шаблонные, не гигиенические.** `,имя` подставляет форму в шаблон, который
+  вычисляется в области вызова; символ шаблона может «поймать» одноимённую переменную
+  вызывающего кода. Нет `gensym`, вложенной квазицитаты и трассировки раскрытия в диагностике.
+- **Пока нет**: статических типов (`--strict`), records, байткод-VM, экосистемы пакетов,
+  ABI для встраивания, FFI, LSP.
 - Python не заменяется целиком: нет стандартной библиотеки и экосистемы. Заменяется клей для
   файлов, текста и JSON — то, где раньше был shell-скрипт или однострочник на Python.
 
@@ -184,7 +210,7 @@ rustc 1.99.0, release. CI гоняет тот же набор на `ubuntu-lates
 - [x] **M2a** `dict` + JSON (без зависимостей) + `try`/`attempt` + `exec` под `:proc` + строковый `+`
 - [ ] **M2b** типы (HM, `--strict`), records, арены, байткод-VM
 - [x] **M2c** `glob`/`ls` и операции над путями под `:fs` (Bash-клей), переносимые разделители
-- [x] **M3** regex, `format`, модули `load`, `cond`, 13 повседневных примитивов, `brev install` + shebang · [ ] пользовательские макросы
+- [x] **M3** regex, `format`, модули `load`, `cond`, 13 повседневных примитивов, `brev install` + shebang, шаблонные макросы (не гигиенические)
 - [ ] **M4** AOT через cranelift для «замороженных» модулей, FFI к Rust, рантайм приложений
 - [ ] **M5** сетевой живой образ, LSP
 
