@@ -1,0 +1,7 @@
+# stats.brev — библиотека: подключается через load(), капов не требует.
+sum(xs) = xs|reduce(add 0).
+mean(xs) = sum(xs) / len(xs).
+
+sorted(xs) = xs|fold(\(acc x) push(x acc) '())|sort().
+
+median(xs) = xs|sorted()|mid().

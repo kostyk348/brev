@@ -112,6 +112,13 @@ Every number below is from a real run on Windows 11, rustc 1.97.1, release profi
 - [ ] **M4** AOT via cranelift for frozen modules, Rust FFI, application runtime
 - [ ] **M5** networked live image, LSP
 
+## Modules and format (M3)
+
+`load("examples/lib/stats.brev")` runs another program into the current image — functions and
+data become visible to the caller; loading the same path twice is a no-op, and the loaded-path
+list in the VM breaks A→B→A cycles. `format("{} + {} = {}" 2 3 5)` substitutes positionally,
+strings land without quotes. See [`examples/modules_demo.brev`](examples/modules_demo.brev).
+
 ## Regex (M3)
 
 `matches?`, `find`, `find_all`, `replace` — a zero-dependency matcher with `.`, `*`, `+`, `?`,

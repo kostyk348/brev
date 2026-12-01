@@ -120,6 +120,7 @@ pub const BUILTINS: &[BuiltinDef] = &[
     b("upper", Some(1), Cap::Pure),
     b("lower", Some(1), Cap::Pure),
     b("trim", Some(1), Cap::Pure),
+    b("format", None, Cap::Pure),
     // regex без зависимостей: свой матчер (M3, текстовый клей вместо Python)
     b("matches?", Some(2), Cap::Pure),
     b("find", Some(2), Cap::Pure),
@@ -138,6 +139,7 @@ pub const BUILTINS: &[BuiltinDef] = &[
     // effects (gated)
     b("read", Some(1), Cap::Fs),
     // M2c: пути и каталоги — то, из чего состоит bash-скрипт
+    b("load", Some(1), Cap::Fs),
     b("ls", Some(1), Cap::Fs),
     b("glob", Some(1), Cap::Fs),
     b("exists?", Some(1), Cap::Fs),

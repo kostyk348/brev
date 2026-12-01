@@ -1,0 +1,8 @@
+# modules_demo.brev — переиспользование кода вместо копипасты.
+caps(:fs).
+load("examples/lib/stats.brev").
+
+nums = list(4 8 15 16 23 42).
+println(format("числа: {} их {}", nums, len(nums))).
+println(format("сумма: {} среднее: {}", sum(nums), mean(nums))).
+println(format("шаблон без значения: {}", "x")).

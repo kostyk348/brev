@@ -23,6 +23,9 @@ pub struct Vm {
     pub caps: u32,
     pub args: Vec<String>,
     pub rng: u64,
+    /// Уже загруженные модули (абсолютные пути): повторный `load` — без эффекта,
+    /// поэтому цикл A→B→A не зацикливается.
+    pub loaded: Vec<String>,
 }
 
 impl Default for Vm {
@@ -40,6 +43,7 @@ impl Vm {
             trace: false,
             caps: 0,
             args: Vec::new(),
+            loaded: Vec::new(),
             rng: 0x2545_F491_4F6C_DD1D,
         }
     }
@@ -977,6 +981,40 @@ fn call_builtin(vm: &mut Vm, name: &str, args: Vec<Val>, env: &Env) -> Result<Va
                 .map(|result| Val::string(result))
                 .map_err(|e| Error::new(ErrKind::Runtime, format!("регэксп {:?}: {}", pattern, e)))
         }
+        // ——— модули и форматирование (M3) ———
+        "load" => {
+            let path = need_str("load", &args[0])?;
+            let absolute = std::fs::canonicalize(path)
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|_| path.to_string());
+            if vm.loaded.iter().any(|loaded| loaded == &absolute) {
+                return Ok(Val::Nil); // уже загружен: повторный load бесшумен и безвреден
+            }
+            let source = std::fs::read_to_string(path)
+                .map_err(|e| Error::new(ErrKind::Io, format!("load {:?}: {}", path, e)))?;
+            let program = crate::parse::parse(&source)
+                .map_err(|e| Error::new(ErrKind::Read, format!("load {:?}: {}", path, e.msg)))?;
+            vm.loaded.push(absolute);
+            load(vm, &program, env)
+        }
+        "format" => {
+            let template = need_str("format", &args[0])?.to_string();
+            let mut out = String::with_capacity(template.len());
+            let mut values = args[1..].iter();
+            let mut rest = template.as_str();
+            while let Some(position) = rest.find("{}") {
+                out.push_str(&rest[..position]);
+                match values.next() {
+                    // Строки подставляются без кавычек — это текст для человека.
+                    Some(Val::Str(text)) => out.push_str(text),
+                    Some(value) => out.push_str(&value.to_string()),
+                    None => out.push_str("{}"),
+                }
+                rest = &rest[position + 2..];
+            }
+            out.push_str(rest);
+            Ok(Val::string(out))
+        }
         "env" => {
             let key = need_str("env", &args[0])?;
             match std::env::var(key) {
@@ -996,6 +1034,37 @@ fn call_builtin(vm: &mut Vm, name: &str, args: Vec<Val>, env: &Env) -> Result<Va
 mod tests {
     use super::*;
     use crate::parse::parse;
+
+    // ——— M3: модули и format ———
+
+    #[test]
+    fn format_substitutes_placeholders() {
+        let (mut vm, env) = fresh();
+        let value = run(&mut vm, &env, "format(\"{} + {} = {}\" 2 3 5).").expect("format");
+        assert_eq!(value.to_string().trim_matches('"'), "2 + 3 = 5");
+        let value = run(&mut vm, &env, "format(\"{} и {}\" 1).").expect("format");
+        assert_eq!(value.to_string().trim_matches('"'), "1 и {}");
+    }
+
+    #[test]
+    fn load_brings_functions_into_the_image_and_is_idempotent() {
+        let path = std::env::temp_dir().join("brev_mod_test.brev");
+        std::fs::write(&path, "double(x) = x * 2.\n").expect("запись модуля");
+        let source = format!(
+            "load(\"{}\").\nload(\"{}\").\nprintln(delta).\ndouble(21).",
+            path.display(),
+            path.display()
+        );
+        let (mut vm, env) = fresh();
+        vm.caps |= Cap::Fs.bit();
+        // сначала объявим delta, чтобы последняя строка дала double(21) = 42
+        let value = run(&mut vm, &env, "delta = 0.").expect("delta");
+        assert!(matches!(value, Val::Int(0)));
+        let value = run(&mut vm, &env, &source).expect("load");
+        assert!(matches!(value, Val::Int(42)), "получили {:?}", value);
+        let _ = std::fs::remove_file(&path);
+    }
+
 
     fn fresh() -> (Vm, Env) {
         (Vm::new(), value::Scope::child(None))
