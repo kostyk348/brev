@@ -112,6 +112,13 @@ Every number below is from a real run on Windows 11, rustc 1.97.1, release profi
 - [ ] **M4** AOT via cranelift for frozen modules, Rust FFI, application runtime
 - [ ] **M5** networked live image, LSP
 
+## Regex (M3)
+
+`matches?`, `find`, `find_all`, `replace` — a zero-dependency matcher with `.`, `*`, `+`, `?`,
+`[a-z]`/`[^…]` classes, `\d \w \s` and their negations, and **line-aware** `^`/`$` anchors
+(what grep means). Not supported, by design: alternation, capture groups, lazy quantifiers.
+See [`examples/regex_report.brev`](examples/regex_report.brev).
+
 ## Filesystem (M2c)
 
 `ls`, `glob` (`*`, `?`, `**`), `exists?`, `is_dir?`, `is_file?`, `mkdir`, `size`,

@@ -20,6 +20,7 @@ pub mod eval;
 pub mod fmt;
 pub mod json;
 pub mod parse;
+pub mod rx;
 pub mod value;
 
 pub use error::{ErrKind, Error};

@@ -1,0 +1,34 @@
+# regex_report.brev — текстовый клей вместо Python: regex + числа + отчёт.
+# Запуск: brev run examples/regex_report.brev
+caps(:fs).
+
+meminfo = read("/proc/meminfo").
+
+# 1) построчный поиск (якоря ^ и $ работают как в grep)
+total_line = find("^MemTotal: +[0-9]+ +kB" meminfo).
+println("строка MemTotal:", total_line).
+
+avail_line = find("^MemAvailable: +[0-9]+ +kB" meminfo).
+println("строка MemAvailable:", avail_line).
+
+# 2) числа из найденной строки
+total_kb = find("[0-9]+" total_line).
+println("MemTotal, кБ:", total_kb, "→ ГБ:", int(total_kb) / 1048576).
+
+# 3) замена по шаблону: выкинуть подпись и единицы, останется число
+number_only = replace("^[A-Za-z]+: +" "" (replace(" +kB$" "" total_line)).
+println("после двух замен:", number_only).
+
+# 4) валидация формата — значение, не исключение
+println("это формат MemTotal?", matches?("^MemTotal: +[0-9]+ +kB$" total_line)).
+println("а это?", matches?("^MemTotal: +[0-9]+ +kB$" "hello")).
+
+# 5) сколько всего строк вида «Name: N kB»
+all_lines = find_all("^[A-Za-z()_]+: +[0-9]+ +kB" meminfo).
+println("таких строк:", len(all_lines)).
+println("примеры:", nth(all_lines 0), "||", nth(all_lines 1)).
+
+# 6) сломанный шаблон — ошибка как значение
+broken = attempt(\() find("[" meminfo)).
+println("сломанный шаблон поймали?", not (has("ok" broken))).
+println("сообщение:", get("error" broken)).

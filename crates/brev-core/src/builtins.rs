@@ -120,6 +120,11 @@ pub const BUILTINS: &[BuiltinDef] = &[
     b("upper", Some(1), Cap::Pure),
     b("lower", Some(1), Cap::Pure),
     b("trim", Some(1), Cap::Pure),
+    // regex без зависимостей: свой матчер (M3, текстовый клей вместо Python)
+    b("matches?", Some(2), Cap::Pure),
+    b("find", Some(2), Cap::Pure),
+    b("find_all", Some(2), Cap::Pure),
+    b("replace", Some(3), Cap::Pure),
     // output
     b("prn", None, Cap::Pure),
     b("println", None, Cap::Pure),

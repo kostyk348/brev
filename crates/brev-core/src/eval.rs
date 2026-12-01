@@ -939,6 +939,44 @@ fn call_builtin(vm: &mut Vm, name: &str, args: Vec<Val>, env: &Env) -> Result<Va
                 .unwrap_or_default();
             Ok(Val::string(extension))
         }
+        // ——— regex (M3): шаблон первым, текст последним (правило конвейера) ———
+        "matches?" => {
+            let pattern = need_str("matches?", &args[0])?;
+            let text = need_str("matches?", &args[1])?;
+            crate::rx::is_match(pattern, text)
+                .map(Val::Bool)
+                .map_err(|e| Error::new(ErrKind::Runtime, format!("регэксп {:?}: {}", pattern, e)))
+        }
+        "find" => {
+            let pattern = need_str("find", &args[0])?;
+            let text = need_str("find", &args[1])?;
+            let found = crate::rx::find_all(pattern, text)
+                .map_err(|e| Error::new(ErrKind::Runtime, format!("регэксп {:?}: {}", pattern, e)))?;
+            Ok(match found.first() {
+                Some((start, end)) => Val::string(text[*start..*end].to_string()),
+                None => Val::Str("".into()),
+            })
+        }
+        "find_all" => {
+            let pattern = need_str("find_all", &args[0])?;
+            let text = need_str("find_all", &args[1])?;
+            let found = crate::rx::find_all(pattern, text)
+                .map_err(|e| Error::new(ErrKind::Runtime, format!("регэксп {:?}: {}", pattern, e)))?;
+            Ok(Val::list(
+                found
+                    .iter()
+                    .map(|(start, end)| Val::string(text[*start..*end].to_string()))
+                    .collect(),
+            ))
+        }
+        "replace" => {
+            let pattern = need_str("replace", &args[0])?;
+            let tool = need_str("replace", &args[1])?;
+            let text = need_str("replace", &args[2])?;
+            crate::rx::replace(pattern, text, tool)
+                .map(|result| Val::string(result))
+                .map_err(|e| Error::new(ErrKind::Runtime, format!("регэксп {:?}: {}", pattern, e)))
+        }
         "env" => {
             let key = need_str("env", &args[0])?;
             match std::env::var(key) {
