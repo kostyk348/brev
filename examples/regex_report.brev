@@ -1,5 +1,6 @@
 # regex_report.brev — текстовый клей вместо Python: regex + числа + отчёт.
 # Запуск: brev run examples/regex_report.brev
+caps(:env).
 caps(:fs).
 
 # путь можно передать аргументом: так тест сравнивает одинаковый вход
