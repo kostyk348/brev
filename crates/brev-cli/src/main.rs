@@ -659,6 +659,16 @@ fn cmd_caps() -> i32 {
 }
 
 fn main() {
+    // A closed stdout (`brev ... | head`) must end the process quietly, not with
+    // a panic message: every other command line tool behaves that way.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let text = info.to_string();
+        if text.contains("failed printing to stdout") || text.contains("Broken pipe") {
+            std::process::exit(0);
+        }
+        default_hook(info);
+    }));
     // The interpreter recurses on the Rust stack (eval -> apply -> eval). A
     // 1 MB Windows main-thread stack would overflow long before the logical
     // depth limit, so the whole CLI runs on a 32 MB stack: depth 512 * ~8

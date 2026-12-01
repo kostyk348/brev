@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.1 — 2026-12-01
+
+- **Fixed**: `brev run app.brev | head` panicked with `failed printing to stdout` when the reader
+  closed the pipe. The print builtins now ignore write errors, and the CLI turns a broken-pipe panic
+  into a quiet exit 0 — the behaviour every shell tool has. Found while verifying the published 0.3.0
+  asset, not in a test: the test suite never closes stdout early.
+
 ## 0.3.0 — 2026-12-01 (M2a: glue)
 
 The slice that makes BREV usable as a script instead of only as a language demo.

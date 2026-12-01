@@ -418,6 +418,16 @@ fn catchable(e: &Error) -> bool {
     )
 }
 
+/// Printing must never abort a script: when stdout is a closed pipe (`| head`),
+/// the write fails and we keep going, like every shell tool does.
+fn write_out(s: &str) {
+    use std::io::Write;
+    let stdout = std::io::stdout();
+    let mut lock = stdout.lock();
+    let _ = lock.write_all(s.as_bytes());
+    let _ = lock.flush();
+}
+
 fn call_builtin(vm: &mut Vm, name: &str, args: Vec<Val>, env: &Env) -> Result<Val, Error> {
     // Named aliases of the infix operators: `add`/`sub`/… are the same
     // functions, reachable as values (e.g. `reduce(add 0 xs)`).
@@ -789,18 +799,16 @@ fn call_builtin(vm: &mut Vm, name: &str, args: Vec<Val>, env: &Env) -> Result<Va
         "trim" => Ok(Val::string(need_str("trim", &args[0])?.trim())),
         "prn" => {
             let parts: Vec<String> = args.iter().map(|v| v.to_string()).collect();
-            println!("{}", parts.join(" "));
+            write_out(&format!("{}\n", parts.join(" ")));
             Ok(Val::Nil)
         }
         "println" => {
             let parts: Vec<String> = args.iter().map(|v| v.render()).collect();
-            println!("{}", parts.join(" "));
+            write_out(&format!("{}\n", parts.join(" ")));
             Ok(Val::Nil)
         }
         "print" => {
-            use std::io::Write;
-            print!("{}", args[0].render());
-            let _ = std::io::stdout().flush();
+            write_out(&args[0].render());
             Ok(Val::Nil)
         }
         "type" => Ok(Val::string(args[0].type_name())),
