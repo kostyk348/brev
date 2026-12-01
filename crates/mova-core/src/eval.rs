@@ -1,0 +1,881 @@
+//! Evaluator: clause dispatch, special forms, fuel, depth, capabilities.
+//!
+//! Determinism contract (see ARCHITECTURE.md):
+//! * same source + same fuel + same caps => same value or same error;
+//! * no primitive panics on user data: overflow, div-by-zero, OOB, deep
+//!   recursion all become `Error`;
+//! * `fuel` counts evaluation steps, not wall-clock, so an error is reproducible
+//!   on any machine.
+
+use std::rc::Rc;
+
+use crate::builtins::{self, Cap, BUILTINS};
+use crate::error::{ErrKind, Error};
+use crate::parse::{Item, Program};
+use crate::value::{self, Closure, Env, FnClause, Val};
+
+pub struct Vm {
+    /// 0 = unlimited (debug only); otherwise a hard step budget.
+    pub fuel: u64,
+    pub depth: u32,
+    pub max_depth: u32,
+    pub trace: bool,
+    pub caps: u32,
+    pub args: Vec<String>,
+    pub rng: u64,
+}
+
+impl Default for Vm {
+    fn default() -> Self {
+        Vm::new()
+    }
+}
+
+impl Vm {
+    pub fn new() -> Self {
+        Vm {
+            fuel: 10_000_000,
+            depth: 0,
+            max_depth: 512,
+            trace: false,
+            caps: 0,
+            args: Vec::new(),
+            rng: 0x2545_F491_4F6C_DD1D,
+        }
+    }
+
+    pub fn allow_cap(&mut self, c: Cap) {
+        self.caps |= c.bit();
+    }
+
+    pub fn permits(&self, c: Cap) -> bool {
+        c == Cap::Pure || (self.caps & c.bit()) != 0
+    }
+
+    pub fn declared_caps(&self) -> Vec<&'static str> {
+        Cap::all()
+            .iter()
+            .filter(|c| self.permits(**c))
+            .map(|c| c.key())
+            .collect()
+    }
+
+    #[inline]
+    fn tick(&mut self) -> Result<(), Error> {
+        if self.fuel != 0 {
+            if self.fuel <= 1 {
+                self.fuel = 1;
+                return Err(Error::new(ErrKind::Fuel, "step budget exhausted")
+                    .hint("raise `--fuel N` (0 = unlimited), or look for unbounded recursion"));
+            }
+            self.fuel -= 1;
+        }
+        Ok(())
+    }
+}
+
+fn arity_err(who: &str, want: usize, got: usize) -> Error {
+    Error::new(
+        ErrKind::Arity,
+        format!("`{}` expects {} argument(s), got {}", who, want, got),
+    )
+    .hint("check the call site")
+}
+
+fn type_err(who: &str, want: &str, got: &Val) -> Error {
+    Error::new(
+        ErrKind::Type,
+        format!("`{}` expects {}, got {} ({})", who, want, got.type_name(), got),
+    )
+}
+
+/// Load a parsed program into the live image.
+///
+/// Order matters and is deliberate:
+/// 1. every function group is defined first, so clauses may reference each
+///    other regardless of source order;
+/// 2. bindings and expression statements then run top to bottom (script
+///    semantics). Re-loading the same program into the same image is exactly
+///    what hot reload does.
+pub fn load(vm: &mut Vm, program: &Program, env: &Env) -> Result<Val, Error> {
+    let mut groups: Vec<(Rc<str>, Vec<FnClause>)> = Vec::new();
+    for item in &program.items {
+        if let Item::Clause(c) = item {
+            let fc = FnClause {
+                params: c.params.clone(),
+                variadic: c.variadic,
+                guard: c.guard.clone(),
+                body: c.body.clone(),
+            };
+            match groups.iter_mut().find(|(n, _)| *n == c.name) {
+                Some((_, v)) => v.push(fc),
+                None => groups.push((c.name.clone(), vec![fc])),
+            }
+        }
+    }
+    for (name, clauses) in groups {
+        value::define_rc(
+            env,
+            name.clone(),
+            Val::Fn(Rc::new(Closure { name, clauses, env: env.clone() })),
+        );
+    }
+
+    let mut last = Val::Nil;
+    for item in &program.items {
+        match item {
+            Item::Binding { name, body, .. } => {
+                let v = eval(vm, body, env)?;
+                value::define_rc(env, name.clone(), v.clone());
+                last = v;
+            }
+            Item::Expr(e) => last = eval(vm, e, env)?,
+            Item::Clause(_) => {}
+        }
+    }
+    Ok(last)
+}
+
+pub fn eval(vm: &mut Vm, form: &Val, env: &Env) -> Result<Val, Error> {
+    vm.tick()?;
+    match form {
+        Val::Sym(s) => match value::lookup(env, s) {
+            Some(v) => Ok(v),
+            // Primitives live in the table, not in the image: a binding with the
+            // same name still shadows them, because the environment wins.
+            None => match builtins::index_of(s) {
+                Some(i) => Ok(Val::Builtin(i)),
+                None => Err(Error::new(ErrKind::Unbound, format!("unbound name `{}`", s))
+                    .hint(format!("define it first: {} = ... .", s))),
+            },
+        },
+        Val::List(items) => {
+            if items.is_empty() {
+                return Ok(Val::Nil);
+            }
+            if let Val::Sym(name) = &items[0] {
+                if let Some(r) = special(vm, name, &items[1..], env) {
+                    return r;
+                }
+            }
+            let f = eval(vm, &items[0], env)?;
+            let mut args = Vec::with_capacity(items.len().saturating_sub(1));
+            for a in &items[1..] {
+                args.push(eval(vm, a, env)?);
+            }
+            apply(vm, f, args, env)
+        }
+        v => Ok(v.clone()),
+    }
+}
+
+/// Special forms are recognised by head name *before* arguments are evaluated.
+fn special(vm: &mut Vm, name: &str, args: &[Val], env: &Env) -> Option<Result<Val, Error>> {
+    let r = match name {
+        "quote" => quote_form(args),
+        "if" => if_form(vm, args, env),
+        "lambda" => lambda_form(args, env),
+        "and" => and_form(vm, args, env),
+        "or" => or_form(vm, args, env),
+        "caps" => caps_form(vm, args),
+        "dbg" => dbg_form(vm, args, env),
+        _ => return None,
+    };
+    Some(r)
+}
+
+fn quote_form(args: &[Val]) -> Result<Val, Error> {
+    if args.len() != 1 {
+        return Err(arity_err("quote", 1, args.len()));
+    }
+    Ok(args[0].clone())
+}
+
+fn if_form(vm: &mut Vm, args: &[Val], env: &Env) -> Result<Val, Error> {
+    if args.len() != 3 && args.len() != 2 {
+        return Err(arity_err("if", 3, args.len()).hint("if cond then a else b"));
+    }
+    let cond = eval(vm, &args[0], env)?;
+    if cond.truthy() {
+        eval(vm, &args[1], env)
+    } else if args.len() == 3 {
+        eval(vm, &args[2], env)
+    } else {
+        Ok(Val::Nil)
+    }
+}
+
+fn lambda_form(args: &[Val], env: &Env) -> Result<Val, Error> {
+    if args.len() != 2 {
+        return Err(arity_err("lambda", 2, args.len()));
+    }
+    let params_form = &args[0];
+    let params_list = params_form
+        .as_list()
+        .ok_or_else(|| type_err("lambda", "a parameter list", params_form))?;
+    let mut params = Vec::with_capacity(params_list.len());
+    for p in params_list {
+        match p {
+            Val::Sym(s) => params.push(s.clone()),
+            other => return Err(type_err("lambda", "symbols as parameters", other)),
+        }
+    }
+    Ok(Val::Fn(Rc::new(Closure {
+        name: Rc::from("<lambda>"),
+        clauses: vec![FnClause {
+            params,
+            variadic: false,
+            guard: None,
+            body: args[1].clone(),
+        }],
+        env: env.clone(),
+    })))
+}
+
+fn and_form(vm: &mut Vm, args: &[Val], env: &Env) -> Result<Val, Error> {
+    let mut last = Val::Bool(true);
+    for a in args {
+        last = eval(vm, a, env)?;
+        if !last.truthy() {
+            return Ok(last);
+        }
+    }
+    Ok(last)
+}
+
+fn or_form(vm: &mut Vm, args: &[Val], env: &Env) -> Result<Val, Error> {
+    for a in args {
+        let v = eval(vm, a, env)?;
+        if v.truthy() {
+            return Ok(v);
+        }
+    }
+    Ok(Val::Bool(false))
+}
+
+fn caps_form(vm: &mut Vm, args: &[Val]) -> Result<Val, Error> {
+    for a in args {
+        match a {
+            Val::Key(k) => match Cap::from_key(k) {
+                Some(c) => vm.allow_cap(c),
+                None => {
+                    return Err(Error::new(
+                        ErrKind::Capability,
+                        format!("unknown capability `:{}`", k),
+                    )
+                    .hint("known: :fs :time :rand :env"))
+                }
+            },
+            other => return Err(type_err("caps", "capability keywords like :fs", other)),
+        }
+    }
+    Ok(Val::Nil)
+}
+
+fn dbg_form(vm: &mut Vm, args: &[Val], env: &Env) -> Result<Val, Error> {
+    if args.len() != 1 {
+        return Err(arity_err("dbg", 1, args.len()));
+    }
+    let v = eval(vm, &args[0], env)?;
+    eprintln!("[dbg] {} => {}", args[0], v);
+    Ok(v)
+}
+
+fn arity_matches(c: &FnClause, n: usize) -> bool {
+    if c.variadic {
+        n + 1 >= c.params.len()
+    } else {
+        n == c.params.len()
+    }
+}
+
+fn bind_params(env: &Env, c: &FnClause, args: &[Val]) {
+    if c.variadic {
+        let k = c.params.len();
+        if k == 0 {
+            value::define(env, "args", Val::list(args.to_vec()));
+            return;
+        }
+        let fixed = k - 1;
+        for i in 0..fixed {
+            if let (Some(p), Some(a)) = (c.params.get(i), args.get(i)) {
+                value::define_rc(env, p.clone(), a.clone());
+            }
+        }
+        let rest: Vec<Val> = args[fixed.min(args.len())..].to_vec();
+        if let Some(last) = c.params.last() {
+            value::define_rc(env, last.clone(), Val::list(rest));
+        }
+    } else {
+        for (p, a) in c.params.iter().zip(args.iter()) {
+            value::define_rc(env, p.clone(), a.clone());
+        }
+    }
+}
+
+pub fn apply(vm: &mut Vm, f: Val, args: Vec<Val>, env: &Env) -> Result<Val, Error> {
+    match f {
+        Val::Fn(c) => {
+            if vm.depth >= vm.max_depth {
+                return Err(Error::new(
+                    ErrKind::Depth,
+                    format!("recursion depth {} exceeded", vm.max_depth),
+                )
+                .hint("rewrite with an accumulator, or raise `--max-depth`"));
+            }
+            let call_env = value::Scope::child(Some(c.env.clone()));
+            vm.depth += 1;
+            if vm.trace {
+                eprintln!("{}{}/{}", "  ".repeat(vm.depth as usize), c.name, args.len());
+            }
+            let mut result: Option<Result<Val, Error>> = None;
+            for cl in c.clauses.iter() {
+                if !arity_matches(cl, args.len()) {
+                    continue;
+                }
+                bind_params(&call_env, cl, &args);
+                if let Some(g) = &cl.guard {
+                    match eval(vm, g, &call_env) {
+                        Ok(v) if !v.truthy() => continue,
+                        Ok(_) => {}
+                        Err(e) => {
+                            result = Some(Err(e));
+                            break;
+                        }
+                    }
+                }
+                result = Some(eval(vm, &cl.body, &call_env));
+                break;
+            }
+            vm.depth -= 1;
+            match result {
+                Some(r) => r,
+                None => Err(Error::new(
+                    ErrKind::Arity,
+                    format!("no clause of `{}` matched {} argument(s)", c.name, args.len()),
+                )
+                .hint("add a clause for this arity, or a fallback clause without a guard")),
+            }
+        }
+        Val::Builtin(i) => {
+            let def = &BUILTINS[i];
+            if let Some(want) = def.arity {
+                if args.len() != want as usize {
+                    return Err(arity_err(def.name, want as usize, args.len()));
+                }
+            }
+            if !vm.permits(def.cap) {
+                return Err(Error::new(
+                    ErrKind::Capability,
+                    format!("`{}` requires capability :{}", def.name, def.cap.key()),
+                )
+                .hint(format!(
+                    "declare it at the top of the module: caps(:{}).",
+                    def.cap.key()
+                )));
+            }
+            call_builtin(vm, def.name, args, env)
+        }
+        other => Err(Error::new(
+            ErrKind::Type,
+            format!("not callable: {} ({})", other, other.type_name()),
+        )
+        .hint("the head of a call must be a function")),
+    }
+}
+
+fn all_ints(args: &[Val]) -> bool {
+    args.iter().all(|v| matches!(v, Val::Int(_)))
+}
+
+fn need_num(who: &str, v: &Val) -> Result<f64, Error> {
+    v.as_f64().ok_or_else(|| type_err(who, "a number", v))
+}
+
+fn need_int(who: &str, v: &Val) -> Result<i64, Error> {
+    v.as_i64().ok_or_else(|| type_err(who, "an integer", v))
+}
+
+fn need_list<'a>(who: &str, v: &'a Val) -> Result<&'a [Val], Error> {
+    v.as_list().ok_or_else(|| type_err(who, "a list", v))
+}
+
+fn need_str<'a>(who: &str, v: &'a Val) -> Result<&'a str, Error> {
+    v.as_str().ok_or_else(|| type_err(who, "a string", v))
+}
+
+fn call_builtin(vm: &mut Vm, name: &str, args: Vec<Val>, env: &Env) -> Result<Val, Error> {
+    // Named aliases of the infix operators: `add`/`sub`/… are the same
+    // functions, reachable as values (e.g. `reduce(add 0 xs)`).
+    let name = match name {
+        "add" => "+",
+        "sub" => "-",
+        "mul" => "*",
+        "div" => "/",
+        "mod" => "%",
+        "eq" => "=",
+        "lt" => "<",
+        "gt" => ">",
+        "le" => "<=",
+        "ge" => ">=",
+        other => other,
+    };
+    match name {
+        "+" => {
+            if all_ints(&args) {
+                let mut acc: i64 = 0;
+                for a in &args {
+                    acc = acc
+                        .checked_add(a.as_i64().unwrap_or(0))
+                        .ok_or_else(|| Error::new(ErrKind::Runtime, "integer overflow in `+`"))?;
+                }
+                Ok(Val::Int(acc))
+            } else {
+                let mut acc = 0.0;
+                for a in &args {
+                    acc += need_num("+", a)?;
+                }
+                Ok(Val::Flt(acc))
+            }
+        }
+        "-" => {
+            if args.is_empty() {
+                return Err(arity_err("-", 1, 0));
+            }
+            if all_ints(&args) {
+                if args.len() == 1 {
+                    return Ok(Val::Int(-need_int("-", &args[0])?));
+                }
+                let mut acc = need_int("-", &args[0])?;
+                for a in &args[1..] {
+                    acc = acc
+                        .checked_sub(need_int("-", a)?)
+                        .ok_or_else(|| Error::new(ErrKind::Runtime, "integer overflow in `-`"))?;
+                }
+                Ok(Val::Int(acc))
+            } else if args.len() == 1 {
+                Ok(Val::Flt(-need_num("-", &args[0])?))
+            } else {
+                let mut acc = need_num("-", &args[0])?;
+                for a in &args[1..] {
+                    acc -= need_num("-", a)?;
+                }
+                Ok(Val::Flt(acc))
+            }
+        }
+        "*" => {
+            if all_ints(&args) {
+                let mut acc: i64 = 1;
+                for a in &args {
+                    acc = acc
+                        .checked_mul(a.as_i64().unwrap_or(1))
+                        .ok_or_else(|| Error::new(ErrKind::Runtime, "integer overflow in `*`"))?;
+                }
+                Ok(Val::Int(acc))
+            } else {
+                let mut acc = 1.0;
+                for a in &args {
+                    acc *= need_num("*", a)?;
+                }
+                Ok(Val::Flt(acc))
+            }
+        }
+        "/" => {
+            if all_ints(&args) {
+                let b = need_int("/", &args[1])?;
+                if b == 0 {
+                    return Err(Error::new(ErrKind::Runtime, "division by zero")
+                        .hint("guard the divisor: if d = 0 then ... else a / d"));
+                }
+                Ok(Val::Int(need_int("/", &args[0])? / b))
+            } else {
+                let b = need_num("/", &args[1])?;
+                if b == 0.0 {
+                    return Err(Error::new(ErrKind::Runtime, "division by zero"));
+                }
+                Ok(Val::Flt(need_num("/", &args[0])? / b))
+            }
+        }
+        "%" => {
+            if all_ints(&args) {
+                let b = need_int("%", &args[1])?;
+                if b == 0 {
+                    return Err(Error::new(ErrKind::Runtime, "modulo by zero"));
+                }
+                Ok(Val::Int(need_int("%", &args[0])? % b))
+            } else {
+                let b = need_num("%", &args[1])?;
+                if b == 0.0 {
+                    return Err(Error::new(ErrKind::Runtime, "modulo by zero"));
+                }
+                Ok(Val::Flt(need_num("%", &args[0])? % b))
+            }
+        }
+        "=" => Ok(Val::Bool(value::val_eq(&args[0], &args[1]))),
+        "<" | ">" | "<=" | ">=" => {
+            let ord = match (&args[0], &args[1]) {
+                (Val::Str(a), Val::Str(b)) => Some(a.cmp(b)),
+                _ => {
+                    let a = need_num(name, &args[0])?;
+                    let b = need_num(name, &args[1])?;
+                    a.partial_cmp(&b)
+                }
+            }
+            .ok_or_else(|| {
+                Error::new(ErrKind::Type, format!("`{}` cannot compare these values", name))
+            })?;
+            let r = match name {
+                "<" => ord.is_lt(),
+                ">" => ord.is_gt(),
+                "<=" => ord.is_le(),
+                _ => ord.is_ge(),
+            };
+            Ok(Val::Bool(r))
+        }
+        "not" => Ok(Val::Bool(!args[0].truthy())),
+        "list" => Ok(Val::list(args)),
+        "len" => match &args[0] {
+            Val::List(v) => Ok(Val::Int(v.len() as i64)),
+            Val::Str(s) => Ok(Val::Int(s.chars().count() as i64)),
+            other => Err(type_err("len", "a list or string", other)),
+        },
+        "nth" => {
+            let items = need_list("nth", &args[0])?;
+            let i = need_int("nth", &args[1])?;
+            if i < 0 || i as usize >= items.len() {
+                return Err(Error::new(
+                    ErrKind::Runtime,
+                    format!("index {} out of range (len {})", i, items.len()),
+                )
+                .hint("check bounds with `len` first"));
+            }
+            Ok(items[i as usize].clone())
+        }
+        "push" => {
+            let mut items = need_list("push", &args[0])?.to_vec();
+            items.push(args[1].clone());
+            Ok(Val::list(items))
+        }
+        "cons" => {
+            let tail = need_list("cons", &args[1])?;
+            let mut items = Vec::with_capacity(tail.len() + 1);
+            items.push(args[0].clone());
+            items.extend_from_slice(tail);
+            Ok(Val::list(items))
+        }
+        "concat" => {
+            let a = need_list("concat", &args[0])?;
+            let b = need_list("concat", &args[1])?;
+            let mut out = Vec::with_capacity(a.len() + b.len());
+            out.extend_from_slice(a);
+            out.extend_from_slice(b);
+            Ok(Val::list(out))
+        }
+        "rev" => match &args[0] {
+            Val::List(v) => {
+                let mut out = v.as_ref().clone();
+                out.reverse();
+                Ok(Val::list(out))
+            }
+            Val::Str(s) => Ok(Val::string(s.chars().rev().collect::<String>())),
+            other => Err(type_err("rev", "a list or string", other)),
+        },
+        "range" => {
+            let a = need_int("range", &args[0])?;
+            let b = need_int("range", &args[1])?;
+            if b <= a {
+                return Ok(Val::list(Vec::new()));
+            }
+            let n = (b - a) as usize;
+            if n > 10_000_000 {
+                return Err(Error::new(
+                    ErrKind::Runtime,
+                    format!("range of {} elements exceeds the 10M guard", n),
+                )
+                .hint("build big sequences with recursion and an accumulator"));
+            }
+            Ok(Val::list((a..b).map(Val::Int).collect()))
+        }
+        "map" => {
+            let f = args[0].clone();
+            let items = need_list("map", &args[1])?.to_vec();
+            let mut out = Vec::with_capacity(items.len());
+            for it in items {
+                out.push(apply(vm, f.clone(), vec![it], env)?);
+            }
+            Ok(Val::list(out))
+        }
+        "filter" => {
+            let f = args[0].clone();
+            let items = need_list("filter", &args[1])?.to_vec();
+            let mut out = Vec::new();
+            for it in items {
+                let keep = apply(vm, f.clone(), vec![it.clone()], env)?;
+                if keep.truthy() {
+                    out.push(it);
+                }
+            }
+            Ok(Val::list(out))
+        }
+        "reduce" => {
+            let f = args[0].clone();
+            let mut acc = args[1].clone();
+            let items = need_list("reduce", &args[2])?.to_vec();
+            for it in items {
+                acc = apply(vm, f.clone(), vec![acc, it], env)?;
+            }
+            Ok(acc)
+        }
+        "str" => {
+            let mut s = String::new();
+            for a in &args {
+                s.push_str(&a.render());
+            }
+            Ok(Val::string(s))
+        }
+        "join" => {
+            // collection last, so `xs|join(", ")` reads left to right
+            let sep = need_str("join", &args[0])?;
+            let items = need_list("join", &args[1])?;
+            let parts: Vec<String> = items.iter().map(|v| v.render()).collect();
+            Ok(Val::string(parts.join(sep)))
+        }
+        "split" => {
+            // collection last: `s|split(",")`
+            let sep = need_str("split", &args[0])?;
+            let s = need_str("split", &args[1])?;
+            let parts: Vec<Val> = if sep.is_empty() {
+                s.chars().map(|c| Val::string(c.to_string())).collect()
+            } else {
+                s.split(sep).map(Val::string).collect()
+            };
+            Ok(Val::list(parts))
+        }
+        "upper" => Ok(Val::string(need_str("upper", &args[0])?.to_uppercase())),
+        "lower" => Ok(Val::string(need_str("lower", &args[0])?.to_lowercase())),
+        "trim" => Ok(Val::string(need_str("trim", &args[0])?.trim())),
+        "prn" => {
+            let parts: Vec<String> = args.iter().map(|v| v.to_string()).collect();
+            println!("{}", parts.join(" "));
+            Ok(Val::Nil)
+        }
+        "println" => {
+            let parts: Vec<String> = args.iter().map(|v| v.render()).collect();
+            println!("{}", parts.join(" "));
+            Ok(Val::Nil)
+        }
+        "print" => {
+            use std::io::Write;
+            print!("{}", args[0].render());
+            let _ = std::io::stdout().flush();
+            Ok(Val::Nil)
+        }
+        "type" => Ok(Val::string(args[0].type_name())),
+        "eval" => {
+            let form = args[0].clone();
+            eval(vm, &form, env)
+        }
+        "int" => match &args[0] {
+            Val::Int(i) => Ok(Val::Int(*i)),
+            Val::Flt(f) => Ok(Val::Int(*f as i64)),
+            Val::Str(s) => s
+                .trim()
+                .parse::<i64>()
+                .map(Val::Int)
+                .map_err(|_| Error::new(ErrKind::Type, format!("`int`: cannot parse {:?}", s))
+                    .hint("expected digits, optional leading `-`")),
+            Val::Bool(b) => Ok(Val::Int(if *b { 1 } else { 0 })),
+            other => Err(type_err("int", "int, float, bool or string", other)),
+        },
+        "float" => match &args[0] {
+            Val::Flt(f) => Ok(Val::Flt(*f)),
+            Val::Int(i) => Ok(Val::Flt(*i as f64)),
+            Val::Str(s) => s
+                .trim()
+                .parse::<f64>()
+                .map(Val::Flt)
+                .map_err(|_| Error::new(ErrKind::Type, format!("`float`: cannot parse {:?}", s))),
+            other => Err(type_err("float", "float, int or string", other)),
+        },
+        "error" => Err(Error::new(ErrKind::Runtime, args[0].render())
+            .hint("raised by the program with `error(...)`")),
+        "read" => {
+            let path = need_str("read", &args[0])?;
+            std::fs::read_to_string(path)
+                .map(Val::string)
+                .map_err(|e| Error::new(ErrKind::Io, format!("read {:?}: {}", path, e)))
+        }
+        "write" => {
+            let path = need_str("write", &args[0])?;
+            let data = args[1].render();
+            std::fs::write(path, &data)
+                .map(|_| Val::Int(data.len() as i64))
+                .map_err(|e| Error::new(ErrKind::Io, format!("write {:?}: {}", path, e)))
+        }
+        "now" => {
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            Ok(Val::Int(secs))
+        }
+        "rand" => {
+            let mut x = vm.rng | 1;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            vm.rng = x;
+            let v = (x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64 / (1u64 << 53) as f64;
+            Ok(Val::Flt(v))
+        }
+        "env" => {
+            let key = need_str("env", &args[0])?;
+            match std::env::var(key) {
+                Ok(v) => Ok(Val::string(v)),
+                Err(_) => Ok(Val::Nil),
+            }
+        }
+        "args" => Ok(Val::list(vm.args.iter().map(|a| Val::string(a.clone())).collect())),
+        other => Err(Error::new(
+            ErrKind::Runtime,
+            format!("builtin `{}` has no implementation", other),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parse::parse;
+
+    fn fresh() -> (Vm, Env) {
+        (Vm::new(), value::Scope::child(None))
+    }
+
+    fn run(vm: &mut Vm, env: &Env, src: &str) -> Result<Val, Error> {
+        let p = parse(src)?;
+        load(vm, &p, env)
+    }
+
+    #[test]
+    fn factorial_with_guards() {
+        let (mut vm, env) = fresh();
+        let v = run(
+            &mut vm,
+            &env,
+            "fact(n) = 1 when n <= 1.\nfact(n) = n * fact(n - 1).\nfact(6).",
+        )
+        .unwrap();
+        assert_eq!(v.to_string(), "720");
+    }
+
+    #[test]
+    fn clauses_dispatch_on_guard_order() {
+        let (mut vm, env) = fresh();
+        let v = run(
+            &mut vm,
+            &env,
+            "sign(x) = -1 when x < 0.\nsign(x) = 0 when x = 0.\nsign(x) = 1.\nsign(-3) + sign(0) + sign(9).",
+        )
+        .unwrap();
+        assert_eq!(v.to_string(), "0");
+    }
+
+    #[test]
+    fn pipe_and_placeholder() {
+        let (mut vm, env) = fresh();
+        let v = run(
+            &mut vm,
+            &env,
+            "sq(x) = x * x.\neven?(x) = x % 2 = 0.\nrange(0 10)|filter(even?)|map(sq)|reduce(add 0).",
+        )
+        .unwrap();
+        assert_eq!(v.to_string(), "120");
+    }
+
+    #[test]
+    fn homoiconic_eval() {
+        let (mut vm, env) = fresh();
+        let v = run(&mut vm, &env, "fact(n) = n * 2.\neval('fact(21)).").unwrap();
+        assert_eq!(v.to_string(), "42");
+    }
+
+    #[test]
+    fn hot_reload_takes_effect_on_next_call() {
+        let (mut vm, env) = fresh();
+        run(&mut vm, &env, "f(x) = x * 2.\nf(21).").unwrap();
+        assert_eq!(run(&mut vm, &env, "f(21).").unwrap().to_string(), "42");
+        // redefine while the image is alive
+        run(&mut vm, &env, "f(x) = x * 3.\n").unwrap();
+        assert_eq!(run(&mut vm, &env, "f(21).").unwrap().to_string(), "63");
+    }
+
+    #[test]
+    fn bindings_see_later_definitions() {
+        let (mut vm, env) = fresh();
+        let v = run(&mut vm, &env, "x = double(5).\ndouble(n) = n * 2.\nx.").unwrap();
+        assert_eq!(v.to_string(), "10");
+    }
+
+    #[test]
+    fn fuel_stops_runaway_recursion() {
+        let (mut vm, env) = fresh();
+        vm.fuel = 2_000;
+        let e = run(&mut vm, &env, "sum(n) = 0 when n = 0.\nsum(n) = n + sum(n - 1).\nsum(100000).")
+            .unwrap_err();
+        assert!(matches!(e.kind, ErrKind::Fuel | ErrKind::Depth), "{:?}", e.kind);
+    }
+
+    #[test]
+    fn depth_limit_is_an_error_not_a_crash() {
+        let (mut vm, env) = fresh();
+        vm.max_depth = 64;
+        let e = run(&mut vm, &env, "spin(n) = spin(n + 1).\nspin(0).").unwrap_err();
+        assert_eq!(e.kind, ErrKind::Depth);
+    }
+
+    #[test]
+    fn caps_gate_effects() {
+        let (mut vm, env) = fresh();
+        let e = run(&mut vm, &env, "now().").unwrap_err();
+        assert_eq!(e.kind, ErrKind::Capability);
+        let ok = run(&mut vm, &env, "caps(:time).\nnow().").unwrap();
+        assert!(matches!(ok, Val::Int(_)));
+    }
+
+    #[test]
+    fn division_by_zero_is_an_error() {
+        let (mut vm, env) = fresh();
+        let e = run(&mut vm, &env, "1 / 0.").unwrap_err();
+        assert_eq!(e.kind, ErrKind::Runtime);
+    }
+
+    #[test]
+    fn variadic_clause_collects_rest() {
+        let (mut vm, env) = fresh();
+        let v = run(
+            &mut vm,
+            &env,
+            "sum(...) = reduce(add 0 args).\nsum(1 2 3 4).",
+        )
+        .unwrap();
+        assert_eq!(v.to_string(), "10");
+    }
+
+    #[test]
+    fn no_matching_clause_is_reported() {
+        let (mut vm, env) = fresh();
+        let e = run(&mut vm, &env, "f(x) = x when x > 0.\nf(-1).").unwrap_err();
+        assert_eq!(e.kind, ErrKind::Arity);
+        assert!(e.msg.contains("no clause"), "{}", e.msg);
+    }
+
+    #[test]
+    fn lists_are_persistent() {
+        let (mut vm, env) = fresh();
+        run(&mut vm, &env, "a = list(1 2).").unwrap();
+        let b = run(&mut vm, &env, "push(a 3).").unwrap();
+        assert_eq!(b.to_string(), "(1 2 3)");
+        assert_eq!(run(&mut vm, &env, "a.").unwrap().to_string(), "(1 2)");
+    }
+}

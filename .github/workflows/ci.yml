@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        run: cargo build --release --all
+      - name: Test
+        run: cargo test --all
+      - name: Smoke - factorial
+        run: cargo run --release --quiet -- run examples/fact.mva
+      - name: Smoke - pipeline
+        run: cargo run --release --quiet -- run examples/pipeline.mva
+      - name: Smoke - static check finds problems
+        shell: bash
+        run: |
+          set +e
+          cargo run --release --quiet -- check examples/broken.mva
+          code=$?
+          set -e
+          if [ "$code" -ne 3 ]; then echo "expected exit 3, got $code"; exit 1; fi

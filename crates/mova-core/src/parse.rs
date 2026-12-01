@@ -1,0 +1,1068 @@
+//! Clause syntax: lexer, arity pre-scan, parser.
+//!
+//! ```text
+//! fact(n) = 1 when n <= 1.
+//! fact(n) = n * fact(n - 1).
+//! main = prn("6! =", fact(6)).
+//! ```
+//!
+//! Design constraints that shape this parser (docs/SYNTAX.md):
+//! * the only required closing symbol is `.` at the end of a clause;
+//! * an argument list closes by *arity*, so `)` is optional there;
+//! * indentation and newlines are insignificant — the parser never counts them;
+//! * one arity per name, clauses differ only by guard.
+
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+use crate::builtins::BUILTINS;
+use crate::error::{ErrKind, Error};
+use crate::value::Val;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Tok {
+    Name(Rc<str>),
+    Int(i64),
+    Flt(f64),
+    Str(Rc<str>),
+    Key(Rc<str>),
+    LParen,
+    RParen,
+    Dot,
+    Ellipsis,
+    Op(&'static str),
+    Quote,
+    Underscore,
+    KwIf,
+    KwThen,
+    KwElse,
+    KwWhen,
+    KwAnd,
+    KwOr,
+    KwNot,
+    KwTrue,
+    KwFalse,
+    KwNil,
+    Eof,
+}
+
+#[derive(Debug, Clone)]
+pub struct Token {
+    pub tok: Tok,
+    pub line: u32,
+}
+
+fn is_name_start(c: char) -> bool {
+    c.is_alphabetic() || c == '_'
+}
+
+fn is_name_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '?' || c == '!'
+}
+
+pub fn lex(src: &str) -> Result<Vec<Token>, Error> {
+    let chars: Vec<char> = src.chars().collect();
+    let n = chars.len();
+    let mut i = 0usize;
+    let mut line = 1u32;
+    let mut out: Vec<Token> = Vec::new();
+    while i < n {
+        let c = chars[i];
+        if c == '\n' {
+            line += 1;
+            i += 1;
+            continue;
+        }
+        // commas are noise: accepted, never significant
+        if c.is_whitespace() || c == ',' {
+            i += 1;
+            continue;
+        }
+        if c == '#' {
+            while i < n && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        match c {
+            '(' => {
+                out.push(Token { tok: Tok::LParen, line });
+                i += 1;
+            }
+            ')' => {
+                out.push(Token { tok: Tok::RParen, line });
+                i += 1;
+            }
+            '\'' => {
+                out.push(Token { tok: Tok::Quote, line });
+                i += 1;
+            }
+            '.' => {
+                if i + 2 < n && chars[i + 1] == '.' && chars[i + 2] == '.' {
+                    out.push(Token { tok: Tok::Ellipsis, line });
+                    i += 3;
+                } else {
+                    out.push(Token { tok: Tok::Dot, line });
+                    i += 1;
+                }
+            }
+            '"' => {
+                let start_line = line;
+                i += 1;
+                let mut s = String::new();
+                loop {
+                    if i >= n {
+                        return Err(Error::new(ErrKind::Read, "unterminated string")
+                            .at(start_line)
+                            .hint("close it with `\"`"));
+                    }
+                    let ch = chars[i];
+                    if ch == '\n' {
+                        line += 1;
+                    }
+                    if ch == '"' {
+                        i += 1;
+                        break;
+                    }
+                    if ch == '\\' {
+                        i += 1;
+                        let e = match chars.get(i).copied() {
+                            Some(e) => e,
+                            None => {
+                                return Err(Error::new(ErrKind::Read, "unterminated escape").at(line))
+                            }
+                        };
+                        match e {
+                            'n' => s.push('\n'),
+                            't' => s.push('\t'),
+                            'r' => s.push('\r'),
+                            '0' => s.push('\0'),
+                            '\\' => s.push('\\'),
+                            '"' => s.push('"'),
+                            other => {
+                                return Err(Error::new(
+                                    ErrKind::Read,
+                                    format!("unknown escape `\\{}`", other),
+                                )
+                                .at(line)
+                                .hint("allowed: \\n \\t \\r \\0 \\\\ \\\""))
+                            }
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    s.push(ch);
+                    i += 1;
+                }
+                out.push(Token { tok: Tok::Str(Rc::from(s)), line });
+            }
+            ':' => {
+                i += 1;
+                let start = i;
+                while i < n && is_name_char(chars[i]) {
+                    i += 1;
+                }
+                if start == i {
+                    return Err(Error::new(ErrKind::Read, "expected a keyword name after `:`")
+                        .at(line)
+                        .hint("capabilities are written `caps(:fs :time)`."));
+                }
+                let text: String = chars[start..i].iter().collect();
+                out.push(Token { tok: Tok::Key(Rc::from(text.as_str())), line });
+            }
+            _ if c.is_ascii_digit() => {
+                let start = i;
+                while i < n && chars[i].is_ascii_digit() {
+                    i += 1;
+                }
+                let mut is_float = false;
+                if i + 1 < n && chars[i] == '.' && chars[i + 1].is_ascii_digit() {
+                    is_float = true;
+                    i += 1;
+                    while i < n && chars[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+                let text: String = chars[start..i].iter().collect();
+                let tok = if is_float {
+                    Tok::Flt(text.parse::<f64>().unwrap_or(0.0))
+                } else {
+                    Tok::Int(text.parse::<i64>().unwrap_or(0))
+                };
+                out.push(Token { tok, line });
+            }
+            _ if is_name_start(c) => {
+                let start = i;
+                while i < n && is_name_char(chars[i]) {
+                    i += 1;
+                }
+                let text: String = chars[start..i].iter().collect();
+                let tok = match text.as_str() {
+                    "_" => Tok::Underscore,
+                    "if" => Tok::KwIf,
+                    "then" => Tok::KwThen,
+                    "else" => Tok::KwElse,
+                    "when" => Tok::KwWhen,
+                    "and" => Tok::KwAnd,
+                    "or" => Tok::KwOr,
+                    "not" => Tok::KwNot,
+                    "true" => Tok::KwTrue,
+                    "false" => Tok::KwFalse,
+                    "nil" => Tok::KwNil,
+                    _ => Tok::Name(Rc::from(text.as_str())),
+                };
+                out.push(Token { tok, line });
+            }
+            _ => {
+                let two = if i + 1 < n { Some(chars[i + 1]) } else { None };
+                let (tok, width) = match (c, two) {
+                    ('<', Some('=')) => (Tok::Op("<="), 2),
+                    ('>', Some('=')) => (Tok::Op(">="), 2),
+                    ('<', _) => (Tok::Op("<"), 1),
+                    ('>', _) => (Tok::Op(">"), 1),
+                    ('=', _) => (Tok::Op("="), 1),
+                    ('+', _) => (Tok::Op("+"), 1),
+                    ('-', _) => (Tok::Op("-"), 1),
+                    ('*', _) => (Tok::Op("*"), 1),
+                    ('/', _) => (Tok::Op("/"), 1),
+                    ('%', _) => (Tok::Op("%"), 1),
+                    ('|', _) => (Tok::Op("|"), 1),
+                    _ => {
+                        return Err(Error::new(
+                            ErrKind::Read,
+                            format!("unexpected character `{}`", c),
+                        )
+                        .at(line)
+                        .hint("allowed punctuation: ( ) . ' | = < > <= >= + - * / % : ,"))
+                    }
+                };
+                out.push(Token { tok, line });
+                i += width;
+            }
+        }
+    }
+    out.push(Token { tok: Tok::Eof, line });
+    Ok(out)
+}
+
+// ---------------------------------------------------------------- AST
+
+pub struct Clause {
+    pub name: Rc<str>,
+    pub params: Vec<Rc<str>>,
+    pub variadic: bool,
+    pub guard: Option<Val>,
+    pub body: Val,
+    pub line: u32,
+}
+
+pub enum Item {
+    Clause(Clause),
+    Binding { name: Rc<str>, body: Val, line: u32 },
+    Expr(Val),
+}
+
+pub struct Program {
+    pub items: Vec<Item>,
+}
+
+impl std::fmt::Debug for Program {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Program({} item(s))", self.items.len())
+    }
+}
+
+impl Program {
+    /// Names of top-level clauses and bindings, in source order — used by
+    /// `watch` to report what got re-emitted.
+    pub fn top_names(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for it in &self.items {
+            match it {
+                Item::Clause(c) => out.push(c.name.to_string()),
+                Item::Binding { name, .. } => out.push(name.to_string()),
+                Item::Expr(_) => {}
+            }
+        }
+        out
+    }
+}
+
+// ---------------------------------------------------------------- arities
+
+#[derive(Default, Clone, Debug)]
+pub struct Arities {
+    pub arity: HashMap<Rc<str>, usize>,
+    pub variadic: HashSet<Rc<str>>,
+}
+
+impl Arities {
+    /// Arity of a head: `Some(n)` exact, `None` variadic, `Err` unknown.
+    pub fn of(&self, name: &str) -> Option<usize> {
+        self.arity.get(name).copied()
+    }
+}
+
+fn seed_builtins(ar: &mut Arities) {
+    for d in BUILTINS {
+        match d.arity {
+            Some(n) => {
+                ar.arity.insert(Rc::from(d.name), n as usize);
+            }
+            None => {
+                ar.variadic.insert(Rc::from(d.name));
+            }
+        }
+    }
+}
+
+/// Statement starts only: a head is `NAME ( ... ) =`, and a statement starts at
+/// the beginning of the file or right after a `.`. Restricting the scan this
+/// way keeps `if f(x) = 0 then ...` from being mistaken for a declaration.
+pub fn prescan(toks: &[Token]) -> Result<Arities, Error> {
+    let mut ar = Arities::default();
+    seed_builtins(&mut ar);
+    let mut stmt_start = true;
+    let mut i = 0usize;
+    while i < toks.len() {
+        match &toks[i].tok {
+            Tok::Dot => {
+                stmt_start = true;
+                i += 1;
+                continue;
+            }
+            Tok::Eof => break,
+            _ => {}
+        }
+        if !stmt_start {
+            i += 1;
+            continue;
+        }
+        stmt_start = false;
+        let name = match &toks[i].tok {
+            Tok::Name(n) => n.clone(),
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        if !matches!(toks.get(i + 1).map(|t| &t.tok), Some(Tok::LParen)) {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        let mut depth = 0i32;
+        let mut params = 0usize;
+        let mut variadic = false;
+        loop {
+            let t = match toks.get(j) {
+                Some(t) => &t.tok,
+                None => return Ok(ar),
+            };
+            match t {
+                Tok::LParen => depth += 1,
+                Tok::RParen => {
+                    depth -= 1;
+                    if depth == 0 {
+                        j += 1;
+                        break;
+                    }
+                }
+                Tok::Name(_) if depth == 1 => params += 1,
+                Tok::Ellipsis if depth == 1 => variadic = true,
+                Tok::Eof => return Ok(ar),
+                _ => {}
+            }
+            j += 1;
+        }
+        if matches!(toks.get(j).map(|t| &t.tok), Some(Tok::Op("="))) {
+            if let Some(prev) = ar.arity.get(&name).copied() {
+                if prev != params && !variadic && !ar.variadic.contains(&name) {
+                    return Err(Error::new(
+                        ErrKind::Read,
+                        format!(
+                            "all clauses of `{}` must have the same arity ({} and {})",
+                            name, prev, params
+                        ),
+                    )
+                    .at(toks[i].line)
+                    .hint("arity drives parsing, so overloading by arity is not allowed: use guards"));
+                }
+            } else {
+                ar.arity.insert(name.clone(), params);
+            }
+            if variadic {
+                ar.variadic.insert(name.clone());
+            }
+        }
+        i += 1;
+    }
+    Ok(ar)
+}
+
+// ---------------------------------------------------------------- parser
+
+pub struct Parser {
+    toks: Vec<Token>,
+    pos: usize,
+    ar: Arities,
+    /// True while parsing the right-hand side of a pipe: there a call may be
+    /// partially applied, because the pipe supplies the last argument.
+    stage: bool,
+}
+
+pub fn parse(src: &str) -> Result<Program, Error> {
+    let toks = lex(src)?;
+    let ar = prescan(&toks)?;
+    let mut p = Parser { toks, pos: 0, ar, stage: false };
+    p.program()
+}
+
+pub fn count_lexemes(src: &str) -> usize {
+    match lex(src) {
+        Ok(v) => v.len().saturating_sub(1),
+        Err(_) => src.split_whitespace().count(),
+    }
+}
+
+impl Parser {
+    fn peek(&self) -> &Tok {
+        &self.toks[self.pos.min(self.toks.len() - 1)].tok
+    }
+
+    fn at(&self, k: usize) -> &Tok {
+        &self.toks[(self.pos + k).min(self.toks.len() - 1)].tok
+    }
+
+    fn line(&self) -> u32 {
+        self.toks[self.pos.min(self.toks.len() - 1)].line
+    }
+
+    fn bump(&mut self) -> Tok {
+        let t = self.toks[self.pos.min(self.toks.len() - 1)].tok.clone();
+        if self.pos + 1 < self.toks.len() {
+            self.pos += 1;
+        }
+        t
+    }
+
+    fn program(&mut self) -> Result<Program, Error> {
+        let mut items = Vec::new();
+        loop {
+            while matches!(self.peek(), Tok::Dot) {
+                self.bump();
+            }
+            if matches!(self.peek(), Tok::Eof) {
+                break;
+            }
+            items.push(self.item()?);
+        }
+        Ok(Program { items })
+    }
+
+    fn item(&mut self) -> Result<Item, Error> {
+        let line = self.line();
+        if let Tok::Name(name) = self.peek().clone() {
+            if matches!(self.at(1), Tok::Op("=")) {
+                self.bump(); // name
+                self.bump(); // =
+                let body = self.expr()?;
+                self.dot()?;
+                return Ok(Item::Binding { name, body, line });
+            }
+            if matches!(self.at(1), Tok::LParen) && self.head_at() {
+                self.bump(); // name
+                let (params, variadic) = self.params()?;
+                if !matches!(self.peek(), Tok::Op("=")) {
+                    return Err(Error::new(ErrKind::Read, "expected `=` after the parameter list")
+                        .at(line)
+                        .hint("a clause is written: f(a b) = expr ."));
+                }
+                self.bump();
+                let body = self.expr()?;
+                let guard = if matches!(self.peek(), Tok::KwWhen) {
+                    self.bump();
+                    Some(self.expr()?)
+                } else {
+                    None
+                };
+                self.dot()?;
+                return Ok(Item::Clause(Clause {
+                    name,
+                    params,
+                    variadic,
+                    guard,
+                    body,
+                    line,
+                }));
+            }
+        }
+        let e = self.expr()?;
+        self.dot()?;
+        Ok(Item::Expr(e))
+    }
+
+    fn head_at(&self) -> bool {
+        let mut depth = 0i32;
+        let mut k = self.pos + 1;
+        loop {
+            let t = match self.toks.get(k) {
+                Some(t) => &t.tok,
+                None => return false,
+            };
+            match t {
+                Tok::LParen => depth += 1,
+                Tok::RParen => {
+                    depth -= 1;
+                    if depth == 0 {
+                        k += 1;
+                        break;
+                    }
+                }
+                Tok::Eof => return false,
+                _ => {}
+            }
+            k += 1;
+        }
+        matches!(self.toks.get(k).map(|t| &t.tok), Some(Tok::Op("=")))
+    }
+
+    fn params(&mut self) -> Result<(Vec<Rc<str>>, bool), Error> {
+        let line = self.line();
+        if !matches!(self.peek(), Tok::LParen) {
+            return Err(Error::new(ErrKind::Read, "expected `(`").at(line));
+        }
+        self.bump();
+        let mut params = Vec::new();
+        let mut variadic = false;
+        loop {
+            match self.peek().clone() {
+                Tok::RParen => {
+                    self.bump();
+                    break;
+                }
+                Tok::Name(n) => {
+                    params.push(n);
+                    self.bump();
+                }
+                Tok::Ellipsis => {
+                    variadic = true;
+                    self.bump();
+                }
+                Tok::Eof => {
+                    return Err(Error::new(ErrKind::Read, "unclosed parameter list")
+                        .at(line)
+                        .hint("close it with `)`"))
+                }
+                other => {
+                    return Err(Error::new(
+                        ErrKind::Read,
+                        format!("unexpected {:?} in a parameter list", other),
+                    )
+                    .at(self.line())
+                    .hint("parameters are names, optionally ending with `...`"))
+                }
+            }
+        }
+        Ok((params, variadic))
+    }
+
+    fn dot(&mut self) -> Result<(), Error> {
+        if matches!(self.peek(), Tok::Dot) {
+            self.bump();
+            return Ok(());
+        }
+        let found = format!("{:?}", self.peek());
+        Err(Error::new(
+            ErrKind::Read,
+            format!("clause is not terminated: expected `.`, found {}", found),
+        )
+        .at(self.line())
+        .hint("end every clause with `.`; line breaks and indentation never close anything"))
+    }
+
+    // ------------------------------------------------------------ expressions
+
+    fn expr(&mut self) -> Result<Val, Error> {
+        self.pipe()
+    }
+
+    fn pipe(&mut self) -> Result<Val, Error> {
+        let mut left = self.or_expr()?;
+        while matches!(self.peek(), Tok::Op("|")) {
+            self.bump();
+            let saved = self.stage;
+            self.stage = true;
+            let stage = self.or_expr();
+            self.stage = saved;
+            left = attach(left, stage?);
+        }
+        Ok(left)
+    }
+
+    fn or_expr(&mut self) -> Result<Val, Error> {
+        let mut left = self.and_expr()?;
+        while matches!(self.peek(), Tok::KwOr) {
+            self.bump();
+            let right = self.and_expr()?;
+            left = Val::list(vec![Val::sym("or"), left, right]);
+        }
+        Ok(left)
+    }
+
+    fn and_expr(&mut self) -> Result<Val, Error> {
+        let mut left = self.cmp_expr()?;
+        while matches!(self.peek(), Tok::KwAnd) {
+            self.bump();
+            let right = self.cmp_expr()?;
+            left = Val::list(vec![Val::sym("and"), left, right]);
+        }
+        Ok(left)
+    }
+
+    fn cmp_expr(&mut self) -> Result<Val, Error> {
+        let left = self.add_expr()?;
+        let op = match self.peek() {
+            Tok::Op(o) if matches!(*o, "=" | "<" | "<=" | ">" | ">=") => Some(*o),
+            _ => None,
+        };
+        if let Some(o) = op {
+            self.bump();
+            let right = self.add_expr()?;
+            return Ok(Val::list(vec![Val::sym(o), left, right]));
+        }
+        Ok(left)
+    }
+
+    fn add_expr(&mut self) -> Result<Val, Error> {
+        let mut left = self.mul_expr()?;
+        loop {
+            let op = match self.peek() {
+                Tok::Op(o) if matches!(*o, "+" | "-") => *o,
+                _ => break,
+            };
+            self.bump();
+            let right = self.mul_expr()?;
+            left = Val::list(vec![Val::sym(op), left, right]);
+        }
+        Ok(left)
+    }
+
+    fn mul_expr(&mut self) -> Result<Val, Error> {
+        let mut left = self.unary()?;
+        loop {
+            let op = match self.peek() {
+                Tok::Op(o) if matches!(*o, "*" | "/" | "%") => *o,
+                _ => break,
+            };
+            self.bump();
+            let right = self.unary()?;
+            left = Val::list(vec![Val::sym(op), left, right]);
+        }
+        Ok(left)
+    }
+
+    fn unary(&mut self) -> Result<Val, Error> {
+        match self.peek().clone() {
+            Tok::Op("-") => {
+                self.bump();
+                let v = self.unary()?;
+                Ok(Val::list(vec![Val::sym("-"), v]))
+            }
+            Tok::KwNot => {
+                self.bump();
+                let v = self.unary()?;
+                Ok(Val::list(vec![Val::sym("not"), v]))
+            }
+            _ => self.primary(),
+        }
+    }
+
+    fn primary(&mut self) -> Result<Val, Error> {
+        let line = self.line();
+        match self.peek().clone() {
+            Tok::Int(i) => {
+                self.bump();
+                Ok(Val::Int(i))
+            }
+            Tok::Flt(f) => {
+                self.bump();
+                Ok(Val::Flt(f))
+            }
+            Tok::Str(s) => {
+                self.bump();
+                Ok(Val::Str(s))
+            }
+            Tok::Key(k) => {
+                self.bump();
+                Ok(Val::Key(k))
+            }
+            Tok::KwTrue => {
+                self.bump();
+                Ok(Val::Bool(true))
+            }
+            Tok::KwFalse => {
+                self.bump();
+                Ok(Val::Bool(false))
+            }
+            Tok::KwNil => {
+                self.bump();
+                Ok(Val::Nil)
+            }
+            Tok::Underscore => {
+                self.bump();
+                Ok(Val::sym("_"))
+            }
+            Tok::Quote => {
+                self.bump();
+                let inner = self.primary()?;
+                Ok(Val::list(vec![Val::sym("quote"), inner]))
+            }
+            Tok::LParen => {
+                self.bump();
+                let e = self.expr()?;
+                if !matches!(self.peek(), Tok::RParen) {
+                    return Err(Error::new(ErrKind::Read, "unclosed group: expected `)`")
+                        .at(line)
+                        .hint("groups need `)`; argument lists do not"));
+                }
+                self.bump();
+                Ok(e)
+            }
+            Tok::KwIf => {
+                self.bump();
+                let cond = self.expr()?;
+                if !matches!(self.peek(), Tok::KwThen) {
+                    return Err(Error::new(ErrKind::Read, "expected `then` after the condition")
+                        .at(line)
+                        .hint("if cond then value else value"));
+                }
+                self.bump();
+                let a = self.expr()?;
+                if !matches!(self.peek(), Tok::KwElse) {
+                    return Err(Error::new(ErrKind::Read, "expected `else`")
+                        .at(line)
+                        .hint("an `if` expression must yield a value in both branches"));
+                }
+                self.bump();
+                let b = self.expr()?;
+                Ok(Val::list(vec![Val::sym("if"), cond, a, b]))
+            }
+            Tok::Name(n) => {
+                self.bump();
+                if matches!(self.peek(), Tok::LParen) {
+                    self.call(n, line)
+                } else {
+                    Ok(Val::Sym(n))
+                }
+            }
+            other => Err(Error::new(ErrKind::Read, format!("unexpected token {:?}", other))
+                .at(line)
+                .hint("expected a value: number, string, name, `(group)`, `'data` or `if ... then ... else ...`")),
+        }
+    }
+
+    fn starts_primary(t: &Tok) -> bool {
+        matches!(
+            t,
+            Tok::Int(_)
+                | Tok::Flt(_)
+                | Tok::Str(_)
+                | Tok::Key(_)
+                | Tok::Name(_)
+                | Tok::Underscore
+                | Tok::Quote
+                | Tok::LParen
+                | Tok::KwIf
+                | Tok::KwTrue
+                | Tok::KwFalse
+                | Tok::KwNil
+                | Tok::KwNot
+        )
+    }
+
+    fn call(&mut self, name: Rc<str>, line: u32) -> Result<Val, Error> {
+        self.bump(); // `(`
+        let known = self.ar.of(&name);
+        let variadic = self.ar.variadic.contains(&name);
+        let mut args: Vec<Val> = Vec::new();
+        if let Some(k) = known {
+            if !variadic {
+                while args.len() < k {
+                    match self.peek() {
+                        Tok::RParen => {
+                            if self.stage {
+                                // partial application inside a pipe: the stage
+                                // receives the piped value as its last argument
+                                self.bump();
+                                let mut items = Vec::with_capacity(args.len() + 1);
+                                items.push(Val::Sym(name));
+                                items.append(&mut args);
+                                return Ok(Val::list(items));
+                            }
+                            return Err(Error::new(
+                                ErrKind::Arity,
+                                format!("`{}` expects {} argument(s), got {}", name, k, args.len()),
+                            )
+                            .at(line)
+                            .hint("arguments are separated by spaces: f(a b)"));
+                        }
+                        Tok::Dot | Tok::Eof | Tok::KwThen | Tok::KwElse | Tok::KwWhen => {
+                            return Err(Error::new(
+                                ErrKind::Arity,
+                                format!("`{}` expects {} argument(s), got {}", name, k, args.len()),
+                            )
+                            .at(line)
+                            .hint("arguments are separated by spaces: f(a b)"));
+                        }
+                        _ => args.push(self.arg()?),
+                    }
+                }
+                if matches!(self.peek(), Tok::RParen) {
+                    self.bump();
+                } else if Self::starts_primary(self.peek()) {
+                    return Err(Error::new(
+                        ErrKind::Arity,
+                        format!("`{}` expects {} argument(s), got more", name, k),
+                    )
+                    .at(line)
+                    .hint("check the clause head's parameter count"));
+                }
+                let mut items = Vec::with_capacity(args.len() + 1);
+                items.push(Val::Sym(name));
+                items.append(&mut args);
+                return Ok(Val::list(items));
+            }
+        }
+        // unknown or variadic callee: the parser cannot close it for you
+        loop {
+            match self.peek() {
+                Tok::RParen => {
+                    self.bump();
+                    break;
+                }
+                Tok::Eof => {
+                    return Err(Error::new(ErrKind::Read, "unclosed argument list")
+                        .at(line)
+                        .hint("close it with `)`"))
+                }
+                Tok::Dot => {
+                    return Err(Error::new(
+                        ErrKind::Read,
+                        format!("`{}`: argument list is not closed", name),
+                    )
+                    .at(line)
+                    .hint("this callee has no declared arity, so the parser needs `)` to know where the arguments end"))
+                }
+                _ => args.push(self.arg()?),
+            }
+        }
+        let mut items = Vec::with_capacity(args.len() + 1);
+        items.push(Val::Sym(name));
+        items.append(&mut args);
+        Ok(Val::list(items))
+    }
+
+    /// One argument. Arguments are *greedy expressions*: `f(a + 1 b)` is two
+    /// arguments, `f(a + 1)` is one. This is why `fact(n - 1)` needs no extra
+    /// parentheses, while the argument list still closes by arity.
+    fn arg(&mut self) -> Result<Val, Error> {
+        self.expr()
+    }
+}
+
+// ---------------------------------------------------------------- pipe sugar
+
+fn contains_sym(v: &Val, name: &str) -> bool {
+    match v {
+        Val::Sym(s) => &**s == name,
+        Val::List(items) => items.iter().any(|it| contains_sym(it, name)),
+        _ => false,
+    }
+}
+
+fn replace_sym(v: &Val, from: &str, to: &str) -> Val {
+    match v {
+        Val::Sym(s) if &**s == from => Val::sym(to),
+        Val::List(items) => Val::list(items.iter().map(|it| replace_sym(it, from, to)).collect()),
+        other => other.clone(),
+    }
+}
+
+fn is_head_name(s: &str) -> bool {
+    let first_ok = s
+        .chars()
+        .next()
+        .map(|c| c.is_alphabetic() || c == '_')
+        .unwrap_or(false);
+    first_ok
+        && !matches!(
+            s,
+            "if" | "then" | "else" | "when" | "and" | "or" | "not" | "true" | "false" | "nil"
+                | "quote" | "lambda" | "caps" | "dbg"
+        )
+}
+
+fn make_lambda(body: Val) -> Val {
+    Val::list(vec![
+        Val::sym("lambda"),
+        Val::list(vec![Val::sym("__arg")]),
+        body,
+    ])
+}
+
+/// Pipe semantics, two independent rules:
+/// * a bare stage is called with the piped value as its **last** argument:
+///   `xs|filter(even?)`  ->  `filter(even? xs)`;
+/// * `_` inside a stage argument makes that argument a 1-arg lambda:
+///   `xs|map(_ * 2)`  ->  `map((lambda (__arg) (* __arg 2)) xs)`.
+pub fn attach(value: Val, stage: Val) -> Val {
+    if let Val::List(items) = &stage {
+        if let Some(Val::Sym(head)) = items.first() {
+            if items.len() > 1 && is_head_name(head) {
+                let mut v = items.as_ref().clone();
+                for arg in v.iter_mut().skip(1) {
+                    if contains_sym(arg, "_") {
+                        *arg = make_lambda(replace_sym(arg, "_", "__arg"));
+                    }
+                }
+                v.push(value);
+                return Val::List(Rc::new(v));
+            }
+        }
+    }
+    if contains_sym(&stage, "_") {
+        return Val::list(vec![make_lambda(replace_sym(&stage, "_", "__arg")), value]);
+    }
+    match stage {
+        Val::List(items) => {
+            let mut v = (*items).clone();
+            v.push(value);
+            Val::List(Rc::new(v))
+        }
+        other => Val::list(vec![other, value]),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_ok(src: &str) -> Program {
+        parse(src).unwrap_or_else(|e| panic!("parse failed: {}\n{}", src, e))
+    }
+
+    fn body_of(src: &str) -> String {
+        let p = parse_ok(src);
+        match &p.items[0] {
+            Item::Clause(c) => c.body.to_string(),
+            Item::Binding { body, .. } => body.to_string(),
+            Item::Expr(e) => e.to_string(),
+        }
+    }
+
+    #[test]
+    fn clause_with_guard() {
+        let p = parse_ok("fact(n) = 1 when n <= 1.");
+        match &p.items[0] {
+            Item::Clause(c) => {
+                assert_eq!(&*c.name, "fact");
+                assert_eq!(c.params.len(), 1);
+                assert!(c.guard.is_some());
+                assert_eq!(c.body.to_string(), "1");
+            }
+            _ => panic!("expected a clause"),
+        }
+    }
+
+    #[test]
+    fn argument_list_closes_by_arity() {
+        // no closing paren anywhere, two calls, infix between them
+        assert_eq!(body_of("x = area(2 3) + area(4 5)."), "(+ area(2 3) area(4 5))");
+    }
+
+    #[test]
+    fn optional_closer_is_accepted() {
+        assert_eq!(body_of("x = area(2 3) + 1."), "(+ area(2 3) 1)");
+    }
+
+    #[test]
+    fn nested_calls_without_closers() {
+        // f has arity 2, g has arity 1
+        let src = "f(a b) = a. g(x) = x. r = f(g(1) 2).";
+        let p = parse_ok(src);
+        match &p.items[2] {
+            Item::Binding { body, .. } => assert_eq!(body.to_string(), "f(g(1) 2)"),
+            _ => panic!("expected a binding"),
+        }
+    }
+
+    #[test]
+    fn pipe_appends_value_last() {
+        assert_eq!(body_of("r = xs|filter(even?)."), "filter(even? xs)");
+        assert_eq!(body_of("r = xs|len."), "len(xs)");
+    }
+
+    #[test]
+    fn pipe_placeholder_makes_lambda() {
+        assert_eq!(
+            body_of("r = xs|map(_ * 2)."),
+            "map((lambda (__arg) (* __arg 2)) xs)"
+        );
+    }
+
+    #[test]
+    fn if_then_else() {
+        assert_eq!(
+            body_of("x = if a > 1 then b else c."),
+            "(if (> a 1) b c)"
+        );
+    }
+
+    #[test]
+    fn missing_dot_is_reported_with_hint() {
+        let e = parse("f(x) = x").unwrap_err();
+        assert_eq!(e.kind, ErrKind::Read);
+        assert!(e.msg.contains("not terminated"), "{}", e.msg);
+        assert!(e.hint.unwrap().contains("`.`"));
+    }
+
+    #[test]
+    fn arity_mismatch_across_clauses_is_rejected_early() {
+        let e = parse("f(a) = a.\nf(a b) = b.").unwrap_err();
+        assert!(e.msg.contains("same arity"), "{}", e.msg);
+    }
+
+    #[test]
+    fn wrong_argument_count_is_reported_before_eval() {
+        let e = parse("area(w h) = w * h.\nr = area(2).").unwrap_err();
+        assert_eq!(e.kind, ErrKind::Arity);
+        assert!(e.msg.contains("expects 2 argument(s), got 1"), "{}", e.msg);
+    }
+
+    #[test]
+    fn unclosed_parameter_list_is_an_error() {
+        assert!(parse("f(a b = 1.").is_err());
+    }
+
+    #[test]
+    fn commas_are_noise_and_comments_are_skipped() {
+        let p = parse_ok("# comment\nr = range(0, 3). # tail\n");
+        assert_eq!(p.items.len(), 1);
+    }
+
+    #[test]
+    fn keywords_lex_correctly() {
+        let toks = lex("if then else when and or not true false nil :fs").unwrap();
+        assert_eq!(toks[0].tok, Tok::KwIf);
+        assert_eq!(toks[5].tok, Tok::KwOr);
+        assert_eq!(toks[9].tok, Tok::KwNil);
+        assert_eq!(toks[10].tok, Tok::Key(Rc::from("fs")));
+    }
+
+    #[test]
+    fn lexeme_counter_counts_tokens() {
+        // fact ( n ) = n * fact ( n - 1 ) .
+        assert_eq!(count_lexemes("fact(n) = 1 when n <= 1."), 11);
+    }
+}

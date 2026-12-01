@@ -1,0 +1,15 @@
+[workspace]
+members = ["crates/mova-core", "crates/mova-cli"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/kostyk348/mova"
+authors = ["Konstantin Parashchuk <kostyk348@users.noreply.github.com>"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

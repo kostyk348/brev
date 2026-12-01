@@ -1,0 +1,6 @@
+# mova — hot reload demo. Run: mova watch examples/live.mva
+# Edit `tick` and save: the next reload prints new numbers
+# without restarting the process and without losing `hits`.
+hits = range(0 5).
+tick(x) = x * 10.
+println("frame:", hits|map(tick)|join(" ")).

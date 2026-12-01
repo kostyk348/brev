@@ -1,0 +1,566 @@
+//! `mova` — language tooling for agents first, humans second.
+//!
+//! Subcommands: run, eval, repl, watch, check, tokens, caps.
+//! Exit codes: 0 ok · 1 execution/read error · 2 usage · 3 static problems found.
+
+use std::io::{self, BufRead, Write};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use mova_core::check;
+use mova_core::eval::load;
+use mova_core::parse::{self, count_lexemes, Item};
+use mova_core::value::{Scope, Val};
+use mova_core::{Env, Error, ErrKind, Vm};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn usage() {
+    println!(
+        "mova {v} — clause syntax, agent-native, hot reload\n\
+         \n\
+         USAGE\n\
+         \x20 mova run <file.mva> [--fuel N] [--max-depth N] [--trace] [--print] [--json] [-- args...]\n\
+         \x20 mova eval \"<source>\"          source may omit the final `.`\n\
+         \x20 mova repl                     live image: clauses redefined in place\n\
+         \x20 mova watch <file.mva>         reload on save, keep the image\n\
+         \x20 mova check <file.mva> [--json] static diagnostics\n\
+         \x20 mova tokens <file...> [--json] token budget of a source\n\
+         \x20 mova caps                     list capabilities\n\
+         \n\
+         SYNTAX (the only closing symbol is `.`)\n\
+         \x20 fact(n) = 1 when n <= 1.\n\
+         \x20 fact(n) = n * fact(n - 1).\n\
+         \x20 main = prn(\"6! =\", fact(6)).\n\
+         \n\
+         EXIT CODES  0 ok · 1 runtime/read error · 2 usage · 3 static problems\n",
+        v = VERSION
+    );
+}
+
+struct Opts {
+    fuel: Option<u64>,
+    max_depth: Option<u32>,
+    trace: bool,
+    print: bool,
+    json: bool,
+    positional: Vec<String>,
+    passthrough: Vec<String>,
+}
+
+fn parse_opts(args: &[String]) -> Opts {
+    let mut o = Opts {
+        fuel: None,
+        max_depth: None,
+        trace: false,
+        print: false,
+        json: false,
+        positional: Vec::new(),
+        passthrough: Vec::new(),
+    };
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--" => {
+                o.passthrough.extend(args[i + 1..].iter().cloned());
+                break;
+            }
+            "--fuel" => {
+                if let Some(v) = args.get(i + 1).and_then(|s| s.parse::<u64>().ok()) {
+                    o.fuel = Some(v);
+                    i += 1;
+                }
+            }
+            "--max-depth" => {
+                if let Some(v) = args.get(i + 1).and_then(|s| s.parse::<u32>().ok()) {
+                    o.max_depth = Some(v);
+                    i += 1;
+                }
+            }
+            "--trace" => o.trace = true,
+            "--print" => o.print = true,
+            "--json" => o.json = true,
+            other => o.positional.push(other.to_string()),
+        }
+        i += 1;
+    }
+    o
+}
+
+fn make_vm(o: &Opts) -> Vm {
+    let mut vm = Vm::new();
+    if let Some(f) = o.fuel {
+        vm.fuel = f;
+    }
+    if let Some(d) = o.max_depth {
+        vm.max_depth = d;
+    }
+    vm.trace = o.trace;
+    vm.args = o.passthrough.clone();
+    vm
+}
+
+fn fail(err: &Error, json: bool) -> i32 {
+    if json {
+        eprintln!("{{\"error\":{}}}", err.to_json());
+    } else {
+        eprintln!("{}", err);
+    }
+    1
+}
+
+fn read_file(path: &str) -> Result<String, Error> {
+    std::fs::read_to_string(path).map_err(|e| {
+        Error::new(ErrKind::Io, format!("cannot read {:?}: {}", path, e))
+            .hint("pass a path to a .mva file")
+    })
+}
+
+fn cmd_run(args: &[String]) -> i32 {
+    let o = parse_opts(args);
+    let path = match o.positional.first() {
+        Some(p) => p.clone(),
+        None => {
+            eprintln!("run: missing <file.mva>");
+            return 2;
+        }
+    };
+    let src = match read_file(&path) {
+        Ok(s) => s,
+        Err(e) => return fail(&e, o.json),
+    };
+    let mut vm = make_vm(&o);
+    let env: Env = Scope::child(None);
+    match mova_core::run_source(&mut vm, &src, &env) {
+        Ok(v) => {
+            if o.print {
+                println!("{}", v);
+            }
+            0
+        }
+        Err(e) => fail(&e, o.json),
+    }
+}
+
+fn cmd_eval(args: &[String]) -> i32 {
+    let o = parse_opts(args);
+    let mut src = o.positional.join(" ");
+    if src.trim().is_empty() {
+        eprintln!("eval: empty source");
+        return 2;
+    }
+    if !src.trim_end().ends_with('.') {
+        src.push('.');
+    }
+    let mut vm = make_vm(&o);
+    let env: Env = Scope::child(None);
+    match mova_core::run_source(&mut vm, &src, &env) {
+        Ok(v) => {
+            if !matches!(v, Val::Nil) {
+                println!("{}", v);
+            }
+            0
+        }
+        Err(e) => fail(&e, o.json),
+    }
+}
+
+/// A buffer is runnable when parentheses are balanced, no string is open, and
+/// exactly one top-level clause terminator `.` is present — or, with `force`,
+/// when at least one is (blank line submits a pasted multi-clause group).
+fn complete(src: &str, force: bool) -> bool {
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut escape = false;
+    let mut in_comment = false;
+    let mut dots = 0usize;
+    for c in src.chars() {
+        if in_comment {
+            if c == '\n' {
+                in_comment = false;
+            }
+            continue;
+        }
+        if in_str {
+            if escape {
+                escape = false;
+            } else if c == '\\' {
+                escape = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match c {
+            '#' => in_comment = true,
+            '"' => in_str = true,
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            '.' if depth <= 0 => dots += 1,
+            _ => {}
+        }
+    }
+    !in_str && depth <= 0 && dots >= 1 && (dots == 1 || force)
+}
+
+/// A submission made only of clause definitions is held back until a blank
+/// line: that is how a multi-clause function is entered in one piece, so the
+/// group is redefined atomically instead of clause-by-clause.
+fn needs_blank(src: &str) -> bool {
+    match parse::parse(src) {
+        Ok(p) => !p.items.is_empty() && p.items.iter().all(|it| matches!(it, Item::Clause(_))),
+        Err(_) => false,
+    }
+}
+
+/// `range(0 5)|map(_ * 3)` at the prompt is evaluated as if it ended with `.`:
+/// the terminator is required by the grammar, not by the human.
+fn can_auto_dot(src: &str) -> bool {
+    match src.trim_end().chars().last() {
+        Some(c) => c.is_alphanumeric() || c == ')' || c == '"' || c == '_' || c == '?',
+        None => false,
+    }
+}
+
+fn cmd_repl(args: &[String]) -> i32 {
+    let o = parse_opts(args);
+    let mut vm = make_vm(&o);
+    let env: Env = Scope::child(None);
+    println!(
+        "mova {} — live image. Clauses end with `.`; a blank line submits a multi-clause paste.",
+        VERSION
+    );
+    let mut buf = String::new();
+    loop {
+        let prompt = if buf.trim().is_empty() { "mova> " } else { "  ...> " };
+        print!("{}", prompt);
+        let _ = io::stdout().flush();
+        let mut line = String::new();
+        match io::stdin().lock().read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("stdin: {}", e);
+                break;
+            }
+        }
+        let blank = line.trim().is_empty();
+        if buf.trim().is_empty() {
+            match line.trim() {
+                "(quit)" | ":q" | "quit" | "exit" => break,
+                "(help)" | ":h" | "help" => {
+                    println!(
+                        "  fact(n) = 1 when n <= 1.      clause with a guard\n\
+                         \x20 fact(n) = n * fact(n - 1).    second clause, same arity\n\
+                         \x20 caps(:fs :time).              grant capabilities\n\
+                         \x20 xs|map(_ * 2).                pipe, `_` makes a lambda\n\
+                         \x20 (quit)                        exit"
+                    );
+                    continue;
+                }
+                "" => continue,
+                _ => {}
+            }
+        }
+        if blank {
+            if buf.trim().is_empty() {
+                continue;
+            }
+            // submit whatever is buffered
+            let fuel = vm.fuel;
+            match mova_core::run_source(&mut vm, &buf, &env) {
+                Ok(v) => {
+                    if !matches!(v, Val::Nil) {
+                        println!("{}", v);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("{}", e);
+                    vm.fuel = fuel;
+                }
+            }
+            buf.clear();
+            continue;
+        }
+        buf.push_str(&line);
+        if !complete(&buf, false) && !needs_blank(&buf) && can_auto_dot(&buf) {
+            buf.push('.');
+        }
+        if !complete(&buf, false) || needs_blank(&buf) {
+            continue;
+        }
+        let fuel = vm.fuel;
+        match mova_core::run_source(&mut vm, &buf, &env) {
+            Ok(v) => {
+                if !matches!(v, Val::Nil) {
+                    println!("{}", v);
+                }
+            }
+            Err(e) => {
+                eprintln!("{}", e);
+                vm.fuel = fuel; // one exhausted budget must not poison the session
+            }
+        }
+        buf.clear();
+    }
+    0
+}
+
+fn now_hms() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let s = secs % 86_400;
+    format!("{:02}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
+}
+
+fn mtime(path: &str) -> Option<u128> {
+    std::fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+}
+
+fn cmd_watch(args: &[String]) -> i32 {
+    let o = parse_opts(args);
+    let path = match o.positional.first() {
+        Some(p) => p.clone(),
+        None => {
+            eprintln!("watch: missing <file.mva>");
+            return 2;
+        }
+    };
+    let mut vm = make_vm(&o);
+    let env: Env = Scope::child(None);
+
+    let load_file = |vm: &mut Vm, env: &Env| -> (Vec<String>, Result<Val, Error>) {
+        let src = match std::fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) => {
+                return (
+                    Vec::new(),
+                    Err(Error::new(ErrKind::Io, format!("{}", e))),
+                )
+            }
+        };
+        let program = match parse::parse(&src) {
+            Ok(p) => p,
+            Err(e) => return (Vec::new(), Err(e)),
+        };
+        let names = program.top_names();
+        (names, load(vm, &program, env))
+    };
+
+    let (mut names, first) = load_file(&mut vm, &env);
+    match &first {
+        Ok(_) => println!("[start] {} — {} definition(s), image is live", path, names.len()),
+        Err(e) => eprintln!("[start] {}", e),
+    }
+    let mut stamp = mtime(&path);
+    println!("[watch] saving the file re-defines in place (Ctrl-C to stop)");
+    let _ = io::stdout().flush();
+
+    loop {
+        std::thread::sleep(Duration::from_millis(200));
+        let s = mtime(&path);
+        if s == stamp {
+            continue;
+        }
+        stamp = s;
+        vm.fuel = 10_000_000; // fresh budget per reload
+        let (new_names, r) = load_file(&mut vm, &env);
+        match r {
+            Ok(_) => {
+                let changed: Vec<&String> =
+                    new_names.iter().filter(|n| !names.contains(n)).collect();
+                let reloaded = if changed.is_empty() { new_names.len() } else { changed.len() };
+                println!(
+                    "[reload {}] {} definition(s) re-emitted{}",
+                    now_hms(),
+                    reloaded,
+                    if changed.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            " ({})",
+                            changed.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
+                        )
+                    }
+                );
+                names = new_names;
+            }
+            Err(e) => {
+                eprintln!("[reload {}] rejected: {}", now_hms(), e);
+                eprintln!("[reload] image keeps the previous definitions");
+            }
+        }
+        let _ = io::stdout().flush();
+    }
+}
+
+fn cmd_check(args: &[String]) -> i32 {
+    let o = parse_opts(args);
+    let path = match o.positional.first() {
+        Some(p) => p.clone(),
+        None => {
+            eprintln!("check: missing <file.mva>");
+            return 2;
+        }
+    };
+    let src = match read_file(&path) {
+        Ok(s) => s,
+        Err(e) => return fail(&e, o.json),
+    };
+    let program = match parse::parse(&src) {
+        Ok(p) => p,
+        Err(e) => {
+            if o.json {
+                eprintln!(
+                    "{{\"file\":\"{}\",\"ok\":false,\"diags\":[{}]}}",
+                    path,
+                    e.to_json()
+                );
+            } else {
+                eprintln!("{}", e);
+            }
+            return 1;
+        }
+    };
+    let report = check::check(&program);
+    if o.json {
+        println!("{}", report.to_json(&path));
+    } else {
+        println!("{}", report.to_text(&path));
+    }
+    if report.is_ok() {
+        0
+    } else {
+        3
+    }
+}
+
+/// BPE-free proxy: one unit per alphanumeric run and per punctuation char.
+/// Labelled as a proxy everywhere it is reported — it is not a model tokenizer.
+fn approx_subtokens(src: &str) -> usize {
+    let mut n = 0usize;
+    let mut in_word = false;
+    for c in src.chars() {
+        if c.is_alphanumeric() || c == '_' {
+            if !in_word {
+                n += 1;
+                in_word = true;
+            }
+        } else if c.is_whitespace() {
+            in_word = false;
+        } else {
+            n += 1;
+            in_word = false;
+        }
+    }
+    n
+}
+
+fn cmd_tokens(args: &[String]) -> i32 {
+    let o = parse_opts(args);
+    if o.positional.is_empty() {
+        eprintln!("tokens: missing <file...>");
+        return 2;
+    }
+    let mut rows = Vec::new();
+    for p in &o.positional {
+        let src = match read_file(p) {
+            Ok(s) => s,
+            Err(e) => return fail(&e, o.json),
+        };
+        let chars = src.chars().count();
+        let lines = src.lines().count();
+        let lex = count_lexemes(&src);
+        let sub = approx_subtokens(&src);
+        rows.push((p.clone(), chars, lines, lex, sub));
+    }
+    if o.json {
+        let mut s = String::from("{\"files\":[");
+        for (i, (p, c, l, lex, sub)) in rows.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push_str(&format!(
+                "{{\"file\":\"{}\",\"chars\":{},\"lines\":{},\"lexemes\":{},\"subtokens_approx\":{}}}",
+                p.replace('\\', "\\\\").replace('"', "\\\""),
+                c,
+                l,
+                lex,
+                sub
+            ));
+        }
+        s.push_str("]}");
+        println!("{}", s);
+    } else {
+        println!(
+            "{:<28} {:>8} {:>6} {:>9} {:>18}",
+            "file", "chars", "lines", "lexemes", "subtokens~"
+        );
+        println!("{}", "-".repeat(74));
+        for (p, c, l, lex, sub) in &rows {
+            println!("{:<28} {:>8} {:>6} {:>9} {:>18}", p, c, l, lex, sub);
+        }
+        println!("\nsubtokens~ = alphanumeric runs + punctuation (proxy, not a model tokenizer)");
+    }
+    0
+}
+
+fn cmd_caps() -> i32 {
+    println!("capability   grants");
+    println!("------------ ------------------------------------");
+    println!(":fs          read(path) write(path data)");
+    println!(":time        now()");
+    println!(":rand        rand()");
+    println!(":env         env(\"KEY\") args()");
+    println!("declare:     caps(:fs :time).");
+    0
+}
+
+fn main() {
+    // The interpreter recurses on the Rust stack (eval -> apply -> eval). A
+    // 1 MB Windows main-thread stack would overflow long before the logical
+    // depth limit, so the whole CLI runs on a 32 MB stack: depth 512 * ~8
+    // frames * ~4 KB stays well inside it, and `--max-depth` remains the only
+    // limit a program can hit.
+    let worker = std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(real_main)
+        .expect("spawn interpreter thread");
+    let code = worker.join().unwrap_or(2);
+    std::process::exit(code);
+}
+
+fn real_main() -> i32 {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.is_empty() {
+        usage();
+        return 2;
+    }
+    match argv[0].as_str() {
+        "run" => cmd_run(&argv[1..]),
+        "eval" => cmd_eval(&argv[1..]),
+        "repl" => cmd_repl(&argv[1..]),
+        "watch" => cmd_watch(&argv[1..]),
+        "check" => cmd_check(&argv[1..]),
+        "tokens" => cmd_tokens(&argv[1..]),
+        "caps" => cmd_caps(),
+        "-h" | "--help" | "help" => {
+            usage();
+            0
+        }
+        "-V" | "--version" | "version" => {
+            println!("mova {}", VERSION);
+            0
+        }
+        other => {
+            eprintln!("mova: unknown command `{}`", other);
+            usage();
+            2
+        }
+    }
+}

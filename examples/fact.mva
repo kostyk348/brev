@@ -1,0 +1,4 @@
+# mova — factorial: two clauses, one guard, no closing parens
+fact(n) = 1 when n <= 1.
+fact(n) = n * fact(n - 1).
+println("6! =", fact(6)).
