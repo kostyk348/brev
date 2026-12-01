@@ -7,7 +7,7 @@
 `fact(n) = 1 when n <= 1.` · `fact(n) = n * fact(n - 1).` · hot reload · capability-gated effects · deterministic budgets
 
 [![CI](https://github.com/kostyk348/brev/actions/workflows/ci.yml/badge.svg)](https://github.com/kostyk348/brev/actions/workflows/ci.yml)
-[![tests](https://img.shields.io/badge/tests-80%20passing-22c55e)](#proofs)
+[![tests](https://img.shields.io/badge/tests-83%20passing-22c55e)](#proofs)
 [![Rust](https://img.shields.io/badge/rust-2021%2C%20zero%20deps-orange)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
@@ -110,7 +110,7 @@ chmod +x report.brev && ./report.brev      # runs directly, exit codes 0/1/2/3
 | `brev watch <file>` | hot reload on save, image and state kept |
 | `brev fmt <file> [--write\|--check]` | canonical form; idempotent, `--check` exits 3 when a file is not canonical |
 | `brev dump <file> [--out img]` | definitions and data bindings back to source, sorted |
-| `brev check <file> [--json] [--fix]` | static diagnostics; `--fix` adds the missing `caps(...)` declaration |
+| `brev check <file> [--json] [--fix] [--types]` | static diagnostics; `--fix` adds the missing `caps(...)` declaration; `--types` reports obvious type mismatches |
 | `brev tokens <file...>` | token budget: chars, lines, lexemes, approximate subwords |
 | `brev install [--dir D]` | copy the binary to `~/.local/bin` (or `D`) for shebang scripts |
 | `brev caps` | list capabilities |
@@ -162,7 +162,9 @@ rustc 1.99.0, release profile. CI runs the same suite on `ubuntu-latest` and `wi
 
 | Claim | Evidence |
 |---|---|
-| 80 tests, all green | `cargo test` → `80 passed; 0 failed` |
+| 83 tests, all green | `cargo test` → `83 passed; 0 failed` |
+| `check --types` catches real mistakes | a file with `"текст" + 5`, `upper(42)`, `len(3)`, `map(1 …)`, `"x" - 1`, `if 5 then …` → 6 × `E-TYPE` |
+| `check --types` has no false positives | all 15 shipped examples plus the tools `health.brev` → 0 `E-TYPE` |
 | CI green on two platforms | `gh run list` → `success` for the linux and windows jobs |
 | scripts run from a shebang | `brev install` → `which brev` → `./examples/shebang.brev` → `файлов .brev в /tmp: N` (N counted live), exit 0 |
 | hot reload in one process | `brev watch examples/live.brev` + three saves → `frame: 0 10` → `frame: 0 100` → `frame: 0 1000`, three `[reload]` lines |
@@ -198,8 +200,11 @@ Named, measured, not hidden:
 - **Macros are templates, not hygienic macros.** `,name` substitutes a form into a template that
   is then evaluated in the caller's scope; a template symbol can capture a caller variable of the
   same name. No `gensym`, no nested quasiquote, no macro-expansion trace in diagnostics.
-- **Not yet**: static types (`--strict`), records, a bytecode VM, a package ecosystem, an
-  embedding ABI, FFI, LSP.
+- **Types are local, not HM.** `check --types` reports only what is visible by construction —
+  literals and builtin signatures; anything unknown stays `Any` and the checker stays silent.
+  No annotations, no inference across functions, no type variables.
+- **Not yet**: full type inference (`--strict`), records, a bytecode VM, a package ecosystem,
+  an embedding ABI, FFI, LSP.
 - Python is not replaced wholesale: no standard library, no ecosystem. What is replaced is the
   file/text/JSON glue where a shell script or a Python one-liner used to be.
 
@@ -208,7 +213,7 @@ Named, measured, not hidden:
 - [x] **M0** clauses, guards, pipes, placeholders, caps, fuel, depth, `check`, `watch`, `repl`
 - [x] **M1** `fmt` (idempotent canonical form), image dump, `check --fix`, `\(x) body` lambdas, quoted data
 - [x] **M2a** `dict` + JSON (zero deps) + `try`/`attempt` + `exec` under `:proc` + string `+`
-- [ ] **M2b** types (HM, `--strict`), records, arenas, bytecode VM
+- [~] **M2b** local type check (`check --types`) ✅ · [ ] HM inference, records, arenas, bytecode VM
 - [x] **M2c** `glob`/`ls` and path operations under `:fs` (the Bash-glue set), portable separators
 - [x] **M3** regex, `format`, `load` modules, `cond`, 13 everyday primitives, `brev install` + shebang, template macros (non-hygienic)
 - [ ] **M4** AOT via cranelift for frozen modules, Rust FFI, application runtime

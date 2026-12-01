@@ -48,6 +48,7 @@ struct Opts {
     write: bool,
     check_only: bool,
     fix: bool,
+    types: bool,
     out: Option<String>,
     positional: Vec<String>,
     passthrough: Vec<String>,
@@ -63,6 +64,7 @@ fn parse_opts(args: &[String]) -> Opts {
         write: false,
         check_only: false,
         fix: false,
+        types: false,
         out: None,
         positional: Vec::new(),
         passthrough: Vec::new(),
@@ -100,6 +102,7 @@ fn parse_opts(args: &[String]) -> Opts {
             "--write" => o.write = true,
             "--check" => o.check_only = true,
             "--fix" => o.fix = true,
+            "--types" => o.types = true,
             other => o.positional.push(other.to_string()),
         }
         i += 1;
@@ -533,6 +536,9 @@ fn cmd_check(args: &[String]) -> i32 {
         }
     };
     let mut report = check::check(&program);
+    if o.types {
+        report.diags.extend(brev_core::types::typecheck(&program));
+    }
     if o.fix && !report.missing_caps.is_empty() {
         let mut line = String::from("caps(");
         for (i, c) in report.missing_caps.iter().enumerate() {

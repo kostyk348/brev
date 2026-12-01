@@ -15,6 +15,7 @@
 
 pub mod builtins;
 pub mod check;
+pub mod types;
 pub mod error;
 pub mod eval;
 pub mod fmt;

@@ -7,7 +7,7 @@
 `fact(n) = 1 when n <= 1.` · `fact(n) = n * fact(n - 1).` · hot reload · эффекты под capabilities · детерминированные бюджеты
 
 [![CI](https://github.com/kostyk348/brev/actions/workflows/ci.yml/badge.svg)](https://github.com/kostyk348/brev/actions/workflows/ci.yml)
-[![tests](https://img.shields.io/badge/tests-80%20passing-22c55e)](#пруфы)
+[![tests](https://img.shields.io/badge/tests-83%20passing-22c55e)](#пруфы)
 [![Rust](https://img.shields.io/badge/rust-2021%2C%20zero%20deps-orange)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
@@ -110,7 +110,7 @@ chmod +x report.brev && ./report.brev      # запускается напрям
 | `brev watch <file>` | hot reload по сохранению, образ и состояние сохраняются |
 | `brev fmt <file> [--write\|--check]` | канонический вид; идемпотентен, `--check` возвращает 3, если файл не канонический |
 | `brev dump <file> [--out img]` | определения и привязки данных обратно в исходник, по алфавиту |
-| `brev check <file> [--json] [--fix]` | статика; `--fix` дописывает недостающий `caps(...)` |
+| `brev check <file> [--json] [--fix] [--types]` | статика; `--fix` дописывает недостающий `caps(...)`; `--types` ловит очевидные несоответствия типов |
 | `brev tokens <file...>` | бюджет токенов: символы, строки, лексемы, прокси подслов |
 | `brev install [--dir D]` | скопировать бинарь в `~/.local/bin` (или `D`) для скриптов с shebang |
 | `brev caps` | список возможностей |
@@ -162,7 +162,9 @@ rustc 1.99.0, release. CI гоняет тот же набор на `ubuntu-lates
 
 | Утверждение | Доказательство |
 |---|---|
-| 80 тестов зелёные | `cargo test` → `80 passed; 0 failed` |
+| 83 теста зелёные | `cargo test` → `83 passed; 0 failed` |
+| `check --types` ловит настоящие ошибки | файл с `"текст" + 5`, `upper(42)`, `len(3)`, `map(1 …)`, `"x" - 1`, `if 5 then …` → 6 × `E-TYPE` |
+| `check --types` не даёт ложных | все 15 примеров репозитория плюс `health.brev` из tools → 0 `E-TYPE` |
 | CI зелёный на двух платформах | `gh run list` → `success` и для linux-, и для windows-job |
 | скрипт запускается из shebang | `brev install` → `which brev` → `./examples/shebang.brev` → `файлов .brev в /tmp: N` (считается на месте), exit 0 |
 | hot reload в одном процессе | `brev watch examples/live.brev` + три сохранения → `frame: 0 10` → `frame: 0 100` → `frame: 0 1000`, три строки `[reload]` |
@@ -198,7 +200,10 @@ rustc 1.99.0, release. CI гоняет тот же набор на `ubuntu-lates
 - **Макросы — шаблонные, не гигиенические.** `,имя` подставляет форму в шаблон, который
   вычисляется в области вызова; символ шаблона может «поймать» одноимённую переменную
   вызывающего кода. Нет `gensym`, вложенной квазицитаты и трассировки раскрытия в диагностике.
-- **Пока нет**: статических типов (`--strict`), records, байткод-VM, экосистемы пакетов,
+- **Типы локальные, не HM.** `check --types` сообщает только то, что видно по построению —
+  литералы и сигнатуры встроенных функций; неизвестное остаётся `Any`, и проверка молчит.
+  Аннотаций нет, вывода между функциями нет, типовых переменных нет.
+- **Пока нет**: полного вывода типов (`--strict`), records, байткод-VM, экосистемы пакетов,
   ABI для встраивания, FFI, LSP.
 - Python не заменяется целиком: нет стандартной библиотеки и экосистемы. Заменяется клей для
   файлов, текста и JSON — то, где раньше был shell-скрипт или однострочник на Python.
@@ -208,7 +213,7 @@ rustc 1.99.0, release. CI гоняет тот же набор на `ubuntu-lates
 - [x] **M0** клаузы, охраны, конвейер, `_`, caps, fuel, глубина, `check`, `watch`, `repl`
 - [x] **M1** `fmt` (идемпотентный канонический вид), дамп образа, `check --fix`, лямбды `\(x) body`, цитируемые данные
 - [x] **M2a** `dict` + JSON (без зависимостей) + `try`/`attempt` + `exec` под `:proc` + строковый `+`
-- [ ] **M2b** типы (HM, `--strict`), records, арены, байткод-VM
+- [~] **M2b** локальная проверка типов (`check --types`) ✅ · [ ] HM-вывод, records, арены, байткод-VM
 - [x] **M2c** `glob`/`ls` и операции над путями под `:fs` (Bash-клей), переносимые разделители
 - [x] **M3** regex, `format`, модули `load`, `cond`, 13 повседневных примитивов, `brev install` + shebang, шаблонные макросы (не гигиенические)
 - [ ] **M4** AOT через cranelift для «замороженных» модулей, FFI к Rust, рантайм приложений
