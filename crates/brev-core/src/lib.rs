@@ -14,6 +14,7 @@
 //! and a live image is exactly what an AOT binary cannot give you.
 
 pub mod builtins;
+pub mod bytecode;
 pub mod check;
 pub mod types;
 pub mod error;

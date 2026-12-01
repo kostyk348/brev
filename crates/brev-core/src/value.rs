@@ -56,6 +56,9 @@ pub struct FnClause {
     pub variadic: bool,
     pub guard: Option<Val>,
     pub body: Val,
+    /// Тело, скомпилированное в байткод. `None` — форма требует интерпретатора
+    /// (лямбды, эффекты, макросы), и вызов идёт по дереву, как раньше.
+    pub code: Option<std::rc::Rc<Vec<crate::bytecode::Instr>>>,
 }
 
 pub struct Closure {

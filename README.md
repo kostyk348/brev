@@ -7,7 +7,7 @@
 `fact(n) = 1 when n <= 1.` · `fact(n) = n * fact(n - 1).` · hot reload · capability-gated effects · deterministic budgets
 
 [![CI](https://github.com/kostyk348/brev/actions/workflows/ci.yml/badge.svg)](https://github.com/kostyk348/brev/actions/workflows/ci.yml)
-[![tests](https://img.shields.io/badge/tests-92%20passing-22c55e)](#proofs)
+[![tests](https://img.shields.io/badge/tests-96%20passing-22c55e)](#proofs)
 [![Rust](https://img.shields.io/badge/rust-2021%2C%20zero%20deps-orange)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
@@ -121,6 +121,25 @@ Global flags: `--fuel N` (step budget), `--max-depth N` (recursion budget),
 `--stack-mb N` (interpreter stack; raises the depth ceiling — see [Limits](#limits)).
 Exit codes: `0` ok · `1` runtime/read error · `2` usage · `3` static problems found.
 
+## Bytecode VM (M2b)
+
+Clause bodies compile to a flat instruction list and run on a stack machine; anything the
+interpreter must handle (lambdas, `caps`, `try`, `quote`, macros) stays on the tree walker.
+Arithmetic and builtins are **not reimplemented** — the VM calls the same functions, so
+semantics cannot drift; `tests/vm_diff.py` proves it by running every example twice.
+
+Paired measurement, 5 rounds, median (Linux, Ryzen 7 7840HS, release):
+
+| workload | VM | tree | speed-up |
+|---|---|---|---|
+| `sum_to(200000)` — call-heavy recursion | 259 ms | 392 ms | **1.51×** |
+| `fib(22)` — recursive calls | 17.7 ms | 22.0 ms | **1.24×** |
+| 200 000-element `map`/`filter` pipeline | 65.8 ms | 66.2 ms | 1.00× (builtin-bound) |
+| 20 000 string joins | 10.1 ms | 10.7 ms | 1.06× |
+| micro programs (`fact(20)`) | 1.2 ms | 1.0 ms | par (process start dominates) |
+
+`--no-vm` (or `BREV_NO_VM=1`) forces the tree walker; `tests/vm_bench.py` reproduces the table.
+
 ## Ship one file (M4 slice)
 
 ```bash
@@ -198,7 +217,9 @@ rustc 1.99.0, release profile. CI runs the same suite on `ubuntu-latest` and `wi
 
 | Claim | Evidence |
 |---|---|
-| 92 tests, all green | `cargo test` → `92 passed; 0 failed` |
+| 96 tests, all green | `cargo test` → `96 passed; 0 failed` |
+| the VM does not change meaning | `python3 tests/vm_diff.py` → 14 examples, 0 differences |
+| the VM is faster where it counts | `python3 tests/vm_bench.py` → 1.51× on `sum_to(200000)`, 1.24× on `fib(22)` |
 | a bundle runs without module files | `brev build examples/modules_demo.brev -o demo.brev` → 11 lines, zero `load(` left; `brev run demo.brev` prints the same three lines as the original |
 | LSP answers a real editor session | scripted stdio run: `initialize` → capabilities, `didOpen` broken file → 2 × `E-TYPE` on lines 0 and 1, clean file → `[]`, protocol shutdown → `null`, exit 0 |
 | `check --types` catches real mistakes | a file with `"текст" + 5`, `upper(42)`, `len(3)`, `map(1 …)`, `"x" - 1`, `if 5 then …` → 6 × `E-TYPE` |
@@ -243,6 +264,9 @@ Named, measured, not hidden:
   No annotations, no inference across functions, no type variables.
 - **The LSP reports diagnostics only**: no completion, no go-to-definition, no formatting on
   request, no hover. It is a real server, not a full language-service feature set.
+- **The VM is not a full compilation tier**: it covers clause bodies, not top-level code; closures
+  and lambdas still run on the tree walker, so higher-order code sees no gain (measured: 1.00× on
+  a builtin-bound pipeline).
 - **`build` is bundling, not AOT**: one file out, still source. Cranelift codegen, an embedding ABI
   and Rust FFI would each add a dependency and stay open.
 - **Not yet**: full type inference (`--strict`), records, a bytecode VM, a package ecosystem.
@@ -254,7 +278,7 @@ Named, measured, not hidden:
 - [x] **M0** clauses, guards, pipes, placeholders, caps, fuel, depth, `check`, `watch`, `repl`
 - [x] **M1** `fmt` (idempotent canonical form), image dump, `check --fix`, `\(x) body` lambdas, quoted data
 - [x] **M2a** `dict` + JSON (zero deps) + `try`/`attempt` + `exec` under `:proc` + string `+`
-- [~] **M2b** local type check (`check --types`) ✅ · [ ] HM inference, records, arenas, bytecode VM
+- [~] **M2b** local type check (`check --types`) ✅ · bytecode VM for clause bodies ✅ (1.24–1.51×) · [ ] HM inference, records, arenas
 - [x] **M2c** `glob`/`ls` and path operations under `:fs` (the Bash-glue set), portable separators
 - [x] **M3** regex, `format`, `load` modules, `cond`, 13 everyday primitives, `brev install` + shebang, template macros (non-hygienic)
 - [~] **M4** single-file bundling ✅ · [ ] AOT via cranelift, Rust FFI, application runtime

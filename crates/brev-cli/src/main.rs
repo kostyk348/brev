@@ -49,6 +49,7 @@ struct Opts {
     check_only: bool,
     fix: bool,
     types: bool,
+    no_vm: bool,
     out: Option<String>,
     positional: Vec<String>,
     passthrough: Vec<String>,
@@ -65,6 +66,7 @@ fn parse_opts(args: &[String]) -> Opts {
         check_only: false,
         fix: false,
         types: false,
+        no_vm: false,
         out: None,
         positional: Vec::new(),
         passthrough: Vec::new(),
@@ -103,6 +105,7 @@ fn parse_opts(args: &[String]) -> Opts {
             "--check" => o.check_only = true,
             "--fix" => o.fix = true,
             "--types" => o.types = true,
+            "--no-vm" => o.no_vm = true,
             other => o.positional.push(other.to_string()),
         }
         i += 1;
@@ -114,6 +117,9 @@ fn make_vm(o: &Opts) -> Vm {
     let mut vm = Vm::new();
     if let Some(f) = o.fuel {
         vm.fuel = f;
+    }
+    if o.no_vm {
+        vm.vm_disabled = true;
     }
     if let Some(d) = o.max_depth {
         if d > vm.stack_ceiling {

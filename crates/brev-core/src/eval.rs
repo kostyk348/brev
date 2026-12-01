@@ -23,6 +23,8 @@ pub struct Vm {
     /// `--max-depth` выше него не спасает: Rust-стек кончится раньше,
     /// и процесс умрёт стек-оверфлоу вместо чистого E-DEPTH.
     pub stack_ceiling: u32,
+    /// Отключить байткод (дифтест «VM = дерево», флаг `BREV_NO_VM`).
+    pub vm_disabled: bool,
     pub trace: bool,
     pub caps: u32,
     pub args: Vec<String>,
@@ -49,6 +51,7 @@ impl Vm {
             // Потолок = 480 кадров на МБ стека: на 32 МБ это 15 360, а отказ
             // начинается между 20 000 и 30 000 — запас ~30 %. Растёт вместе с --stack-mb.
             stack_ceiling: stack_ceiling_for(),
+            vm_disabled: std::env::var("BREV_NO_VM").is_ok(),
             trace: false,
             caps: 0,
             args: Vec::new(),
@@ -75,7 +78,7 @@ impl Vm {
     }
 
     #[inline]
-    fn tick(&mut self) -> Result<(), Error> {
+    pub(crate) fn tick(&mut self) -> Result<(), Error> {
         if self.fuel != 0 {
             if self.fuel <= 1 {
                 self.fuel = 1;
@@ -115,7 +118,15 @@ pub fn load(vm: &mut Vm, program: &Program, env: &Env) -> Result<Val, Error> {
     let mut groups: Vec<(Rc<str>, Vec<FnClause>)> = Vec::new();
     for item in &program.items {
         if let Item::Clause(c) = item {
+            // BREV_NO_VM=1 отключает байткод: нужен для дифтеста «VM = дерево».
+            let compiled = if vm.vm_disabled {
+                None
+            } else {
+                let names: Vec<String> = c.params.iter().map(|p| p.to_string()).collect();
+                crate::bytecode::compile(&c.body, &names).ok().map(std::rc::Rc::new)
+            };
             let fc = FnClause {
+                code: compiled,
                 params: c.params.clone(),
                 variadic: c.variadic,
                 guard: c.guard.clone(),
@@ -308,6 +319,7 @@ fn lambda_form(args: &[Val], env: &Env) -> Result<Val, Error> {
             variadic: false,
             guard: None,
             body: args[1].clone(),
+            code: None,
         }],
         env: env.clone(),
     })))
@@ -472,7 +484,11 @@ pub fn apply(vm: &mut Vm, f: Val, args: Vec<Val>, env: &Env) -> Result<Val, Erro
                         }
                     }
                 }
-                result = Some(eval(vm, &cl.body, &call_env));
+                // Быстрый путь: тело уже скомпилировано в байткод.
+                result = Some(match &cl.code {
+                    Some(code) => crate::bytecode::run(vm, code, &args, &call_env),
+                    None => eval(vm, &cl.body, &call_env),
+                });
                 break;
             }
             vm.depth -= 1;
@@ -572,6 +588,21 @@ fn num_of(value: &Val) -> Result<f64, Error> {
         Val::Flt(number) => Ok(*number),
         other => Err(Error::new(ErrKind::Type, format!("ожидалось число, получили {:?}", other))),
     }
+}
+
+/// Вызов встроенной функции по индексу таблицы — для байткод-VM.
+/// Семантика та же, что у интерпретатора: одна реализация на два пути.
+pub(crate) fn call_builtin_public(
+    vm: &mut Vm,
+    index: usize,
+    args: Vec<Val>,
+    env: &Env,
+) -> Result<Val, Error> {
+    let name = crate::builtins::BUILTINS
+        .get(index)
+        .map(|def| def.name)
+        .ok_or_else(|| Error::new(ErrKind::Runtime, format!("нет встроенной функции #{}", index)))?;
+    call_builtin(vm, name, args, env)
 }
 
 fn call_builtin(vm: &mut Vm, name: &str, args: Vec<Val>, env: &Env) -> Result<Val, Error> {
@@ -1275,6 +1306,36 @@ fn call_builtin(vm: &mut Vm, name: &str, args: Vec<Val>, env: &Env) -> Result<Va
 mod tests {
     use super::*;
     use crate::parse::parse;
+
+    // ——— M2b: байткод-VM не меняет смысл ———
+
+    #[test]
+    fn vm_and_tree_agree_on_representative_programs() {
+        let programs = [
+            "fact(n) = 1 when n <= 1.\nfact(n) = n * fact(n - 1).\nfact(10).",
+            "fib(n) = n when n < 2.\nfib(n) = fib(n - 1) + fib(n - 2).\nfib(15).",
+            "sum_to(n) = 0 when n = 0.\nsum_to(n) = n + sum_to(n - 1).\nsum_to(120).",
+            "grade(n) = cond n >= 90 then \"A\" n >= 75 then \"B\" else \"F\".\ngrade(80).",
+            "pick(a b) = if a > b then a else b.\npick(3 9).",
+            "total(xs) = xs|reduce(add 0).\ntotal(list(1 2 3 4)).",
+            "join3(a b c) = a + b + c.\njoin3(\"x\" \"y\" \"z\").",
+        ];
+        for source in programs {
+            // Тестовый поток живёт на стеке поменьше, чем CLI: держим глубину скромной.
+            let (mut vm_a, env_a) = fresh();
+            vm_a.max_depth = 200;
+            let with_vm = run(&mut vm_a, &env_a, source).expect("VM");
+            let (mut vm_b, env_b) = fresh();
+            vm_b.max_depth = 200;
+            vm_b.vm_disabled = true;
+            let with_tree = run(&mut vm_b, &env_b, source).expect("дерево");
+            assert_eq!(
+                with_vm.to_string(),
+                with_tree.to_string(),
+                "расхождение на программе: {source}"
+            );
+        }
+    }
 
     // ——— M3: пользовательские макросы ———
 

@@ -2,7 +2,9 @@
 # Запуск: brev run examples/regex_report.brev
 caps(:fs).
 
-meminfo = read("/proc/meminfo").
+# путь можно передать аргументом: так тест сравнивает одинаковый вход
+source = if len(args()) > 0 then nth(args() 0) else "/proc/meminfo".
+meminfo = read(source).
 
 # 1) построчный поиск (якоря ^ и $ работают как в grep)
 total_line = find("^MemTotal: +[0-9]+ +kB" meminfo).

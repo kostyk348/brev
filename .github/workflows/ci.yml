@@ -20,6 +20,9 @@ jobs:
         run: cargo build --release --all
       - name: Test
         run: cargo test --all
+      - name: VM diff (bytecode must not change meaning)
+        if: runner.os == 'Linux'
+        run: python3 tests/vm_diff.py
       - name: Smoke - factorial
         run: cargo run --release --quiet -- run examples/fact.brev
       - name: Smoke - pipeline
