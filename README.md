@@ -7,7 +7,7 @@
 `fact(n) = 1 when n <= 1.` · `fact(n) = n * fact(n - 1).` · hot reload · capability-gated effects · deterministic budgets
 
 [![CI](https://github.com/kostyk348/brev/actions/workflows/ci.yml/badge.svg)](https://github.com/kostyk348/brev/actions/workflows/ci.yml)
-[![tests](https://img.shields.io/badge/tests-89%20passing-22c55e)](#proofs)
+[![tests](https://img.shields.io/badge/tests-92%20passing-22c55e)](#proofs)
 [![Rust](https://img.shields.io/badge/rust-2021%2C%20zero%20deps-orange)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
@@ -113,12 +113,28 @@ chmod +x report.brev && ./report.brev      # runs directly, exit codes 0/1/2/3
 | `brev check <file> [--json] [--fix] [--types]` | static diagnostics; `--fix` adds the missing `caps(...)` declaration; `--types` reports obvious type mismatches |
 | `brev tokens <file...>` | token budget: chars, lines, lexemes, approximate subwords |
 | `brev install [--dir D]` | copy the binary to `~/.local/bin` (or `D`) for shebang scripts |
+| `brev build <file> [-o out]` | inline every `load(…)` into one self-contained program |
 | `brev lsp` | language server on stdio: diagnostics for editors (see [`editors/`](editors)) |
 | `brev caps` | list capabilities |
 
 Global flags: `--fuel N` (step budget), `--max-depth N` (recursion budget),
 `--stack-mb N` (interpreter stack; raises the depth ceiling — see [Limits](#limits)).
 Exit codes: `0` ok · `1` runtime/read error · `2` usage · `3` static problems found.
+
+## Ship one file (M4 slice)
+
+```bash
+brev build examples/modules_demo.brev -o demo.brev
+# built demo.brev: 11 line(s), no load(...) left
+brev run demo.brev        # identical output, no module files needed
+```
+
+`load(…)` is resolved relative to the current directory first and to the loading file second, so a
+bundle behaves like the original. Cycles are cut by canonical path, and the bundled program no
+longer needs `caps(:fs)` for loading: the filesystem effect disappears with the modules.
+
+**This is bundling, not machine-code AOT** — the output is still BREV source. Cranelift AOT and a
+Rust FFI layer stay open in M4 and would add a dependency.
 
 ## Editor integration (M5)
 
@@ -182,7 +198,8 @@ rustc 1.99.0, release profile. CI runs the same suite on `ubuntu-latest` and `wi
 
 | Claim | Evidence |
 |---|---|
-| 89 tests, all green | `cargo test` → `89 passed; 0 failed` |
+| 92 tests, all green | `cargo test` → `92 passed; 0 failed` |
+| a bundle runs without module files | `brev build examples/modules_demo.brev -o demo.brev` → 11 lines, zero `load(` left; `brev run demo.brev` prints the same three lines as the original |
 | LSP answers a real editor session | scripted stdio run: `initialize` → capabilities, `didOpen` broken file → 2 × `E-TYPE` on lines 0 and 1, clean file → `[]`, protocol shutdown → `null`, exit 0 |
 | `check --types` catches real mistakes | a file with `"текст" + 5`, `upper(42)`, `len(3)`, `map(1 …)`, `"x" - 1`, `if 5 then …` → 6 × `E-TYPE` |
 | `check --types` has no false positives | all 15 shipped examples plus the tools `health.brev` → 0 `E-TYPE` |
@@ -226,8 +243,9 @@ Named, measured, not hidden:
   No annotations, no inference across functions, no type variables.
 - **The LSP reports diagnostics only**: no completion, no go-to-definition, no formatting on
   request, no hover. It is a real server, not a full language-service feature set.
-- **Not yet**: full type inference (`--strict`), records, a bytecode VM, a package ecosystem,
-  an embedding ABI, FFI.
+- **`build` is bundling, not AOT**: one file out, still source. Cranelift codegen, an embedding ABI
+  and Rust FFI would each add a dependency and stay open.
+- **Not yet**: full type inference (`--strict`), records, a bytecode VM, a package ecosystem.
 - Python is not replaced wholesale: no standard library, no ecosystem. What is replaced is the
   file/text/JSON glue where a shell script or a Python one-liner used to be.
 
@@ -239,7 +257,7 @@ Named, measured, not hidden:
 - [~] **M2b** local type check (`check --types`) ✅ · [ ] HM inference, records, arenas, bytecode VM
 - [x] **M2c** `glob`/`ls` and path operations under `:fs` (the Bash-glue set), portable separators
 - [x] **M3** regex, `format`, `load` modules, `cond`, 13 everyday primitives, `brev install` + shebang, template macros (non-hygienic)
-- [ ] **M4** AOT via cranelift for frozen modules, Rust FFI, application runtime
+- [~] **M4** single-file bundling ✅ · [ ] AOT via cranelift, Rust FFI, application runtime
 - [~] **M5** LSP with diagnostics ✅ · [ ] completion / go-to-definition, networked live image
 
 ## Files

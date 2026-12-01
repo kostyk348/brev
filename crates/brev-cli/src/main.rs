@@ -92,7 +92,7 @@ fn parse_opts(args: &[String]) -> Opts {
                 // размер стека уже применён в `main`; здесь только пропускаем значение
                 i += 1;
             }
-            "--out" => {
+            "--out" | "-o" => {
                 o.out = args.get(i + 1).cloned();
                 i += 1;
             }
@@ -662,6 +662,46 @@ fn cmd_tokens(args: &[String]) -> i32 {
     0
 }
 
+/// `brev build <file> [-o out]` — программа с `load(...)` в один файл.
+fn cmd_build(args: &[String]) -> i32 {
+    let o = parse_opts(args);
+    let path = match o.positional.first() {
+        Some(p) => p.clone(),
+        None => {
+            eprintln!("build: missing <file.brev>");
+            return 2;
+        }
+    };
+    let entry = std::path::PathBuf::from(&path);
+    let mut loader = |name: &str| -> Result<String, String> {
+        std::fs::read_to_string(name).map_err(|e| format!("{}: {}", name, e))
+    };
+    let bundled = match brev_core::parse::bundle(&entry, &mut loader) {
+        Ok(text) => text,
+        Err(error) => {
+            eprintln!("E-READ: {error}");
+            return 1;
+        }
+    };
+    let output = match &o.out {
+        Some(target) => {
+            if let Err(error) = std::fs::write(target, &bundled) {
+                eprintln!("E-IO: {target}: {error}");
+                return 1;
+            }
+            target.clone()
+        }
+        None => String::from("-"),
+    };
+    if output == "-" {
+        println!("{bundled}");
+    } else {
+        let lines = bundled.lines().count();
+        println!("built {output}: {lines} line(s), no load(...) left");
+    }
+    0
+}
+
 /// `brev lsp` — language server для редакторов: диагностика на открытии и правке.
 fn cmd_lsp() -> i32 {
     use std::io::{Read, Write};
@@ -824,6 +864,7 @@ fn real_main() -> i32 {
         "caps" => cmd_caps(),
         "install" => cmd_install(&argv[1..]),
         "lsp" => cmd_lsp(),
+        "build" => cmd_build(&argv[1..]),
         "-h" | "--help" | "help" => {
             usage();
             0

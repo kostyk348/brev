@@ -313,6 +313,67 @@ impl Program {
     }
 }
 
+
+/// Ссылка на модуль в верхнеуровневой клаузе `load("путь")` — для `brev build`.
+pub fn load_target(item: &Item) -> Option<String> {
+    let Item::Expr(Val::List(items)) = item else {
+        return None;
+    };
+    if items.len() != 2 {
+        return None;
+    }
+    match (&items[0], &items[1]) {
+        (Val::Sym(head), Val::Str(path)) if &**head == "load" => Some(path.to_string()),
+        _ => None,
+    }
+}
+
+/// Собрать программу в один файл: `load("…")` заменяется содержимым модуля.
+/// Циклы и повторные загрузки отсекаются по каноническому пути.
+pub fn bundle(entry: &std::path::Path, loader: &mut dyn FnMut(&str) -> Result<String, String>) -> Result<String, String> {
+    let mut collected: Vec<Item> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    inline(entry, loader, &mut seen, &mut collected)?;
+    Ok(crate::fmt::format_program(&Program { items: collected }))
+}
+
+fn inline(
+    path: &std::path::Path,
+    loader: &mut dyn FnMut(&str) -> Result<String, String>,
+    seen: &mut Vec<String>,
+    out: &mut Vec<Item>,
+) -> Result<(), String> {
+    let key = std::fs::canonicalize(path)
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| path.to_string_lossy().to_string());
+    if seen.iter().any(|s| s == &key) {
+        return Ok(());
+    }
+    seen.push(key);
+    let source = loader(&path.to_string_lossy())
+        .map_err(|error| format!("{}: {}", path.display(), error))?;
+    let program = crate::parse::parse(&source)
+        .map_err(|e| format!("{}: {}", path.display(), e.msg))?;
+    let base = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    for item in program.items {
+        match load_target(&item) {
+            Some(target) => {
+                // Путь в `load` — как в рантайме: относительно текущего каталога,
+                // а если там не нашлось — относительно файла, где стоит load.
+                let direct = std::path::PathBuf::from(&target);
+                let candidate = if direct.is_absolute() || direct.exists() {
+                    direct
+                } else {
+                    base.join(&target)
+                };
+                inline(&candidate, loader, seen, out)?;
+            }
+            None => out.push(item),
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------- arities
 
 #[derive(Default, Clone, Debug)]
@@ -1275,6 +1336,52 @@ mod tests {
             Item::Macro { template, .. } => template.to_string(),
             Item::Expr(e) => e.to_string(),
         }
+    }
+
+    // ——— brev build: модули в один файл ———
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("brev-bundle-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("каталог");
+        dir
+    }
+
+    #[test]
+    fn bundle_inlines_modules_and_drops_loads() {
+        let dir = temp_dir("plain");
+        std::fs::write(dir.join("lib.brev"), "twice(x) = x * 2.\n").expect("модуль");
+        std::fs::write(dir.join("main.brev"), "load(\"lib.brev\").\nprintln(twice(21)).")
+            .expect("главный");
+        let entry = dir.join("main.brev");
+        let mut loader = |name: &str| std::fs::read_to_string(name).map_err(|e| e.to_string());
+        let bundled = bundle(&entry, &mut loader).expect("сборка");
+        assert!(bundled.contains("twice(x) = x * 2"), "нет функции: {bundled}");
+        assert!(bundled.contains("println(twice(21))"), "нет вызова: {bundled}");
+        assert!(!bundled.contains("load("), "остался load: {bundled}");
+    }
+
+    #[test]
+    fn bundle_survives_a_cycle_and_keeps_every_definition() {
+        let dir = temp_dir("cycle");
+        std::fs::write(dir.join("a.brev"), "load(\"b.brev\").\nonly_a(x) = x.\n").expect("a");
+        std::fs::write(dir.join("b.brev"), "load(\"a.brev\").\nonly_b(x) = x.\n").expect("b");
+        let entry = dir.join("a.brev");
+        let mut loader = |name: &str| std::fs::read_to_string(name).map_err(|e| e.to_string());
+        let bundled = bundle(&entry, &mut loader).expect("сборка");
+        assert!(bundled.contains("only_a"), "потеряли a: {bundled}");
+        assert!(bundled.contains("only_b"), "потеряли b: {bundled}");
+        assert!(!bundled.contains("load("), "цикл не разорван: {bundled}");
+    }
+
+    #[test]
+    fn bundle_reports_a_missing_module_by_name() {
+        let dir = temp_dir("missing");
+        std::fs::write(dir.join("main.brev"), "load(\"nope.brev\").").expect("главный");
+        let entry = dir.join("main.brev");
+        let mut loader = |name: &str| std::fs::read_to_string(name).map_err(|e| e.to_string());
+        let error = bundle(&entry, &mut loader).expect_err("должна быть ошибка");
+        assert!(error.contains("nope.brev"), "сообщение: {error}");
     }
 
     // ——— макросы: шаблон и `,подстановка` ———
