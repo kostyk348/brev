@@ -432,6 +432,15 @@ fn write_out(s: &str) {
     let _ = lock.flush();
 }
 
+/// Число из значения — общий помощник для min/max/round/slice.
+fn num_of(value: &Val) -> Result<f64, Error> {
+    match value {
+        Val::Int(number) => Ok(*number as f64),
+        Val::Flt(number) => Ok(*number),
+        other => Err(Error::new(ErrKind::Type, format!("ожидалось число, получили {:?}", other))),
+    }
+}
+
 fn call_builtin(vm: &mut Vm, name: &str, args: Vec<Val>, env: &Env) -> Result<Val, Error> {
     // Named aliases of the infix operators: `add`/`sub`/… are the same
     // functions, reachable as values (e.g. `reduce(add 0 xs)`).
@@ -981,6 +990,103 @@ fn call_builtin(vm: &mut Vm, name: &str, args: Vec<Val>, env: &Env) -> Result<Va
                 .map(|result| Val::string(result))
                 .map_err(|e| Error::new(ErrKind::Runtime, format!("регэксп {:?}: {}", pattern, e)))
         }
+        // ——— повседневные операции над списками и строками (M3) ———
+        "min" | "max" => {
+            let list = match &args[0] {
+                Val::List(items) => items.clone(),
+                other => {
+                    return Err(Error::new(ErrKind::Type, format!("{}: ожидался список, получили {:?}", name, other)))
+                }
+            };
+            let mut best: Option<Val> = None;
+            for item in list.iter() {
+                best = Some(match best {
+                    None => item.clone(),
+                    Some(current) => {
+                        let (a, b) = (num_of(item)?, num_of(&current)?);
+                        let better = if name == "min" { a < b } else { a > b };
+                        if better { item.clone() } else { current }
+                    }
+                });
+            }
+            Ok(best.unwrap_or(Val::Nil))
+        }
+        "abs" => Ok(match &args[0] {
+            Val::Int(value) => Val::Int(value.abs()),
+            Val::Flt(value) => Val::Flt(value.abs()),
+            other => return Err(Error::new(ErrKind::Type, format!("abs: не число: {:?}", other))),
+        }),
+        "round" => Ok(Val::Int(num_of(&args[0])?.round() as i64)),
+        "floor" => Ok(Val::Int(num_of(&args[0])?.floor() as i64)),
+        "ceil" => Ok(Val::Int(num_of(&args[0])?.ceil() as i64)),
+        "sort" => {
+            let Val::List(items) = &args[0] else {
+                return Err(Error::new(ErrKind::Type, "sort: ожидался список".to_string()));
+            };
+            let mut sorted: Vec<Val> = items.to_vec();
+            sorted.sort_by(|left, right| {
+                match (left, right) {
+                    (Val::Str(a), Val::Str(b)) => a.cmp(b),
+                    (Val::Int(a), Val::Int(b)) => a.cmp(b),
+                    _ => {
+                        let (a, b) = (num_of(left).unwrap_or(0.0), num_of(right).unwrap_or(0.0));
+                        a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal)
+                    }
+                }
+            });
+            Ok(Val::list(sorted))
+        }
+        "contains?" => Ok(match (&args[1], &args[0]) {
+            (Val::Str(haystack), Val::Str(needle)) => Val::Bool(haystack.contains(&**needle)),
+            (Val::List(items), needle) => Val::Bool(items.iter().any(|item| value::val_eq(item, needle))),
+            _ => Val::Bool(false),
+        }),
+        "starts?" => match (&args[1], &args[0]) {
+            (Val::Str(text), Val::Str(prefix)) => Ok(Val::Bool(text.starts_with(&**prefix))),
+            _ => Err(Error::new(ErrKind::Type, "starts?: нужны две строки".to_string())),
+        },
+        "ends?" => match (&args[1], &args[0]) {
+            (Val::Str(text), Val::Str(suffix)) => Ok(Val::Bool(text.ends_with(&**suffix))),
+            _ => Err(Error::new(ErrKind::Type, "ends?: нужны две строки".to_string())),
+        },
+        "slice" => {
+            let start = num_of(&args[1])? as usize;
+            let end = num_of(&args[2])? as usize;
+            Ok(match &args[0] {
+                Val::Str(text) => {
+                    let chars: Vec<char> = text.chars().collect();
+                    let take_end = end.min(chars.len());
+                    let take_start = start.min(take_end);
+                    Val::string(chars[take_start..take_end].iter().collect::<String>())
+                }
+                Val::List(items) => {
+                    let take_end = end.min(items.len());
+                    let take_start = start.min(take_end);
+                    Val::list(items[take_start..take_end].to_vec())
+                }
+                other => return Err(Error::new(ErrKind::Type, format!("slice: не строка и не список: {:?}", other))),
+            })
+        }
+        "repeat" => {
+            let count = num_of(&args[1])? as usize;
+            Ok(match &args[0] {
+                Val::Str(text) => Val::string(text.repeat(count)),
+                Val::List(items) => {
+                    let mut out = Vec::with_capacity(items.len() * count);
+                    for _ in 0..count {
+                        out.extend(items.iter().cloned());
+                    }
+                    Val::list(out)
+                }
+                other => return Err(Error::new(ErrKind::Type, format!("repeat: не строка и не список: {:?}", other))),
+            })
+        }
+        "index_of" => match (&args[1], &args[0]) {
+            (Val::Str(text), Val::Str(needle)) => Ok(Val::Int(
+                text.find(&**needle).map(|byte| text[..byte].chars().count() as i64).unwrap_or(-1),
+            )),
+            _ => Err(Error::new(ErrKind::Type, "index_of: нужны две строки".to_string())),
+        },
         // ——— модули и форматирование (M3) ———
         "load" => {
             let path = need_str("load", &args[0])?;
@@ -1034,6 +1140,37 @@ fn call_builtin(vm: &mut Vm, name: &str, args: Vec<Val>, env: &Env) -> Result<Va
 mod tests {
     use super::*;
     use crate::parse::parse;
+
+    // ——— M3: списки и строки ———
+
+    fn value_of(source: &str) -> String {
+        let (mut vm, env) = fresh();
+        run(&mut vm, &env, source).expect("программа").to_string()
+    }
+
+    #[test]
+    fn list_math_and_sorting() {
+        assert_eq!(value_of("sort(list(3 1 2))."), "(1 2 3)");
+        assert_eq!(value_of("sort(list(\"b\" \"a\"))."), "(\"a\" \"b\")");
+        assert_eq!(value_of("min(list(5 2 9))."), "2");
+        assert_eq!(value_of("max(list(5 2 9))."), "9");
+        assert_eq!(value_of("abs(-3)."), "3");
+        assert_eq!(value_of("round(2.6)."), "3");
+        assert_eq!(value_of("floor(2.9)."), "2");
+        assert_eq!(value_of("ceil(2.1)."), "3");
+    }
+
+    #[test]
+    fn string_helpers() {
+        assert_eq!(value_of("contains?(\"ell\" \"hello\")."), "true");
+        assert_eq!(value_of("contains?(\"z\" \"hello\")."), "false");
+        assert_eq!(value_of("starts?(\"he\" \"hello\")."), "true");
+        assert_eq!(value_of("ends?(\"lo\" \"hello\")."), "true");
+        assert_eq!(value_of("slice(\"hello\" 1 4).").trim_matches('"'), "ell");
+        assert_eq!(value_of("repeat(\"ab\" 3).").trim_matches('"'), "ababab");
+        assert_eq!(value_of("index_of(\"ll\" \"hello\")."), "2");
+        assert_eq!(value_of("index_of(\"z\" \"hello\")."), "-1");
+    }
 
     // ——— M3: модули и format ———
 

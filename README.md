@@ -122,6 +122,12 @@ brev install                 # ~/.local/bin/brev, chmod 755, PATH hint
 
 `examples/shebang.brev` is executable in the repo — run it as `./examples/shebang.brev`.
 
+## Everyday primitives (M3)
+
+`min`, `max`, `abs`, `round`, `floor`, `ceil`, `sort` (numbers and strings), `contains?`,
+`starts?`, `ends?`, `slice` (strings and lists), `repeat`, `index_of` — all pure, value-last,
+so they compose in pipes: `files|sort()`, `text|contains?("error")`.
+
 ## Modules and format (M3)
 
 `load("examples/lib/stats.brev")` runs another program into the current image — functions and

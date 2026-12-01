@@ -2,7 +2,7 @@
 caps(:fs).
 load("examples/lib/stats.brev").
 
-nums = list(4 8 15 16 23 42).
-println(format("числа: {} их {}", nums, len(nums))).
-println(format("сумма: {} среднее: {}", sum(nums), mean(nums))).
-println(format("шаблон без значения: {}", "x")).
+nums = list(42 8 15 16 23 4).
+println(format("числа: {}", sorted(nums))).
+println(format("сумма {} среднее {} разброс {}", sum(nums), mean(nums), spread(nums))).
+println(format("минимум {} максимум {}", lowest(nums), highest(nums))).
