@@ -112,6 +112,16 @@ Every number below is from a real run on Windows 11, rustc 1.97.1, release profi
 - [ ] **M4** AOT via cranelift for frozen modules, Rust FFI, application runtime
 - [ ] **M5** networked live image, LSP
 
+## Install as a scripting language (M3)
+
+```
+brev install                 # ~/.local/bin/brev, chmod 755, PATH hint
+#!/usr/bin/env -S brev run   # first line of the script
+./script.brev                # runs directly, exit codes 0/1/2/3
+```
+
+`examples/shebang.brev` is executable in the repo — run it as `./examples/shebang.brev`.
+
 ## Modules and format (M3)
 
 `load("examples/lib/stats.brev")` runs another program into the current image — functions and

@@ -645,6 +645,52 @@ fn cmd_tokens(args: &[String]) -> i32 {
     0
 }
 
+/// `brev install` — язык становится скриптовым: `#!/usr/bin/env -S brev run`.
+fn cmd_install(args: &[String]) -> i32 {
+    let mut directory = std::env::var("HOME")
+        .map(|home| format!("{home}/.local/bin"))
+        .unwrap_or_else(|_| "/usr/local/bin".to_string());
+    let mut index = 0;
+    while index < args.len() {
+        if args[index] == "--dir" && index + 1 < args.len() {
+            directory = args[index + 1].clone();
+            index += 2;
+        } else {
+            index += 1;
+        }
+    }
+    let target = std::path::Path::new(&directory).join("brev");
+    let source = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("E-INSTALL: не удалось найти собственный бинарь: {error}");
+            return 1;
+        }
+    };
+    if let Err(error) = std::fs::create_dir_all(&directory) {
+        eprintln!("E-INSTALL: каталог {}: {error}", directory);
+        return 1;
+    }
+    if let Err(error) = std::fs::copy(&source, &target) {
+        eprintln!("E-INSTALL: копирование в {}: {error}", target.display());
+        return 1;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755));
+    }
+    println!("brev установлен: {}", target.display());
+    let path = std::env::var("PATH").unwrap_or_default();
+    if path.split(':').any(|entry| entry == directory) {
+        println!("каталог уже в PATH — можно писать скрипты с shebang.");
+    } else {
+        println!("добавь в PATH: export PATH=\"{directory}:$PATH\"");
+    }
+    println!("#!/usr/bin/env -S brev run");
+    0
+}
+
 fn cmd_caps() -> i32 {
     println!("capability   grants");
     println!("------------ ------------------------------------");
@@ -698,6 +744,7 @@ fn real_main() -> i32 {
         "check" => cmd_check(&argv[1..]),
         "tokens" => cmd_tokens(&argv[1..]),
         "caps" => cmd_caps(),
+        "install" => cmd_install(&argv[1..]),
         "-h" | "--help" | "help" => {
             usage();
             0

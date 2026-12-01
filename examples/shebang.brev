@@ -1,0 +1,4 @@
+#!/usr/bin/env -S brev run
+caps(:fs).
+println("Привет из исполняемого скрипта!").
+println("файлов .brev в /tmp:", len(glob("/tmp/*.brev"))).

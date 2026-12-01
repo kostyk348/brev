@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.7.0 (M3, скриптовый запуск)
+
+- `brev install [--dir D]`: копирует бинарь в `~/.local/bin` (или указанный каталог),
+  ставит права 755 и подсказывает PATH. После этого работает shebang:
+  `#!/usr/bin/env -S brev run` и запуск `./script.brev`.
+- `examples/shebang.brev` — исполняемый пример (chmod +x, запускается напрямую).
+- Проверено на живой машине: `brev install` → `which brev` → `./examples/shebang.brev`
+  печатает результат, код выхода 0.
+
 ## 0.6.0 (M3, модули и format)
 
 - `load("path")` под `caps(:fs)`: другой .brev исполняется в текущем образе —
