@@ -1202,6 +1202,15 @@ len(glob("src\\*.rs"))."#;
         assert!(count >= 5, "ожидалось ≥5 файлов, нашли {}", count);
     }
 
+    #[test]
+    fn glob_handles_dot_prefix_and_double_star() {
+        // Ровно то, что ломалось: шаблон с ведущим `./` давал 0 файлов.
+        let dotted: i64 = value_of("caps(:fs).\nlen(glob(\"./src/*.rs\")).").parse().expect("число");
+        assert!(dotted >= 5, "glob с ./ нашёл {}", dotted);
+        let star: i64 = value_of("caps(:fs).\nlen(glob(\"./**/*.rs\")).").parse().expect("число");
+        assert!(star >= dotted, "** нашёл {} при {} в src", star, dotted);
+    }
+
     // ——— M3: списки и строки ———
 
     fn value_of(source: &str) -> String {
