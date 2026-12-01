@@ -51,7 +51,7 @@ impl Server {
                 self.initialized = true;
                 vec![result_response(
                     &id,
-                    r#"{"capabilities":{"textDocumentSync":1,"hoverProvider":false},"serverInfo":{"name":"brev","version":"0.13.0"}}"#,
+                    &format!(r#"{{"capabilities":{{"textDocumentSync":1,"hoverProvider":false}},"serverInfo":{{"name":"brev","version":"{}"}}}}"#, env!("CARGO_PKG_VERSION")),
                 )]
             }
             "initialized" => vec![],

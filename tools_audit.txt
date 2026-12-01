@@ -1,0 +1,4 @@
+root=.
+rust_files=13
+bytes=242520
+top_dirs=8
