@@ -12,6 +12,8 @@ use crate::value::Val;
 pub struct Server {
     pub initialized: bool,
     pub shutdown: bool,
+    /// Открытые документы: uri → последний текст (нужен для completion/definition).
+    pub documents: std::collections::HashMap<String, String>,
 }
 
 impl Default for Server {
@@ -25,6 +27,7 @@ impl Server {
         Server {
             initialized: false,
             shutdown: false,
+            documents: std::collections::HashMap::new(),
         }
     }
 
@@ -51,7 +54,7 @@ impl Server {
                 self.initialized = true;
                 vec![result_response(
                     &id,
-                    &format!(r#"{{"capabilities":{{"textDocumentSync":1,"hoverProvider":false}},"serverInfo":{{"name":"brev","version":"{}"}}}}"#, env!("CARGO_PKG_VERSION")),
+                    &format!(r#"{{"capabilities":{{"textDocumentSync":1,"hoverProvider":false,"completionProvider":{{"triggerCharacters":["(",":"]}},"definitionProvider":true}},"serverInfo":{{"name":"brev","version":"{}"}}}}"#, env!("CARGO_PKG_VERSION")),
                 )]
             }
             "initialized" => vec![],
@@ -62,8 +65,38 @@ impl Server {
             "exit" => vec![],
             "textDocument/didOpen" => self.diagnostics_for(&message, "text"),
             "textDocument/didChange" => self.diagnostics_for(&message, "contentChanges"),
+            "textDocument/completion" => {
+                let uri = uri_of(&message).unwrap_or_default();
+                let text = self.documents.get(&uri).cloned().unwrap_or_default();
+                vec![result_response(&id, &completion_json(&text))]
+            }
+            "textDocument/definition" => {
+                let uri = uri_of(&message).unwrap_or_default();
+                let text = self.documents.get(&uri).cloned().unwrap_or_default();
+                let params = key(&message, "params").unwrap_or(Val::Nil);
+                let position = key(&params, "position");
+                let line = position
+                    .clone()
+                    .and_then(|p| key(&p, "line"))
+                    .and_then(|v| match v {
+                        Val::Int(n) => Some(n as usize),
+                        _ => None,
+                    })
+                    .unwrap_or(0);
+                let character = position
+                    .and_then(|p| key(&p, "character"))
+                    .and_then(|v| match v {
+                        Val::Int(n) => Some(n as usize),
+                        _ => None,
+                    })
+                    .unwrap_or(0);
+                vec![result_response(&id, &definition_json(&uri, &text, line, character))]
+            }
             "textDocument/didClose" => match uri_of(&message) {
-                Some(uri) => vec![publish(&uri, &[])],
+                Some(uri) => {
+                    self.documents.remove(&uri);
+                    vec![publish(&uri, &[])]
+                }
                 None => vec![],
             },
             other => vec![error_response(
@@ -93,6 +126,7 @@ impl Server {
                 })
                 .unwrap_or_default(),
         };
+        self.documents.insert(uri.clone(), source.clone());
         let found = analyse(&source);
         vec![publish(&uri, &found)]
     }
@@ -178,6 +212,112 @@ fn publish(uri: &str, found: &[(u32, String, String)]) -> String {
     )
 }
 
+/// Имена, которые стоит предложить: ключевые слова, встроенные функции и то,
+/// что объявлено в самом документе.
+pub fn completion_items(text: &str) -> Vec<(String, &'static str)> {
+    let mut items: Vec<(String, &'static str)> = Vec::new();
+    for def in crate::builtins::BUILTINS {
+        items.push((def.name.to_string(), "function"));
+    }
+    for keyword in ["if", "then", "else", "cond", "when", "record", "macro", "caps", "load"] {
+        items.push((keyword.to_string(), "keyword"));
+    }
+    if let Ok(program) = crate::parse::parse(text) {
+        for item in &program.items {
+            match item {
+                crate::parse::Item::Clause(c) => items.push((c.name.to_string(), "function")),
+                crate::parse::Item::Binding { name, .. } => items.push((name.to_string(), "variable")),
+                crate::parse::Item::Record { name, .. } => items.push((name.to_string(), "struct")),
+                crate::parse::Item::Macro { name, .. } => items.push((name.to_string(), "function")),
+                crate::parse::Item::Expr(_) => {}
+            }
+        }
+    }
+    items.sort();
+    items.dedup();
+    items
+}
+
+fn completion_json(text: &str) -> String {
+    let mut out = String::from(r#"{"isIncomplete":false,"items":["#);
+    for (index, (label, kind)) in completion_items(text).iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        let kind_number = match *kind {
+            "function" => 3,
+            "variable" => 6,
+            "struct" => 22,
+            _ => 14,
+        };
+        out.push_str(&format!(
+            r#"{{"label":{},"kind":{}}}"#,
+            crate::json::print(&Val::string(label)),
+            kind_number
+        ));
+    }
+    out.push_str("]}");
+    out
+}
+
+/// Найти слово под курсором и строку, где оно объявлено.
+pub fn definition_at(text: &str, line: usize, character: usize) -> Option<(usize, usize)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let current = lines.get(line)?;
+    let chars: Vec<char> = current.chars().collect();
+    let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '?' || c == '-';
+    if character > chars.len() {
+        return None;
+    }
+    let mut start = character.min(chars.len());
+    while start > 0 && is_word(chars[start - 1]) {
+        start -= 1;
+    }
+    let mut end = character.min(chars.len());
+    while end < chars.len() && is_word(chars[end]) {
+        end += 1;
+    }
+    if start == end {
+        return None;
+    }
+    let word: String = chars[start..end].iter().collect();
+    // ищем объявление: `word(`, `word =`, `record word`, `macro word`
+    for (index, candidate) in lines.iter().enumerate() {
+        let trimmed = candidate.trim_start();
+        let declares = (trimmed.starts_with(&format!("{word}(")) && trimmed.contains("= "))
+            || trimmed.starts_with(&format!("{word} = "))
+            || trimmed.starts_with(&format!("record {word}"))
+            || trimmed.starts_with(&format!("macro {word}"));
+        if declares {
+            return Some((index, candidate.chars().count()));
+        }
+    }
+    // Поле записи: `p:x` → объявление `record Point(x y).`, где x есть в списке полей.
+    for (index, candidate) in lines.iter().enumerate() {
+        let trimmed = candidate.trim_start();
+        let Some(rest) = trimmed.strip_prefix("record ") else {
+            continue;
+        };
+        if let (Some(open), Some(close)) = (rest.find('('), rest.find(')')) {
+            let fields: Vec<&str> = rest[open + 1..close].split_whitespace().collect();
+            if fields.iter().any(|field| *field == word) {
+                return Some((index, candidate.chars().count()));
+            }
+        }
+    }
+    None
+}
+
+fn definition_json(uri: &str, text: &str, line: usize, character: usize) -> String {
+    match definition_at(text, line, character) {
+        Some((target, width)) => format!(
+            r#"{{"uri":{},"range":{{"start":{{"line":{target},"character":0}},"end":{{"line":{target},"character":{width}}}}}}}"#,
+            crate::json::print(&Val::string(uri))
+        ),
+        None => "null".to_string(),
+    }
+}
+
 /// Обернуть сообщение в LSP-рамку (`Content-Length`).
 pub fn frame(message: &str) -> String {
     format!("Content-Length: {}\r\n\r\n{}", message.len(), message)
@@ -239,5 +379,49 @@ mod tests {
         let mut server = Server::new();
         let out = server.handle("{not json");
         assert!(out[0].contains("-32700"), "ответ: {}", out[0]);
+    }
+}
+
+#[cfg(test)]
+mod feature_tests {
+    use super::*;
+
+    const SOURCE: &str =
+        "record Point(x y).\nfact(n) = 1 when n <= 1.\nfact(n) = n * fact(n - 1).\np = Point(1 2).\nprintln(fact(5) p:x).\n";
+
+    #[test]
+    fn completion_offers_builtins_and_user_names() {
+        let items = completion_items(SOURCE);
+        let labels: Vec<&str> = items.iter().map(|(label, _)| label.as_str()).collect();
+        for expected in ["fact", "Point", "upper", "cond", "record"] {
+            assert!(labels.contains(&expected), "нет `{expected}` в автодополнении");
+        }
+    }
+
+    #[test]
+    fn definition_resolves_a_function_and_a_record_field() {
+        // строка 4: println(fact(5) p:x). — `fact` начинается на 8-м символе
+        let function = definition_at(SOURCE, 4, 10).expect("переход к fact");
+        assert_eq!(function.0, 1, "ожидалась первая клауза fact");
+
+        // `x` в `p:x` — поле записи: ведёт к объявлению record
+        let field = definition_at(SOURCE, 4, 18).expect("переход к полю x");
+        assert_eq!(field.0, 0, "ожидалось объявление record Point");
+    }
+
+    #[test]
+    fn definition_is_null_for_unknown_names() {
+        assert!(definition_at("x = 1.\n", 0, 0).is_some(), "объявление находится");
+        assert!(definition_at("f(1).\n", 0, 1).is_none(), "неизвестное имя — null");
+    }
+
+    #[test]
+    fn documents_are_tracked_for_editor_features() {
+        let mut server = Server::new();
+        server.handle(r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///d.brev","languageId":"brev","version":1,"text":"fact(n) = n.\nfact(1).\n"}}}"#);
+        let out = server.handle(
+            r#"{"jsonrpc":"2.0","id":7,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///d.brev"},"position":{"line":1,"character":1}}}"#,
+        );
+        assert!(out[0].contains("\"line\":0"), "ответ: {}", out[0]);
     }
 }
