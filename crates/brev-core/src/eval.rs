@@ -1571,81 +1571,101 @@ fn unix_path(path: &str) -> String {
 }
 
 fn glob_paths(pattern: &str) -> Vec<String> {
-    fn matches(name: &str, pattern: &str) -> bool {
+    // Обход в СТРОКОВОМ пространстве с единым разделителем `/`: PathBuf на Windows
+    // подмешивает `\\`, и тогда сравнение с шаблоном и `**` перестают работать.
+    fn name_matches(name: &str, pattern: &str) -> bool {
         let name: Vec<char> = name.chars().collect();
-        let pattern: Vec<char> = pattern.chars().collect();
+        let spec: Vec<char> = pattern.chars().collect();
         fn walk(n: &[char], p: &[char]) -> bool {
             match (n.first(), p.first()) {
                 (_, None) => n.is_empty(),
                 (_, Some('*')) => walk(n, &p[1..]) || (!n.is_empty() && walk(&n[1..], p)),
-                (Some(c), Some('?')) => walk(&n[1..], &p[1..]) && *c != '/',
+                (Some(c), Some('?')) => *c != '/' && walk(&n[1..], &p[1..]),
                 (Some(c), Some(pc)) => *c == *pc && walk(&n[1..], &p[1..]),
                 (None, Some(_)) => false,
             }
         }
-        walk(&name, &pattern)
+        walk(&name, &spec)
     }
-    fn collect(path: &std::path::Path, results: &mut Vec<String>) {
-        let Ok(entries) = std::fs::read_dir(path) else { return };
-        for entry in entries.flatten() {
-            results.push(unix_path(&entry.path().to_string_lossy()));
+
+    fn entries(dir: &str) -> Vec<(String, String, bool)> {
+        let probe = if dir.is_empty() { "." } else { dir };
+        let Ok(read) = std::fs::read_dir(probe) else { return Vec::new() };
+        let mut out = Vec::new();
+        for entry in read.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let full = if dir.is_empty() || dir == "/" {
+                format!("{}{}", if dir == "/" { "/" } else { "" }, name)
+            } else {
+                format!("{dir}/{name}")
+            };
+            let is_dir = entry.path().is_dir();
+            out.push((name, full, is_dir));
         }
+        out
     }
-    let mut candidates: Vec<String> = Vec::new();
-    let pattern = unix_path(pattern);
-    let pattern: &str = &pattern; // нормализованный шаблон: `\` → `/`
-    let components: Vec<&str> = pattern.split('/').filter(|c| !c.is_empty()).collect();
-    if components.is_empty() {
-        return candidates;
-    }
-    // База: путь до первого сегмента с шаблоном.
-    let mut base = if pattern.starts_with('/') { String::from("/") } else { String::from("./") };
-    let mut index = 0;
-    while index < components.len() && !components[index].contains('*') && !components[index].contains('?') {
-        base.push_str(components[index]);
-        base.push('/');
-        index += 1;
-    }
-    let mut frontier = vec![base.clone()];
-    for component in &components[index..] {
-        let mut next = Vec::new();
-        for dir in &frontier {
-            if *component == "**" {
-                let mut stack = vec![std::path::PathBuf::from(dir)];
-                while let Some(current) = stack.pop() {
-                    next.push(current.to_string_lossy().to_string());
-                    if let Ok(entries) = std::fs::read_dir(&current) {
-                        for entry in entries.flatten() {
-                            if entry.path().is_dir() {
-                                stack.push(entry.path());
-                            }
-                        }
-                    }
+
+    fn walk(dir: &str, components: &[&str], results: &mut Vec<String>) {
+        let Some((head, rest)) = components.split_first() else {
+            if !dir.is_empty() {
+                results.push(dir.to_string());
+            }
+            return;
+        };
+        if *head == "**" {
+            // ноль каталогов и любая их глубина
+            if !dir.is_empty() && rest.is_empty() {
+                results.push(dir.to_string());
+            }
+            walk(dir, rest, results);
+            for (_, full, is_dir) in entries(dir) {
+                if is_dir {
+                    walk(&full, components, results);
                 }
+            }
+            return;
+        }
+        for (name, full, is_dir) in entries(dir) {
+            if !name_matches(&name, head) {
                 continue;
             }
-            collect(std::path::Path::new(dir), &mut candidates);
-            let mut entries = Vec::new();
-            collect(std::path::Path::new(dir), &mut entries);
-            for path in entries {
-                let name = std::path::Path::new(&path)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                if matches(&name, component) {
-                    next.push(format!("{path}/"));
-                }
+            if rest.is_empty() {
+                results.push(full);
+            } else if is_dir {
+                walk(&full, rest, results);
             }
         }
-        frontier = next;
     }
-    let mut out: Vec<String> = Vec::new();
-    for path in frontier {
-        let trimmed = path.trim_end_matches('/').to_string();
-        if !trimmed.is_empty() && trimmed != base.trim_end_matches('/') {
-            out.push(trimmed);
-        }
+
+    let pattern = unix_path(pattern);
+    let (base, rest) = if let Some(tail) = pattern.strip_prefix('/') {
+        (String::from("/"), tail)
+    } else {
+        (String::new(), pattern.as_str())
+    };
+    let components: Vec<&str> = rest.split('/').filter(|part| !part.is_empty()).collect();
+    let mut out = Vec::new();
+    if components.is_empty() {
+        return out;
     }
+    // Фиксированная часть шаблона (без `*`/`?`) становится базой обхода —
+    // иначе абсолютный путь и `..` не находятся.
+    let mut base = base;
+    let mut index = 0;
+    while index < components.len()
+        && !components[index].contains('*')
+        && !components[index].contains('?')
+    {
+        base = if base.is_empty() {
+            components[index].to_string()
+        } else if base == "/" {
+            format!("/{}", components[index])
+        } else {
+            format!("{base}/{}", components[index])
+        };
+        index += 1;
+    }
+    walk(&base, &components[index..], &mut out);
     out.sort();
     out.dedup();
     out
