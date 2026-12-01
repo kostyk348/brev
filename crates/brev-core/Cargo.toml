@@ -4,5 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "BREV core: homoiconic, agent-native language (reader, values, evaluator, static checks)"
+repository.workspace = true
+authors.workspace = true
 
 [dependencies]

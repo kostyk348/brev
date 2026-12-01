@@ -21,14 +21,14 @@ jobs:
       - name: Test
         run: cargo test --all
       - name: Smoke - factorial
-        run: cargo run --release --quiet -- run examples/fact.mva
+        run: cargo run --release --quiet -- run examples/fact.brev
       - name: Smoke - pipeline
-        run: cargo run --release --quiet -- run examples/pipeline.mva
+        run: cargo run --release --quiet -- run examples/pipeline.brev
       - name: Smoke - static check finds problems
         shell: bash
         run: |
           set +e
-          cargo run --release --quiet -- check examples/broken.mva
+          cargo run --release --quiet -- check examples/broken.brev
           code=$?
           set -e
           if [ "$code" -ne 3 ]; then echo "expected exit 3, got $code"; exit 1; fi

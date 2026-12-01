@@ -111,3 +111,7 @@ Every number below is from a real run on Windows 11, rustc 1.97.1, release profi
 No macros, no static types, no modules, no dictionaries, no package ecosystem. Those are named gaps
 with target milestones — see `docs/SPEC.md` §7. The claim of M0 is narrower and testable: **an agent
 can write, check, reload and debug a program without ever balancing a bracket.**
+
+Nor is it a drop-in replacement for Bash, Python or Lua today: no dictionaries or JSON, no `exec`, no
+regex, no embedding ABI. Which of those gaps is worth closing first, and why the Bash niche is the
+realistic one, is in `docs/SPEC.md` §11.
