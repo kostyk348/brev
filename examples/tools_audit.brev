@@ -1,0 +1,35 @@
+# tools_audit.brev — реальный аудит репозитория tools вместо bash.
+# Запуск: brev run tools_audit.brev <путь-к-репо>
+caps(:fs).
+caps(:proc).
+caps(:env).
+
+root = nth(args() 0).
+report = path_join("." "tools_audit.txt").
+
+files = glob(root + "/**/*.rs").
+println("Rust-файлов:", len(files)).
+total = files|map(\(f) size(f))|reduce(add 0).
+println("Байт кода:", total).
+
+big = files|filter(\(f) size(f) > 30000)|map(\(f) basename(f)).
+println("Файлы >30 КБ:", len(big), big|join(", ")).
+
+crates = ls(root)|filter(\(name) is_dir?(path_join(root name))).
+println("Каталогов верхнего уровня:", len(crates)).
+
+# внешний процесс под :proc — как $(...) в bash, но результат структурой
+grep = exec("sh" "-c" "grep -rl TODO " + root + "/lalloc/src 2>/dev/null | wc -l").
+println("Признаков TODO в lalloc:", trim(get("out" grep))).
+
+lines = list(
+  "root=" + root,
+  "rust_files=" + str(len(files)),
+  "bytes=" + str(total),
+  "top_dirs=" + str(len(crates))
+).
+write(report lines|join("\n")).
+println("Отчёт записан:", report).
+
+# проверка, что отчёт действительно есть и непустой
+println("Отчёт существует?", exists?(report), "размер:", size(report)).
