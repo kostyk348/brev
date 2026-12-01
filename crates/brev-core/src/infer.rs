@@ -52,6 +52,9 @@ struct Infer {
     sigs: HashMap<String, (Vec<Ty>, Ty)>,
     /// имя записи → поля
     records: HashMap<String, Vec<String>>,
+    /// имя функции → переменные, которые остались свободными после вывода тела.
+    /// Их разрешено инстанцировать заново на каждом вызове (let-полиморфизм).
+    generic: HashMap<String, Vec<u32>>,
     diags: Vec<Diag>,
     line: u32,
 }
@@ -79,6 +82,40 @@ impl Infer {
         current
     }
 
+    /// Свободные переменные типа (после разрешения подстановок).
+    fn free_vars(&self, ty: &Ty, out: &mut Vec<u32>) {
+        match self.resolve(ty) {
+            Ty::Var(id) => {
+                if !out.contains(&id) {
+                    out.push(id);
+                }
+            }
+            Ty::List(inner) => self.free_vars(&inner, out),
+            _ => {}
+        }
+    }
+
+    /// Копия типа, где обобщаемые переменные заменены свежими.
+    fn instantiate(&mut self, ty: &Ty, mapping: &mut HashMap<u32, Ty>) -> Ty {
+        match self.resolve(ty) {
+            Ty::Var(id) => {
+                if self.generic.values().any(|vars| vars.contains(&id)) {
+                    mapping
+                        .entry(id)
+                        .or_insert_with(|| self.fresh())
+                        .clone()
+                } else {
+                    Ty::Var(id)
+                }
+            }
+            Ty::List(inner) => {
+                let inner = self.instantiate(&inner, mapping);
+                Ty::List(Box::new(inner))
+            }
+            other => other,
+        }
+    }
+
     fn occurs(&self, id: u32, ty: &Ty) -> bool {
         match self.resolve(ty) {
             Ty::Var(other) => other == id,
@@ -92,6 +129,9 @@ impl Infer {
         let b = self.resolve(right);
         match (&a, &b) {
             (Ty::Any, _) | (_, Ty::Any) => Ok(()),
+            // `nil` — «нет значения»: опций в языке нет, поэтому он совместим с любым
+            // типом (`cond b = 0 then nil else a / b` — нормальный код).
+            (Ty::Nil, _) | (_, Ty::Nil) => Ok(()),
             (Ty::Var(x), Ty::Var(y)) if x == y => Ok(()),
             (Ty::Var(x), other) => {
                 if self.occurs(*x, other) {
@@ -313,8 +353,16 @@ impl Infer {
                             }
                             return Ty::Record(name.to_string());
                         }
-                        // вызов функции из образа
+                        // вызов функции из образа: сигнатура инстанцируется заново,
+                        // поэтому полиморфная функция (`id(x) = x`) годится для
+                        // разных типов, а `x + 1` остаётся числом
                         if let Some((params, result)) = self.sigs.get(name).cloned() {
+                            let mut mapping: HashMap<u32, Ty> = HashMap::new();
+                            let params: Vec<Ty> = params
+                                .iter()
+                                .map(|param| self.instantiate(param, &mut mapping))
+                                .collect();
+                            let result = self.instantiate(&result, &mut mapping);
                             for (param, arg) in params.iter().zip(inferred.iter()) {
                                 let param = param.clone();
                                 self.unify_or_report(&format!("аргумент `{}`", name), &param, arg);
@@ -338,6 +386,7 @@ pub fn typecheck(program: &Program) -> Vec<Diag> {
         subst: HashMap::new(),
         sigs: HashMap::new(),
         records: HashMap::new(),
+        generic: HashMap::new(),
         diags: Vec::new(),
         line: 0,
     };
@@ -360,7 +409,31 @@ pub fn typecheck(program: &Program) -> Vec<Diag> {
         }
     }
 
-    // 2) тела: переменные параметров унифицируются с сигнатурой
+    // 2a) первый проход по телам — только чтобы разрешить переменные (диагностику
+    //     не собираем: до обобщения часть «ошибок» — это ещё не связанные типы).
+    infer_bodies(&mut infer, program, true);
+    infer.diags.clear();
+
+    // 2b) свободные переменные сигнатур становятся обобщаемыми (let-полиморфизм)
+    for (name, (params, result)) in infer.sigs.clone() {
+        let mut free = Vec::new();
+        for param in &params {
+            infer.free_vars(param, &mut free);
+        }
+        infer.free_vars(&result, &mut free);
+        infer.generic.insert(name, free);
+    }
+
+    // 2c) второй проход — уже с инстанциацией сигнатур на вызовах
+    infer_bodies(&mut infer, program, false);
+
+    infer.diags
+}
+
+/// `clauses_only` — первый проход: только тела клауз, без вызовов верхнего
+/// уровня, иначе сигнатура «загрязнится» типом первого же вызова и перестанет
+/// быть обобщаемой.
+fn infer_bodies(infer: &mut Infer, program: &Program, clauses_only: bool) {
     for item in &program.items {
         match item {
             Item::Clause(c) => {
@@ -380,22 +453,21 @@ pub fn typecheck(program: &Program) -> Vec<Diag> {
                 let body = infer.infer(&c.body, &scope);
                 infer.unify_or_report("тело клаузы", &result, &body);
             }
-            Item::Binding { name, body, line } => {
+            Item::Binding { name, body, line } if !clauses_only => {
                 infer.line = *line;
                 let ty = infer.infer(body, &HashMap::new());
                 if let Some((_, result)) = infer.sigs.get(&**name).cloned() {
                     infer.unify_or_report("привязка", &result, &ty);
                 }
             }
-            Item::Expr(e) => {
+            Item::Expr(e) if !clauses_only => {
                 infer.line = 0;
                 infer.infer(e, &HashMap::new());
             }
+            Item::Binding { .. } | Item::Expr(_) => {} // пропущены первым проходом
             Item::Macro { .. } | Item::Record { .. } => {}
         }
     }
-
-    infer.diags
 }
 
 #[cfg(test)]
@@ -426,6 +498,27 @@ mod tests {
     fn stays_silent_on_well_typed_programs() {
         let clean = "sq(x) = x * x.\neven?(x) = x % 2 = 0.\nnums = range(0 10).\ntotal = nums|filter(even?)|map(sq)|reduce(add 0).\nlabel(n) = format(\"sq={}\", n).";
         assert!(messages(clean).is_empty(), "ложные: {:?}", messages(clean));
+    }
+
+    #[test]
+    fn polymorphic_functions_are_instantiated_per_call() {
+        // id(x) = x работает и с числом, и со строкой — это let-полиморфизм
+        let found = messages("id(x) = x.\na = id(1).\nb = id(\"s\").");
+        assert!(found.is_empty(), "ложные на полиморфной функции: {:?}", found);
+    }
+
+    #[test]
+    fn monomorphic_functions_still_report_a_bad_call() {
+        let found = messages("f(x) = x + 1.\nf(\"a\").");
+        assert!(!found.is_empty(), "ожидалась ошибка");
+        assert!(found[0].contains("число против строка"), "{:?}", found);
+    }
+
+    #[test]
+    fn nil_is_compatible_with_a_value() {
+        // `cond b = 0 then nil else a / b` — идиома «нет значения»
+        let found = messages("safe(a b) = cond b = 0 then nil else a / b.");
+        assert!(found.is_empty(), "ложные на nil-ветке: {:?}", found);
     }
 
     #[test]

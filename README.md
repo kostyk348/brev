@@ -7,7 +7,7 @@
 `fact(n) = 1 when n <= 1.` · `fact(n) = n * fact(n - 1).` · hot reload · capability-gated effects · deterministic budgets
 
 [![CI](https://github.com/kostyk348/brev/actions/workflows/ci.yml/badge.svg)](https://github.com/kostyk348/brev/actions/workflows/ci.yml)
-[![tests](https://img.shields.io/badge/tests-106%20passing-22c55e)](#proofs)
+[![tests](https://img.shields.io/badge/tests-111%20passing-22c55e)](#proofs)
 [![Rust](https://img.shields.io/badge/rust-2021%2C%20zero%20deps-orange)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
@@ -183,8 +183,8 @@ Rust FFI layer stay open in M4 and would add a dependency.
 
 ## Editor integration (M5)
 
-`brev lsp` speaks JSON-RPC over stdio: diagnostics, **completion** and **go-to-definition**.
-Neovim:
+`brev lsp` speaks JSON-RPC over stdio: diagnostics, **completion**, **go-to-definition**
+(including across `load(…)`) and **formatting on request**. Neovim:
 
 ```lua
 vim.lsp.start({ name = "brev", cmd = { "brev", "lsp" }, root_dir = vim.fn.getcwd() })
@@ -200,8 +200,10 @@ f(x) = x + 1        → E-READ  clause is not terminated: expected `.`
 
 Completion offers the builtins, keywords, and everything the document defines (functions,
 bindings, records, macros) — 106 names on the example above. Go-to-definition resolves a function
-to its first clause and a record field (`p:x`) to the `record` that declares it; unknown names
-return `null` instead of a wrong location.
+to its first clause and a record field (`p:x`) to the `record` that declares it; if the name is not
+in the open document, the server follows `load("…")` into the module that declares it. Unknown
+names return `null` instead of a wrong location. `textDocument/formatting` returns the canonical
+`brev fmt` text as one `TextEdit`, and returns no edits for a file that does not parse.
 
 Config snippets for Neovim and VS Code: [`editors/README.md`](editors/README.md).
 
@@ -248,7 +250,10 @@ rustc 1.99.0, release profile. CI runs the same suite on `ubuntu-latest` and `wi
 
 | Claim | Evidence |
 |---|---|
-| 106 tests, all green | `cargo test` → `106 passed; 0 failed` |
+| 111 tests, all green | `cargo test` → `111 passed; 0 failed` |
+| LSP follows `load(…)` | scripted session: `double` used in `main.brev` resolves to `file:///…/lib.brev` line 0 |
+| LSP formats on request | `x   =   1.` + `y=2.` → one edit with `x = 1.\ny = 2.\n`; an unparsable file → no edits |
+| polymorphic functions are instantiated per call | `id(x) = x.` used with `1` and `"s"` → no diagnostics, while `f(x) = x + 1. f("a").` still reports `E-TYPE` |
 | LSP completion and go-to-definition | scripted session: completion → 106 names (user `fact`, record `Point`, builtin `upper`); definition at `fact` → line 1, at `p:x` → line 0 (the `record`), unknown → `null` |
 | records build and read back | `brev run examples/records.brev` → `точка: 3 4`, `сдвиг: 13 14`, `длина отрезка: 7` |
 | inference crosses clause boundaries | `f(x) = x + 1.` + `f("a").` → `E-TYPE аргумент \`f\`: число против строка` |
@@ -293,13 +298,13 @@ Named, measured, not hidden:
 - **Macros are templates, not hygienic macros.** `,name` substitutes a form into a template that
   is then evaluated in the caller's scope; a template symbol can capture a caller variable of the
   same name. No `gensym`, no nested quasiquote, no macro-expansion trace in diagnostics.
-- **Inference is HM without let-polymorphism**: signatures are monomorphic, so a function used
-  with two different types in one program is reported instead of generalised. No annotations,
-  no records subtyping, no row polymorphism.
-- **The LSP has no formatting-on-request and no hover** (`brev fmt` is a CLI command, the server
-  does not advertise it); completion is a flat name list without type information, and
-  go-to-definition works inside the open document only — it does not follow `load(…)` into
-  another file yet.
+- **Inference is HM with per-call instantiation**: a function whose parameter type is never
+  constrained (`id(x) = x`) is usable at several types, while a body that fixes the type
+  (`x + 1`) stays monomorphic and a bad call is reported. There are no type annotations, no
+  record subtyping and no row polymorphism, and `nil` unifies with every type (no option types).
+- **The LSP has no hover and no signature help**; completion is a flat name list without type
+  information; go-to-definition follows one level of `load(…)` (it does not recurse through
+  nested modules).
 - **The VM is not a full compilation tier**: it covers clause bodies, not top-level code; closures
   and lambdas still run on the tree walker, so higher-order code sees no gain (measured: 1.00× on
   a builtin-bound pipeline).
@@ -314,11 +319,11 @@ Named, measured, not hidden:
 - [x] **M0** clauses, guards, pipes, placeholders, caps, fuel, depth, `check`, `watch`, `repl`
 - [x] **M1** `fmt` (idempotent canonical form), image dump, `check --fix`, `\(x) body` lambdas, quoted data
 - [x] **M2a** `dict` + JSON (zero deps) + `try`/`attempt` + `exec` under `:proc` + string `+`
-- [~] **M2b** `check --types` with unification ✅ · records ✅ · bytecode VM ✅ (1.24–1.51×) · [ ] let-polymorphism, arenas
+- [~] **M2b** `check --types` with unification + let-polymorphism ✅ · records ✅ · bytecode VM ✅ (1.24–1.51×) · [ ] arenas
 - [x] **M2c** `glob`/`ls` and path operations under `:fs` (the Bash-glue set), portable separators
 - [x] **M3** regex, `format`, `load` modules, `cond`, 13 everyday primitives, `brev install` + shebang, template macros (non-hygienic)
 - [~] **M4** single-file bundling ✅ · [ ] AOT via cranelift, Rust FFI, application runtime
-- [~] **M5** LSP: diagnostics ✅, completion ✅, go-to-definition ✅ · [ ] formatting on request, follow `load`, networked live image
+- [~] **M5** LSP: diagnostics ✅, completion ✅, go-to-definition (incl. `load`) ✅, formatting ✅ · [ ] hover, networked live image
 
 ## Files
 

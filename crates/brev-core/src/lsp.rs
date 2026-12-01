@@ -54,7 +54,7 @@ impl Server {
                 self.initialized = true;
                 vec![result_response(
                     &id,
-                    &format!(r#"{{"capabilities":{{"textDocumentSync":1,"hoverProvider":false,"completionProvider":{{"triggerCharacters":["(",":"]}},"definitionProvider":true}},"serverInfo":{{"name":"brev","version":"{}"}}}}"#, env!("CARGO_PKG_VERSION")),
+                    &format!(r#"{{"capabilities":{{"textDocumentSync":1,"hoverProvider":false,"completionProvider":{{"triggerCharacters":["(",":"]}},"definitionProvider":true,"documentFormattingProvider":true}},"serverInfo":{{"name":"brev","version":"{}"}}}}"#, env!("CARGO_PKG_VERSION")),
                 )]
             }
             "initialized" => vec![],
@@ -69,6 +69,11 @@ impl Server {
                 let uri = uri_of(&message).unwrap_or_default();
                 let text = self.documents.get(&uri).cloned().unwrap_or_default();
                 vec![result_response(&id, &completion_json(&text))]
+            }
+            "textDocument/formatting" => {
+                let uri = uri_of(&message).unwrap_or_default();
+                let text = self.documents.get(&uri).cloned().unwrap_or_default();
+                vec![result_response(&id, &formatting_json(&text))]
             }
             "textDocument/definition" => {
                 let uri = uri_of(&message).unwrap_or_default();
@@ -90,7 +95,13 @@ impl Server {
                         _ => None,
                     })
                     .unwrap_or(0);
-                vec![result_response(&id, &definition_json(&uri, &text, line, character))]
+                let mut answer = definition_json(&uri, &text, line, character);
+                if answer == "null" {
+                    // не нашли в открытом документе — ищем в модулях из `load(...)`
+                    answer = definition_in_modules(&uri, &text, line, character)
+                        .unwrap_or_else(|| "null".to_string());
+                }
+                vec![result_response(&id, &answer)]
             }
             "textDocument/didClose" => match uri_of(&message) {
                 Some(uri) => {
@@ -282,15 +293,8 @@ pub fn definition_at(text: &str, line: usize, character: usize) -> Option<(usize
     }
     let word: String = chars[start..end].iter().collect();
     // ищем объявление: `word(`, `word =`, `record word`, `macro word`
-    for (index, candidate) in lines.iter().enumerate() {
-        let trimmed = candidate.trim_start();
-        let declares = (trimmed.starts_with(&format!("{word}(")) && trimmed.contains("= "))
-            || trimmed.starts_with(&format!("{word} = "))
-            || trimmed.starts_with(&format!("record {word}"))
-            || trimmed.starts_with(&format!("macro {word}"));
-        if declares {
-            return Some((index, candidate.chars().count()));
-        }
+    if let Some(found) = find_declaration(text, &word) {
+        return Some(found);
     }
     // Поле записи: `p:x` → объявление `record Point(x y).`, где x есть в списке полей.
     for (index, candidate) in lines.iter().enumerate() {
@@ -316,6 +320,103 @@ fn definition_json(uri: &str, text: &str, line: usize, character: usize) -> Stri
         ),
         None => "null".to_string(),
     }
+}
+
+/// Форматирование всего документа: канонический вид `brev fmt` одним TextEdit.
+fn formatting_json(text: &str) -> String {
+    let formatted = match crate::parse::parse(text) {
+        Ok(program) => crate::fmt::format_program(&program),
+        // битый файл не форматируем: вернуть «ничего» честнее, чем испортить текст
+        Err(_) => return "[]".to_string(),
+    };
+    if formatted == text {
+        return "[]".to_string();
+    }
+    let lines = text.lines().count().max(1);
+    let last_width = text.lines().last().map(|l| l.chars().count()).unwrap_or(0);
+    format!(
+        r#"[{{"range":{{"start":{{"line":0,"character":0}},"end":{{"line":{},"character":{}}}}},"newText":{}}}]"#,
+        lines.saturating_sub(1),
+        last_width,
+        crate::json::print(&Val::string(&formatted))
+    )
+}
+
+/// `file:///a/b.brev` → `/a/b.brev`
+fn uri_to_path(uri: &str) -> Option<std::path::PathBuf> {
+    let rest = uri.strip_prefix("file://")?;
+    Some(std::path::PathBuf::from(rest))
+}
+
+/// Переход по `load("…")`: объявление может жить в подключённом модуле.
+fn definition_in_modules(
+    uri: &str,
+    text: &str,
+    line: usize,
+    character: usize,
+) -> Option<String> {
+    let base = uri_to_path(uri)
+        .and_then(|path| path.parent().map(|p| p.to_path_buf()))
+        .unwrap_or_default();
+    let word = word_at(text, line, character)?;
+    let program = crate::parse::parse(text).ok()?;
+    for item in &program.items {
+        let Some(target) = crate::parse::load_target(item) else {
+            continue;
+        };
+        let direct = std::path::PathBuf::from(&target);
+        let path = if direct.is_absolute() || direct.exists() {
+            direct
+        } else {
+            base.join(&target)
+        };
+        let Ok(source) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        // ищем объявление слова прямо в модуле
+        if let Some((definition_line, width)) = find_declaration(&source, &word) {
+            let module_uri = format!("file://{}", path.display());
+            return Some(format!(
+                r#"{{"uri":{},"range":{{"start":{{"line":{definition_line},"character":0}},"end":{{"line":{definition_line},"character":{width}}}}}}}"#,
+                crate::json::print(&Val::string(&module_uri))
+            ));
+        }
+    }
+    None
+}
+
+/// Слово под курсором (для поиска по модулям).
+fn word_at(text: &str, line: usize, character: usize) -> Option<String> {
+    let current = text.lines().nth(line)?;
+    let chars: Vec<char> = current.chars().collect();
+    let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '?' || c == '-';
+    let mut start = character.min(chars.len());
+    while start > 0 && is_word(chars[start - 1]) {
+        start -= 1;
+    }
+    let mut end = character.min(chars.len());
+    while end < chars.len() && is_word(chars[end]) {
+        end += 1;
+    }
+    if start == end {
+        return None;
+    }
+    Some(chars[start..end].iter().collect())
+}
+
+/// Объявление `word` в исходнике: клауза, привязка, запись, макрос.
+fn find_declaration(source: &str, word: &str) -> Option<(usize, usize)> {
+    for (index, candidate) in source.lines().enumerate() {
+        let trimmed = candidate.trim_start();
+        let declares = (trimmed.starts_with(&format!("{word}(")) && trimmed.contains("= "))
+            || trimmed.starts_with(&format!("{word} = "))
+            || trimmed.starts_with(&format!("record {word}"))
+            || trimmed.starts_with(&format!("macro {word}"));
+        if declares {
+            return Some((index, candidate.chars().count()));
+        }
+    }
+    None
 }
 
 /// Обернуть сообщение в LSP-рамку (`Content-Length`).
@@ -413,6 +514,34 @@ mod feature_tests {
     fn definition_is_null_for_unknown_names() {
         assert!(definition_at("x = 1.\n", 0, 0).is_some(), "объявление находится");
         assert!(definition_at("f(1).\n", 0, 1).is_none(), "неизвестное имя — null");
+    }
+
+    #[test]
+    fn formatting_returns_the_canonical_text() {
+        let ugly = "x   =   1.\ny=2.\n";
+        let json = formatting_json(ugly);
+        assert!(json.contains("newText"), "нет правки: {json}");
+        assert!(json.contains("x = 1."), "нет канонического текста: {json}");
+        // уже канонический — правок нет
+        assert_eq!(formatting_json("x = 1.\n"), "[]");
+        // битый файл не форматируем
+        assert_eq!(formatting_json("x = 1\n"), "[]");
+    }
+
+    #[test]
+    fn definition_follows_a_load_into_another_file() {
+        let dir = std::env::temp_dir().join(format!("brev-lsp-load-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("каталог");
+        std::fs::write(dir.join("lib.brev"), "double(x) = x * 2.\n").expect("модуль");
+        let main = "load(\"lib.brev\").\nuse(n) = double(n).\n";
+        let main_path = dir.join("main.brev");
+        std::fs::write(&main_path, main).expect("главный");
+        let uri = format!("file://{}", main_path.display());
+        // строка 1, символ 10 — `double`
+        let answer = definition_in_modules(&uri, main, 1, 10).expect("переход в модуль");
+        assert!(answer.contains("lib.brev"), "ответ: {}", answer);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
