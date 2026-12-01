@@ -7,7 +7,7 @@
 `fact(n) = 1 when n <= 1.` · `fact(n) = n * fact(n - 1).` · hot reload · capability-gated effects · deterministic budgets
 
 [![CI](https://github.com/kostyk348/brev/actions/workflows/ci.yml/badge.svg)](https://github.com/kostyk348/brev/actions/workflows/ci.yml)
-[![tests](https://img.shields.io/badge/tests-96%20passing-22c55e)](#proofs)
+[![tests](https://img.shields.io/badge/tests-102%20passing-22c55e)](#proofs)
 [![Rust](https://img.shields.io/badge/rust-2021%2C%20zero%20deps-orange)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
@@ -121,6 +121,32 @@ Global flags: `--fuel N` (step budget), `--max-depth N` (recursion budget),
 `--stack-mb N` (interpreter stack; raises the depth ceiling — see [Limits](#limits)).
 Exit codes: `0` ok · `1` runtime/read error · `2` usage · `3` static problems found.
 
+## Records and type inference (M2b)
+
+```brev
+record Point(x y).
+p = Point(3 4).
+shift(point delta) = Point(point:x + delta point:y + delta).
+span(r) = r:to - r:from.
+```
+
+`record Name(fields…).` declares a shape; `Name(...)` builds it; `p:field` reads a field (the
+`get` with the value last, so it composes: `p:x + p:y`). Arity is checked.
+
+`brev check --types` is now **unification-based inference** (`crates/brev-core/src/infer.rs`):
+parameters get type variables, calls unify argument types with the callee's signature, `cond`
+branches must share a type. It catches errors that span clauses and calls:
+
+```
+f(x) = x + 1.        → E-TYPE  аргумент `f`: число против строка
+f("a").
+g(n) = cond n > 0 then n else "ноль".   → E-TYPE  ветви `cond`: число против строка
+```
+
+**Zero false positives** on all 15 shipped examples and on the tools `health.brev`. No
+let-polymorphism: a function that is used with two different types in the same program is
+reported rather than generalised. `len` accepts any container, so it binds nothing.
+
 ## Bytecode VM (M2b)
 
 Clause bodies compile to a flat instruction list and run on a stack machine; anything the
@@ -217,8 +243,10 @@ rustc 1.99.0, release profile. CI runs the same suite on `ubuntu-latest` and `wi
 
 | Claim | Evidence |
 |---|---|
-| 96 tests, all green | `cargo test` → `96 passed; 0 failed` |
-| the VM does not change meaning | `python3 tests/vm_diff.py` → 14 examples, 0 differences |
+| 102 tests, all green | `cargo test` → `102 passed; 0 failed` |
+| records build and read back | `brev run examples/records.brev` → `точка: 3 4`, `сдвиг: 13 14`, `длина отрезка: 7` |
+| inference crosses clause boundaries | `f(x) = x + 1.` + `f("a").` → `E-TYPE аргумент \`f\`: число против строка` |
+| the VM does not change meaning | `python3 tests/vm_diff.py` → 15 examples, 0 differences (records and macros included) |
 | the VM is faster where it counts | `python3 tests/vm_bench.py` → 1.51× on `sum_to(200000)`, 1.24× on `fib(22)` |
 | a bundle runs without module files | `brev build examples/modules_demo.brev -o demo.brev` → 11 lines, zero `load(` left; `brev run demo.brev` prints the same three lines as the original |
 | LSP answers a real editor session | scripted stdio run: `initialize` → capabilities, `didOpen` broken file → 2 × `E-TYPE` on lines 0 and 1, clean file → `[]`, protocol shutdown → `null`, exit 0 |
@@ -259,9 +287,9 @@ Named, measured, not hidden:
 - **Macros are templates, not hygienic macros.** `,name` substitutes a form into a template that
   is then evaluated in the caller's scope; a template symbol can capture a caller variable of the
   same name. No `gensym`, no nested quasiquote, no macro-expansion trace in diagnostics.
-- **Types are local, not HM.** `check --types` reports only what is visible by construction —
-  literals and builtin signatures; anything unknown stays `Any` and the checker stays silent.
-  No annotations, no inference across functions, no type variables.
+- **Inference is HM without let-polymorphism**: signatures are monomorphic, so a function used
+  with two different types in one program is reported instead of generalised. No annotations,
+  no records subtyping, no row polymorphism.
 - **The LSP reports diagnostics only**: no completion, no go-to-definition, no formatting on
   request, no hover. It is a real server, not a full language-service feature set.
 - **The VM is not a full compilation tier**: it covers clause bodies, not top-level code; closures
@@ -278,7 +306,7 @@ Named, measured, not hidden:
 - [x] **M0** clauses, guards, pipes, placeholders, caps, fuel, depth, `check`, `watch`, `repl`
 - [x] **M1** `fmt` (idempotent canonical form), image dump, `check --fix`, `\(x) body` lambdas, quoted data
 - [x] **M2a** `dict` + JSON (zero deps) + `try`/`attempt` + `exec` under `:proc` + string `+`
-- [~] **M2b** local type check (`check --types`) ✅ · bytecode VM for clause bodies ✅ (1.24–1.51×) · [ ] HM inference, records, arenas
+- [~] **M2b** `check --types` with unification ✅ · records ✅ · bytecode VM ✅ (1.24–1.51×) · [ ] let-polymorphism, arenas
 - [x] **M2c** `glob`/`ls` and path operations under `:fs` (the Bash-glue set), portable separators
 - [x] **M3** regex, `format`, `load` modules, `cond`, 13 everyday primitives, `brev install` + shebang, template macros (non-hygienic)
 - [~] **M4** single-file bundling ✅ · [ ] AOT via cranelift, Rust FFI, application runtime

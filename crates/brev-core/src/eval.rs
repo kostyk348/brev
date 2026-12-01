@@ -34,6 +34,8 @@ pub struct Vm {
     pub loaded: Vec<String>,
     /// Пользовательские макросы: имя → (параметры, шаблон с `unquote`).
     pub macros: Vec<(String, Vec<String>, Val)>,
+    /// Объявленные записи: имя → поля (в порядке объявления).
+    pub records: Vec<(String, Vec<String>)>,
 }
 
 impl Default for Vm {
@@ -57,6 +59,7 @@ impl Vm {
             args: Vec::new(),
             loaded: Vec::new(),
             macros: Vec::new(),
+            records: Vec::new(),
             rng: 0x2545_F491_4F6C_DD1D,
         }
     }
@@ -123,7 +126,11 @@ pub fn load(vm: &mut Vm, program: &Program, env: &Env) -> Result<Val, Error> {
                 None
             } else {
                 let names: Vec<String> = c.params.iter().map(|p| p.to_string()).collect();
-                crate::bytecode::compile(&c.body, &names).ok().map(std::rc::Rc::new)
+                let macros: Vec<String> =
+                    vm.macros.iter().map(|(name, _, _)| name.clone()).collect();
+                crate::bytecode::compile(&c.body, &names, &macros)
+                    .ok()
+                    .map(std::rc::Rc::new)
             };
             let fc = FnClause {
                 code: compiled,
@@ -161,6 +168,12 @@ pub fn load(vm: &mut Vm, program: &Program, env: &Env) -> Result<Val, Error> {
                 // Переопределение заменяет прежний макрос — как и у функций.
                 vm.macros.retain(|(existing, _, _)| existing != &name);
                 vm.macros.push((name, params, template.clone()));
+            }
+            Item::Record { name, fields, .. } => {
+                let fields: Vec<String> = fields.iter().map(|f| f.to_string()).collect();
+                let name = name.to_string();
+                vm.records.retain(|(existing, _)| existing != &name);
+                vm.records.push((name, fields));
             }
             Item::Clause(_) => {}
         }
@@ -205,6 +218,30 @@ pub fn eval(vm: &mut Vm, form: &Val, env: &Env) -> Result<Val, Error> {
                         params.iter().cloned().zip(forms.iter().cloned()).collect();
                     let expanded = expand(&template, &bindings)?;
                     return eval(vm, &expanded, env);
+                }
+            }
+            if let Val::Sym(name) = &items[0] {
+                // `Point(1 2)` — конструктор записи: словарь с полями по порядку.
+                if let Some(index) = vm.records.iter().position(|(r, _)| r == &**name) {
+                    let (_, fields) = vm.records[index].clone();
+                    if items.len() - 1 != fields.len() {
+                        return Err(Error::new(
+                            ErrKind::Arity,
+                            format!(
+                                "record `{}` expects {} field(s), got {}",
+                                name,
+                                fields.len(),
+                                items.len() - 1
+                            ),
+                        )
+                        .hint("record Point(x y). → Point(1 2)"));
+                    }
+                    let mut pairs: Vec<(Val, Val)> = Vec::with_capacity(fields.len());
+                    for (field, form) in fields.iter().zip(items[1..].iter()) {
+                        let value = eval(vm, form, env)?;
+                        pairs.push((Val::key(field), value));
+                    }
+                    return Ok(Val::Map(std::rc::Rc::new(pairs)));
                 }
             }
             let f = eval(vm, &items[0], env)?;
@@ -486,7 +523,15 @@ pub fn apply(vm: &mut Vm, f: Val, args: Vec<Val>, env: &Env) -> Result<Val, Erro
                 }
                 // Быстрый путь: тело уже скомпилировано в байткод.
                 result = Some(match &cl.code {
-                    Some(code) => crate::bytecode::run(vm, code, &args, &call_env),
+                    Some(code) => match crate::bytecode::run(vm, code, &args, &call_env) {
+                        // Макрос или имя, появившееся позже: безопасный откат на дерево.
+                        Err(error)
+                            if matches!(error.kind, ErrKind::Unbound | ErrKind::Runtime) =>
+                        {
+                            eval(vm, &cl.body, &call_env)
+                        }
+                        other => other,
+                    },
                     None => eval(vm, &cl.body, &call_env),
                 });
                 break;
@@ -1307,6 +1352,21 @@ mod tests {
     use super::*;
     use crate::parse::parse;
 
+    // ——— записи (M2b) ———
+
+    #[test]
+    fn record_builds_a_dict_and_fields_read_back() {
+        assert_eq!(value_of("record Point(x y).\nPoint(3 4).").contains(":x 3"), true);
+        assert_eq!(value_of("record Point(x y).\np = Point(3 4).\np:x + p:y."), "7");
+    }
+
+    #[test]
+    fn record_arity_is_checked() {
+        let (mut vm, env) = fresh();
+        let error = run(&mut vm, &env, "record Point(x y).\nPoint(1).").expect_err("арность");
+        assert!(error.msg.contains("expects 2 field"), "сообщение: {}", error.msg);
+    }
+
     // ——— M2b: байткод-VM не меняет смысл ———
 
     #[test]
@@ -1319,6 +1379,9 @@ mod tests {
             "pick(a b) = if a > b then a else b.\npick(3 9).",
             "total(xs) = xs|reduce(add 0).\ntotal(list(1 2 3 4)).",
             "join3(a b c) = a + b + c.\njoin3(\"x\" \"y\" \"z\").",
+            "record Point(x y).\nmk(a b) = Point(a b).\np = mk(3 4).\np:x + p:y.",
+            "record Point(x y).\nshift(p d) = Point(p:x + d p:y).\nq = shift(Point(1 2) 10).\nq:x.",
+            "macro twice(x) = `(+ ,x ,x).\ndouble(n) = twice(n).\ndouble(21).",
         ];
         for source in programs {
             // Тестовый поток живёт на стеке поменьше, чем CLI: держим глубину скромной.

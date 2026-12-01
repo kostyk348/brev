@@ -16,6 +16,10 @@ pub fn format_program(p: &Program) -> String {
     let mut out = String::new();
     for item in &p.items {
         match item {
+            Item::Record { name, fields, .. } => {
+                let names: Vec<String> = fields.iter().map(|f| f.to_string()).collect();
+                out.push_str(&format!("record {}({}).\n", name, names.join(" ")));
+            }
             Item::Macro { name, params, template, .. } => {
                 let params: Vec<String> = params.iter().map(|p| p.to_string()).collect();
                 out.push_str(&format!("macro {}({}) = ", name, params.join(" ")));

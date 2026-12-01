@@ -20,6 +20,7 @@ pub mod types;
 pub mod error;
 pub mod eval;
 pub mod fmt;
+pub mod infer;
 pub mod json;
 pub mod lsp;
 pub mod parse;

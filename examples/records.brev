@@ -1,0 +1,19 @@
+# records.brev — именованные формы: объявление, конструктор, поле через `p:x`.
+record Point(x y).
+record Range(from to).
+
+p = Point(3 4).
+println("точка:", p:x, p:y).
+println("сумма координат:", p:x + p:y).
+
+# функция принимает запись и возвращает новую
+shift(point delta) = Point(point:x + delta point:y + delta).
+q = shift(p 10).
+println("сдвиг:", q:x, q:y).
+
+# запись в аргументах читается как обычный словарь
+span(r) = r:to - r:from.
+println("длина отрезка:", span(Range(2 9))).
+
+# тип ловится до запуска
+println("проверка:", len(list(p:x p:y))).

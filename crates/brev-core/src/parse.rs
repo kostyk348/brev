@@ -274,6 +274,13 @@ pub struct Clause {
 
 pub enum Item {
     Clause(Clause),
+    /// `record Point(x y).` — объявление формы; `Point(1 2)` строит словарь,
+    /// `p:x` читает поле.
+    Record {
+        name: Rc<str>,
+        fields: Vec<Rc<str>>,
+        line: u32,
+    },
     /// `macro name(p1 p2) = `template.` — шаблон с квазицитированием:
     /// внутри обратной кавычки `,x` подставляет форму аргумента.
     Macro {
@@ -305,6 +312,7 @@ impl Program {
             match it {
                 Item::Clause(c) => out.push(c.name.to_string()),
                 Item::Macro { name, .. } => out.push(name.to_string()),
+                Item::Record { name, .. } => out.push(name.to_string()),
                 Item::Binding { name, .. } => out.push(name.to_string()),
                 Item::Expr(_) => {}
             }
@@ -548,6 +556,18 @@ impl Parser {
 
     fn item(&mut self) -> Result<Item, Error> {
         let line = self.line();
+        // `record Point(x y).` — объявление именованной формы.
+        if matches!(self.peek(), Tok::Name(n) if &**n == "record") {
+            if let Tok::Name(name) = self.at(1).clone() {
+                if matches!(self.at(2), Tok::LParen) {
+                    self.bump(); // record
+                    self.bump(); // имя
+                    let (fields, _variadic) = self.params()?;
+                    self.dot()?;
+                    return Ok(Item::Record { name, fields, line });
+                }
+            }
+        }
         // `macro` — зарезервированное слово в начале клаузы.
         if matches!(self.peek(), Tok::Name(n) if &**n == "macro") {
             if let Tok::Name(name) = self.at(1).clone() {
@@ -920,16 +940,27 @@ impl Parser {
             }
             Tok::Name(n) => {
                 self.bump();
-                if matches!(self.peek(), Tok::LParen) {
-                    self.call(n, line)
+                let base = if matches!(self.peek(), Tok::LParen) {
+                    self.call(n, line)?
                 } else {
-                    Ok(Val::Sym(n))
-                }
+                    Val::Sym(n)
+                };
+                self.field_suffix(base)
             }
             other => Err(Error::new(ErrKind::Read, format!("unexpected token {:?}", other))
                 .at(line)
                 .hint("expected a value: number, string, name, `(group)`, `'data` or `if ... then ... else ...`")),
         }
+    }
+
+    /// `p:x` — доступ к полю записи/словаря (значение последним: `get :x p`).
+    fn field_suffix(&mut self, base: Val) -> Result<Val, Error> {
+        let mut value = base;
+        while let Tok::Key(field) = self.peek().clone() {
+            self.bump();
+            value = Val::list(vec![Val::sym("get"), Val::Key(field), value]);
+        }
+        Ok(value)
     }
 
     /// Квазицитата: как `data()`, но `,expr` превращается в `(unquote expr)`.
@@ -1334,6 +1365,7 @@ mod tests {
             Item::Clause(c) => c.body.to_string(),
             Item::Binding { body, .. } => body.to_string(),
             Item::Macro { template, .. } => template.to_string(),
+            Item::Record { name, .. } => name.to_string(),
             Item::Expr(e) => e.to_string(),
         }
     }

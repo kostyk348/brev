@@ -111,6 +111,11 @@ pub fn check(program: &Program) -> Report {
                     .defs
                     .push((name.to_string(), Ar::Exact(params.len())));
             }
+            Item::Record { name, fields, .. } => {
+                report
+                    .defs
+                    .push((name.to_string(), Ar::Exact(fields.len())));
+            }
             Item::Clause(c) => {
                 let ar = if c.variadic {
                     Ar::Variadic
@@ -161,6 +166,7 @@ pub fn check(program: &Program) -> Report {
             Item::Macro { .. } => {
                 // шаблон — данные: имена внутри разрешаются в момент раскрытия
             }
+            Item::Record { .. } => {}
             Item::Clause(c) => {
                 let mut vars = HashMap::new();
                 for p in &c.params {

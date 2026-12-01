@@ -38,14 +38,23 @@ pub enum Instr {
 pub struct Unsupported(pub String);
 
 /// Скомпилировать тело клаузы. `Err` — форма требует интерпретатора.
-pub fn compile(body: &Val, params: &[String]) -> Result<Vec<Instr>, Unsupported> {
+pub fn compile(
+    body: &Val,
+    params: &[String],
+    macros: &[String],
+) -> Result<Vec<Instr>, Unsupported> {
     let mut code = Vec::new();
-    emit(body, params, &mut code)?;
+    emit(body, params, macros, &mut code)?;
     code.push(Instr::Return);
     Ok(code)
 }
 
-fn emit(form: &Val, params: &[String], code: &mut Vec<Instr>) -> Result<(), Unsupported> {
+fn emit(
+    form: &Val,
+    params: &[String],
+    macros: &[String],
+    code: &mut Vec<Instr>,
+) -> Result<(), Unsupported> {
     match form {
         Val::Int(_) | Val::Flt(_) | Val::Str(_) | Val::Bool(_) | Val::Nil => {
             code.push(Instr::Const(form.clone()));
@@ -75,14 +84,14 @@ fn emit(form: &Val, params: &[String], code: &mut Vec<Instr>) -> Result<(), Unsu
                     if args.len() != 3 {
                         return Err(Unsupported("if с неверным числом веток".to_string()));
                     }
-                    emit(&args[0], params, code)?;
+                    emit(&args[0], params, macros, code)?;
                     let jump_false = code.len();
                     code.push(Instr::JumpIfFalse(0));
-                    emit(&args[1], params, code)?;
+                    emit(&args[1], params, macros, code)?;
                     let jump_end = code.len();
                     code.push(Instr::Jump(0));
                     let else_at = code.len();
-                    emit(&args[2], params, code)?;
+                    emit(&args[2], params, macros, code)?;
                     let end_at = code.len();
                     code[jump_false] = Instr::JumpIfFalse(else_at);
                     code[jump_end] = Instr::Jump(end_at);
@@ -93,17 +102,17 @@ fn emit(form: &Val, params: &[String], code: &mut Vec<Instr>) -> Result<(), Unsu
                     let mut index = 0;
                     let mut jumps_to_end: Vec<usize> = Vec::new();
                     while index + 1 < args.len() {
-                        emit(&args[index], params, code)?;
+                        emit(&args[index], params, macros, code)?;
                         let jump_false = code.len();
                         code.push(Instr::JumpIfFalse(0));
-                        emit(&args[index + 1], params, code)?;
+                        emit(&args[index + 1], params, macros, code)?;
                         jumps_to_end.push(code.len());
                         code.push(Instr::Jump(0));
                         code[jump_false] = Instr::JumpIfFalse(code.len());
                         index += 2;
                     }
                     if index < args.len() {
-                        emit(&args[index], params, code)?;
+                        emit(&args[index], params, macros, code)?;
                     } else {
                         code.push(Instr::Const(Val::Nil));
                     }
@@ -117,7 +126,7 @@ fn emit(form: &Val, params: &[String], code: &mut Vec<Instr>) -> Result<(), Unsu
                     // короткое замыкание прыжками, как в интерпретаторе
                     let mut jumps: Vec<usize> = Vec::new();
                     for (position, arg) in args.iter().enumerate() {
-                        emit(arg, params, code)?;
+                        emit(arg, params, macros, code)?;
                         if position + 1 < args.len() {
                             let at = code.len();
                             code.push(if name == "and" {
@@ -152,14 +161,18 @@ fn emit(form: &Val, params: &[String], code: &mut Vec<Instr>) -> Result<(), Unsu
                 }
                 "list" => {
                     for arg in args {
-                        emit(arg, params, code)?;
+                        emit(arg, params, macros, code)?;
                     }
                     code.push(Instr::MakeList(args.len() as u16));
                     Ok(())
                 }
                 _ => {
                     for arg in args {
-                        emit(arg, params, code)?;
+                        emit(arg, params, macros, code)?;
+                    }
+                    // Макрос раскрывается по ФОРМАМ — байткод этого не умеет.
+                    if macros.iter().any(|m| m == name) {
+                        return Err(Unsupported(format!("вызов макроса `{name}`")));
                     }
                     match crate::builtins::index_of(name) {
                         Some(index) => {
@@ -231,21 +244,49 @@ pub fn run(vm: &mut Vm, code: &[Instr], args: &[Val], env: &value::Env) -> Resul
                 let argc = *argc as usize;
                 let at = stack.len() - argc;
                 let call_args: Vec<Val> = stack.split_off(at);
+                // Порядок как в интерпретаторе: окружение, конструктор записи,
+                // встроенная функция. Иначе VM и дерево разойдутся на записях.
                 let callee = match value::lookup(env, name) {
-                    Some(value) => value,
-                    None => match crate::builtins::index_of(name) {
-                        Some(index) => Val::Builtin(index),
-                        None => {
-                            return Err(Error::new(
-                                ErrKind::Unbound,
-                                format!("unbound name `{}`", name),
-                            )
-                            .hint(format!("define it first: {} = ... .", name)))
+                    Some(value) => Some(value),
+                    None => match vm.records.iter().position(|(r, _)| r == name) {
+                        Some(index) => {
+                            let fields = vm.records[index].1.clone();
+                            if fields.len() != call_args.len() {
+                                return Err(Error::new(
+                                    ErrKind::Arity,
+                                    format!(
+                                        "record `{}` expects {} field(s), got {}",
+                                        name,
+                                        fields.len(),
+                                        call_args.len()
+                                    ),
+                                )
+                                .hint("record Point(x y). → Point(1 2)"));
+                            }
+                            let pairs: Vec<(Val, Val)> = fields
+                                .iter()
+                                .zip(call_args.iter())
+                                .map(|(field, value)| (Val::key(field), value.clone()))
+                                .collect();
+                            stack.push(Val::Map(std::rc::Rc::new(pairs)));
+                            None
                         }
+                        None => match crate::builtins::index_of(name) {
+                            Some(index) => Some(Val::Builtin(index)),
+                            None => {
+                                return Err(Error::new(
+                                    ErrKind::Unbound,
+                                    format!("unbound name `{}`", name),
+                                )
+                                .hint(format!("define it first: {} = ... .", name)))
+                            }
+                        },
                     },
                 };
-                let result = apply(vm, callee, call_args, env)?;
-                stack.push(result);
+                if let Some(callee) = callee {
+                    let result = apply(vm, callee, call_args, env)?;
+                    stack.push(result);
+                }
             }
             Instr::JumpIfFalse(target) => {
                 let value = stack.pop().unwrap_or(Val::Nil);
@@ -291,7 +332,7 @@ mod tests {
             panic!("ожидалась клауза")
         };
         let p = params(&["a", "b"]);
-        let code = compile(&clause.body, &p).expect("компиляция");
+        let code = compile(&clause.body, &p, &[]).expect("компиляция");
         assert!(matches!(code[0], Instr::Local(0)));
         assert!(code.iter().any(|i| matches!(i, Instr::Builtin(_, 2))));
         assert!(matches!(code.last(), Some(Instr::Return)));
@@ -305,10 +346,10 @@ mod tests {
             Val::list(vec![Val::sym("y")]),
             Val::sym("y"),
         ]);
-        assert!(compile(&lambda, &p).is_err());
+        assert!(compile(&lambda, &p, &[]).is_err());
 
         let quoted = Val::list(vec![Val::sym("quote"), Val::list(vec![Val::sym("x")])]);
-        let compiled = compile(&quoted, &p);
+        let compiled = compile(&quoted, &p, &[]);
         assert!(compiled.is_err(), "ожидалась ошибка, получили {:?}", compiled);
     }
 
@@ -318,7 +359,7 @@ mod tests {
         let crate::parse::Item::Clause(clause) = &form.items[0] else {
             panic!("ожидалась клауза")
         };
-        let code = compile(&clause.body, &params(&["n"])).expect("компиляция");
+        let code = compile(&clause.body, &params(&["n"]), &[]).expect("компиляция");
         assert!(code.iter().any(|i| matches!(i, Instr::JumpIfFalse(_))));
     }
 }

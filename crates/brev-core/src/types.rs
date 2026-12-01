@@ -42,7 +42,15 @@ impl Ty {
 }
 
 /// Пройти программу и вернуть найденные несоответствия типов.
+/// Реализация — в `crate::infer` (унификация с переменными).
 pub fn typecheck(program: &Program) -> Vec<Diag> {
+    crate::infer::typecheck(program)
+}
+
+/// Локальный проход: литералы и сигнатуры встроенных без унификации.
+/// Оставлен, потому что он ловит ошибки внутри одной клаузы даже там, где
+/// вывод типов молчит (например, при неизвестных типах параметров).
+pub fn typecheck_local(program: &Program) -> Vec<Diag> {
     let mut diags = Vec::new();
     for item in &program.items {
         match item {
@@ -58,7 +66,7 @@ pub fn typecheck(program: &Program) -> Vec<Diag> {
             Item::Expr(e) => {
                 infer(e, 0, &mut diags);
             }
-            Item::Macro { .. } => {}
+            Item::Macro { .. } | Item::Record { .. } => {}
         }
     }
     diags
@@ -301,7 +309,7 @@ mod tests {
 
     fn errors(source: &str) -> Vec<String> {
         let program = parse(source).expect("разбор");
-        typecheck(&program).into_iter().map(|d| d.msg).collect()
+        typecheck_local(&program).into_iter().map(|d| d.msg).collect()
     }
 
     #[test]
