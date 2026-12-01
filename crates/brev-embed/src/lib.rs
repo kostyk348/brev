@@ -36,7 +36,10 @@ pub extern "C" fn brev_eval(source: *const c_char) -> *mut c_char {
     };
     let answer = match text {
         None => error_json("источник не читается как UTF-8 или равен NULL"),
-        Some(code) => run(code),
+        // Исполняем на своём потоке с известным стеком: хост может звать из
+        // потока с 1 МБ (так делает, например, тестовый рантайм Windows), и
+        // глубокая рекурсия уронила бы весь его процесс.
+        Some(code) => run_on_worker(code.to_string()),
     };
     // CString нужен, чтобы не зависеть от аллокатора хоста.
     match CString::new(answer) {
@@ -55,6 +58,23 @@ pub extern "C" fn brev_free(text: *mut c_char) {
     // SAFETY: указатель пришёл из CString::into_raw и не использовался после.
     unsafe {
         let _ = CString::from_raw(text);
+    }
+}
+
+/// Стек интерпретатора — тот же, что у CLI: потолок глубины считается от него.
+const WORKER_STACK: usize = 32 * 1024 * 1024;
+
+fn run_on_worker(code: String) -> String {
+    let worker = std::thread::Builder::new()
+        .stack_size(WORKER_STACK)
+        .spawn(move || run(&code));
+    match worker {
+        Ok(handle) => match handle.join() {
+            Ok(answer) => answer,
+            // Паника внутри интерпретатора не должна убивать хост.
+            Err(_) => error_json("интерпретатор аварийно завершил программу"),
+        },
+        Err(error) => error_json(&format!("не удалось создать поток интерпретатора: {error}")),
     }
 }
 
