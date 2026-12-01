@@ -4,7 +4,8 @@ caps(:fs).
 caps(:proc).
 caps(:env).
 
-root = nth(args() 0).
+# аргумент — путь к репозиторию; без него берём текущий каталог
+root = if len(args()) > 0 then nth(args() 0) else ".".
 report = path_join("." "tools_audit.txt").
 
 files = glob(root + "/**/*.rs").
