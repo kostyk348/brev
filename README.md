@@ -66,7 +66,7 @@ Module boundaries and limits: **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
 ## Install and run
 
 ```bash
-cargo build --release --offline   # zero dependencies, 947 320 bytes
+cargo build --release --offline   # zero dependencies, ≈950 KB (954248 bytes)
 brev install                      # → ~/.local/bin/brev, chmod 755, PATH hint
 ```
 
@@ -157,7 +157,7 @@ rustc 1.99.0, release profile. CI runs the same suite on `ubuntu-latest` and `wi
 | glue script end to end | `brev run examples/glue.brev` → JSON → dict → counter → `exec` → `attempt`, 0.003 s |
 | 200 000-element pipeline | 0.058 s |
 | 300 000 recursive calls | `--stack-mb 1024 --max-depth 400000` → `300000`, exit 0 (see [Limits](#limits)) |
-| binary size | 947 320 bytes, zero crates |
+| binary size | 954248 bytes, zero crates |
 
 ## Limits
 
