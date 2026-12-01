@@ -668,6 +668,50 @@ fn cmd_tokens(args: &[String]) -> i32 {
     0
 }
 
+/// `brev serve [--port N] [--host H] [--once]` — сетевой live-образ.
+/// Эффекты (`:fs`, `:proc`, `:env`) в сервере запрещены: см. `serve.rs`.
+fn cmd_serve(args: &[String]) -> i32 {
+    let mut port = 7878u16;
+    let mut host = String::from("127.0.0.1");
+    let mut once = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--port" => {
+                if let Some(value) = args.get(index + 1).and_then(|v| v.parse().ok()) {
+                    port = value;
+                    index += 1;
+                }
+            }
+            "--host" => {
+                if let Some(value) = args.get(index + 1) {
+                    host = value.clone();
+                    index += 1;
+                }
+            }
+            "--once" => once = true,
+            _ => {}
+        }
+        index += 1;
+    }
+    let address = format!("{host}:{port}");
+    let listener = match std::net::TcpListener::bind(&address) {
+        Ok(listener) => listener,
+        Err(error) => {
+            eprintln!("E-IO: не удалось занять {address}: {error}");
+            return 1;
+        }
+    };
+    println!("brev serve: http://{address}/ — эффекты (:fs :proc :env) запрещены");
+    match brev_core::serve::serve(listener, if once { Some(1) } else { None }) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("E-IO: {error}");
+            1
+        }
+    }
+}
+
 /// `brev build <file> [-o out]` — программа с `load(...)` в один файл.
 fn cmd_build(args: &[String]) -> i32 {
     let o = parse_opts(args);
@@ -871,6 +915,7 @@ fn real_main() -> i32 {
         "install" => cmd_install(&argv[1..]),
         "lsp" => cmd_lsp(),
         "build" => cmd_build(&argv[1..]),
+        "serve" => cmd_serve(&argv[1..]),
         "-h" | "--help" | "help" => {
             usage();
             0

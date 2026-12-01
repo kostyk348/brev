@@ -25,6 +25,7 @@ pub mod json;
 pub mod lsp;
 pub mod parse;
 pub mod rx;
+pub mod serve;
 pub mod value;
 
 pub use error::{ErrKind, Error};

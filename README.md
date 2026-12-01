@@ -7,7 +7,7 @@
 `fact(n) = 1 when n <= 1.` · `fact(n) = n * fact(n - 1).` · hot reload · capability-gated effects · deterministic budgets
 
 [![CI](https://github.com/kostyk348/brev/actions/workflows/ci.yml/badge.svg)](https://github.com/kostyk348/brev/actions/workflows/ci.yml)
-[![tests](https://img.shields.io/badge/tests-112%20passing-22c55e)](#proofs)
+[![tests](https://img.shields.io/badge/tests-118%20passing-22c55e)](#proofs)
 [![Rust](https://img.shields.io/badge/rust-2021%2C%20zero%20deps-orange)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
@@ -120,6 +120,26 @@ chmod +x report.brev && ./report.brev      # runs directly, exit codes 0/1/2/3
 Global flags: `--fuel N` (step budget), `--max-depth N` (recursion budget),
 `--stack-mb N` (interpreter stack; raises the depth ceiling — see [Limits](#limits)).
 Exit codes: `0` ok · `1` runtime/read error · `2` usage · `3` static problems found.
+
+## Networked live image (`brev serve`)
+
+```bash
+brev serve --port 7878        # http://127.0.0.1:7878/ — a form, and POST /run for JSON
+curl -s -X POST --data-binary 'sum_to(n) = 0 when n = 0. sum_to(n) = n + sum_to(n - 1). sum_to(100).' \
+  http://127.0.0.1:7878/run
+# {"ok":true,"value":"5050"}
+```
+
+**Effects are refused in the server.** A program that declares `caps(:fs)`, `caps(:proc)` or
+`caps(:env)` is rejected before it runs — otherwise anyone who reaches the port would get the
+host's files and processes:
+
+```
+caps(:fs). read("/etc/passwd").   → {"ok":false,"error":"в сервере эффекты запрещены: объявлено :fs"}
+```
+
+It binds `127.0.0.1` by default, serves one request per connection, and has no dependencies —
+a `TcpListener` and HTTP/1.1.
 
 ## Embed BREV in another program (M4)
 
@@ -275,7 +295,8 @@ rustc 1.99.0, release profile. CI runs the same suite on `ubuntu-latest` and `wi
 
 | Claim | Evidence |
 |---|---|
-| 112 tests, all green | `cargo test` → `112 passed; 0 failed` |
+| 118 tests, all green | `cargo test` → `118 passed; 0 failed` |
+| the network image runs and refuses effects | `brev serve` + `curl`: `GET /` → 200 (631 bytes), pure program → `{"ok":true,"value":"5050"}`, `caps(:fs)` → `{"ok":false,…}` |
 | C can embed the language | `cc examples/embed.c -Ltarget/release -lbrev` → `{"ok":true,"value":"5050"}`, errors come back as JSON values |
 | LSP follows `load(…)` | scripted session: `double` used in `main.brev` resolves to `file:///…/lib.brev` line 0 |
 | LSP formats on request | `x   =   1.` + `y=2.` → one edit with `x = 1.\ny = 2.\n`; an unparsable file → no edits |
@@ -330,6 +351,8 @@ Named, measured, not hidden:
   record subtyping and no row polymorphism, and `nil` unifies with every type (no option types).
 - **The LSP has no signature help**; completion is a flat name list without type information;
   go-to-definition follows one level of `load(…)` (it does not recurse through nested modules).
+- **`brev serve` runs only pure programs** and keeps no state between requests (no live image in
+  the sense of `watch`); it is a request/response endpoint, not a REPL over the network.
 - **The VM is not a full compilation tier**: it covers clause bodies, not top-level code; closures
   and lambdas still run on the tree walker, so higher-order code sees no gain (measured: 1.00× on
   a builtin-bound pipeline).
@@ -350,7 +373,7 @@ Named, measured, not hidden:
 - [x] **M2c** `glob`/`ls` and path operations under `:fs` (the Bash-glue set), portable separators
 - [x] **M3** regex, `format`, `load` modules, `cond`, 13 everyday primitives, `brev install` + shebang, template macros (non-hygienic)
 - [~] **M4** single-file bundling ✅, embedding ABI (`libbrev.so`, C) ✅ · [ ] AOT via cranelift (rejected: needs a dependency), incremental image handle
-- [~] **M5** LSP: diagnostics ✅, completion ✅, go-to-definition (incl. `load`) ✅, formatting ✅, hover ✅ · [ ] networked live image
+- [x] **M5** LSP: diagnostics, completion, go-to-definition (incl. `load`), formatting, hover ✅ · networked live image (`brev serve`) ✅
 
 ## Files
 
