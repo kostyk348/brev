@@ -942,7 +942,8 @@ fn call_builtin(vm: &mut Vm, name: &str, args: Vec<Val>, env: &Env) -> Result<Va
         }
         "basename" => {
             let path = need_str("basename", &args[0])?;
-            let name = std::path::Path::new(path)
+            let path = unix_path(path);
+            let name = std::path::Path::new(&path)
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default();
@@ -950,18 +951,19 @@ fn call_builtin(vm: &mut Vm, name: &str, args: Vec<Val>, env: &Env) -> Result<Va
         }
         "dirname" => {
             let path = need_str("dirname", &args[0])?;
-            let parent = std::path::Path::new(path)
+            let path = unix_path(path);
+            let parent = std::path::Path::new(&path)
                 .parent()
-                .map(|p| p.to_string_lossy().to_string())
+                .map(|p| unix_path(&p.to_string_lossy()))
                 .unwrap_or_default();
             Ok(Val::string(parent))
         }
         "path_join" => {
             let mut joined = std::path::PathBuf::new();
             for arg in &args {
-                joined.push(need_str("path_join", arg)?);
+                joined.push(unix_path(need_str("path_join", arg)?));
             }
-            Ok(Val::string(joined.to_string_lossy().to_string()))
+            Ok(Val::string(unix_path(&joined.to_string_lossy())))
         }
         "ext" => {
             let path = need_str("ext", &args[0])?;
@@ -1175,6 +1177,31 @@ mod tests {
         assert_eq!(value_of("cond false then 1."), "nil");
     }
 
+    // ——— пути: один канон на всех платформах ———
+
+    #[test]
+    fn windows_separators_are_normalised_to_forward_slash() {
+        // Ровно то, что падало в CI на windows-latest: BREV-строка с `\\`, путь с `\`.
+        let source = r#"caps(:fs).
+dirname("crates\\brev-core\\src")."#;
+        assert_eq!(value_of(source).trim_matches('"'), "crates/brev-core");
+        // компонент с Windows-разделителем тоже нормализуется
+        let source = r#"caps(:fs).
+path_join("a\\b" "c")."#;
+        assert_eq!(value_of(source).trim_matches('"'), "a/b/c");
+        let source = r#"caps(:fs).
+basename("a\\b\\c.rs")."#;
+        assert_eq!(value_of(source).trim_matches('"'), "c.rs");
+    }
+
+    #[test]
+    fn glob_accepts_windows_separators() {
+        let source = r#"caps(:fs).
+len(glob("src\\*.rs"))."#;
+        let count: i64 = value_of(source).parse().expect("число файлов");
+        assert!(count >= 5, "ожидалось ≥5 файлов, нашли {}", count);
+    }
+
     // ——— M3: списки и строки ———
 
     fn value_of(source: &str) -> String {
@@ -1221,10 +1248,11 @@ mod tests {
     fn load_brings_functions_into_the_image_and_is_idempotent() {
         let path = std::env::temp_dir().join("brev_mod_test.brev");
         std::fs::write(&path, "double(x) = x * 2.\n").expect("запись модуля");
+        // Путь в BREV-строке — с прямыми слэшами: на Windows `\` открыл бы escape.
+        let shown = path.display().to_string().replace('\\', "/");
         let source = format!(
             "load(\"{}\").\nload(\"{}\").\nprintln(delta).\ndouble(21).",
-            path.display(),
-            path.display()
+            shown, shown
         );
         let (mut vm, env) = fresh();
         vm.caps |= Cap::Fs.bit();
@@ -1536,6 +1564,12 @@ mod tests {
 }
 
 /// glob без зависимостей: `*`, `?`, `**` — сегментный матчер поверх обхода каталога.
+/// Канонический разделитель BREV — прямой слэш: скрипт должен одинаково
+/// работать и на Linux, и на Windows (там `\` иначе ломает glob и сравнения).
+fn unix_path(path: &str) -> String {
+    path.replace('\\', "/")
+}
+
 fn glob_paths(pattern: &str) -> Vec<String> {
     fn matches(name: &str, pattern: &str) -> bool {
         let name: Vec<char> = name.chars().collect();
@@ -1554,10 +1588,12 @@ fn glob_paths(pattern: &str) -> Vec<String> {
     fn collect(path: &std::path::Path, results: &mut Vec<String>) {
         let Ok(entries) = std::fs::read_dir(path) else { return };
         for entry in entries.flatten() {
-            results.push(entry.path().to_string_lossy().to_string());
+            results.push(unix_path(&entry.path().to_string_lossy()));
         }
     }
     let mut candidates: Vec<String> = Vec::new();
+    let pattern = unix_path(pattern);
+    let pattern: &str = &pattern; // нормализованный шаблон: `\` → `/`
     let components: Vec<&str> = pattern.split('/').filter(|c| !c.is_empty()).collect();
     if components.is_empty() {
         return candidates;
