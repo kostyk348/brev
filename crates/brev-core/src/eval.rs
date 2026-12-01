@@ -178,6 +178,7 @@ fn special(vm: &mut Vm, name: &str, args: &[Val], env: &Env) -> Option<Result<Va
     let r = match name {
         "quote" => quote_form(args),
         "if" => if_form(vm, args, env),
+        "cond" => cond_form(vm, args, env),
         "lambda" => lambda_form(args, env),
         "and" => and_form(vm, args, env),
         "or" => or_form(vm, args, env),
@@ -193,6 +194,24 @@ fn quote_form(args: &[Val]) -> Result<Val, Error> {
         return Err(arity_err("quote", 1, args.len()));
     }
     Ok(args[0].clone())
+}
+
+/// cond: пары «условие значение», лениво; `else` — необязательный хвост.
+/// Первое истинное условие решает; ни одно не сработало и хвоста нет — nil.
+fn cond_form(vm: &mut Vm, args: &[Val], env: &Env) -> Result<Val, Error> {
+    let mut index = 0;
+    while index + 1 < args.len() {
+        let condition = eval(vm, &args[index], env)?;
+        if condition.truthy() {
+            return eval(vm, &args[index + 1], env);
+        }
+        index += 2;
+    }
+    if index < args.len() {
+        // непарный хвост — это `else`
+        return eval(vm, &args[index], env);
+    }
+    Ok(Val::Nil)
 }
 
 fn if_form(vm: &mut Vm, args: &[Val], env: &Env) -> Result<Val, Error> {
@@ -1140,6 +1159,21 @@ fn call_builtin(vm: &mut Vm, name: &str, args: Vec<Val>, env: &Env) -> Result<Va
 mod tests {
     use super::*;
     use crate::parse::parse;
+
+    // ——— M3: cond ———
+
+    #[test]
+    fn cond_picks_the_first_true_branch() {
+        let source = "grade(n) = cond n >= 90 then \"A\" n >= 75 then \"B\" else \"F\".\ngrade(95) + grade(80) + grade(10).";
+        assert_eq!(value_of(source).trim_matches('"'), "ABF");
+    }
+
+    #[test]
+    fn cond_without_else_yields_nil_and_branches_are_lazy() {
+        // невыбранная ветка не вычисляется: неизвестное имя не всплывает ошибкой
+        assert_eq!(value_of("cond false then undefined_fn() else 42."), "42");
+        assert_eq!(value_of("cond false then 1."), "nil");
+    }
 
     // ——— M3: списки и строки ———
 

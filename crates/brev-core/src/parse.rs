@@ -35,6 +35,7 @@ pub enum Tok {
     Quote,
     Underscore,
     KwIf,
+    KwCond,
     KwThen,
     KwElse,
     KwWhen,
@@ -205,6 +206,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Error> {
                 let tok = match text.as_str() {
                     "_" => Tok::Underscore,
                     "if" => Tok::KwIf,
+                    "cond" => Tok::KwCond,
                     "then" => Tok::KwThen,
                     "else" => Tok::KwElse,
                     "when" => Tok::KwWhen,
@@ -745,6 +747,33 @@ impl Parser {
                 }
                 self.bump();
                 Ok(e)
+            }
+            Tok::KwCond => {
+                // cond — цепочка ленивых веток: cond c1 then v1 ... else v.
+                // Клауза заканчивается `.`, поэтому границы видны без скобок.
+                self.bump();
+                let mut parts: Vec<Val> = vec![Val::sym("cond")];
+                loop {
+                    if matches!(self.peek(), Tok::KwElse) {
+                        self.bump();
+                        parts.push(self.expr()?);
+                        break;
+                    }
+                    if matches!(self.peek(), Tok::Dot | Tok::Eof) {
+                        break; // без else: несовпадение даёт nil
+                    }
+                    let condition = self.expr()?;
+                    if !matches!(self.peek(), Tok::KwThen) {
+                        return Err(Error::new(ErrKind::Read, "expected `then` in `cond`")
+                            .at(line)
+                            .hint("cond c1 then v1 c2 then v2 else fallback"));
+                    }
+                    self.bump();
+                    let value = self.expr()?;
+                    parts.push(condition);
+                    parts.push(value);
+                }
+                Ok(Val::list(parts))
             }
             Tok::KwIf => {
                 self.bump();

@@ -122,6 +122,16 @@ brev install                 # ~/.local/bin/brev, chmod 755, PATH hint
 
 `examples/shebang.brev` is executable in the repo — run it as `./examples/shebang.brev`.
 
+## cond (M3)
+
+```
+grade(score) = cond score >= 90 then "A" score >= 75 then "B" score >= 60 then "C" else "F".
+```
+
+Lazy branches — only the selected one is evaluated, so `cond b = 0 then nil else a / b` is safe.
+`else` is optional (no match → `nil`). `check` and `fmt` understand the form.
+See [`examples/cond.brev`](examples/cond.brev).
+
 ## Everyday primitives (M3)
 
 `min`, `max`, `abs`, `round`, `floor`, `ceil`, `sort` (numbers and strings), `contains?`,

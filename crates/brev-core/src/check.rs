@@ -234,7 +234,7 @@ impl Checker {
                             self.scopes.pop();
                             return;
                         }
-                        "if" | "and" | "or" | "dbg" => {
+                        "if" | "and" | "or" | "dbg" | "cond" => {
                             for a in &items[1..] {
                                 self.walk(a, line);
                             }

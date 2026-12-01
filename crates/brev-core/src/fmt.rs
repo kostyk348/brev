@@ -155,6 +155,24 @@ fn render(v: &Val) -> (String, u8) {
         }
         if let Val::Sym(h) = &items[0] {
             let name: &str = h;
+            if name == "cond" && items.len() >= 2 {
+                // cond c1 then v1 … else v — парное количество аргументов,
+                // непарный хвост это `else`.
+                let mut out = String::from("cond");
+                let mut index = 1;
+                while index + 1 < items.len() {
+                    out.push(' ');
+                    expr(&items[index], 0, &mut out);
+                    out.push_str(" then ");
+                    expr(&items[index + 1], 0, &mut out);
+                    index += 2;
+                }
+                if index < items.len() {
+                    out.push_str(" else ");
+                    expr(&items[index], 0, &mut out);
+                }
+                return (out, 0);
+            }
             if name == "if" && items.len() == 4 {
                 let mut s = String::from("if ");
                 expr(&items[1], 0, &mut s);

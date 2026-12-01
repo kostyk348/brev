@@ -1,0 +1,10 @@
+# cond.brev — цепочка ленивых веток вместо лестницы if/else.
+grade(score) = cond score >= 90 then "A" score >= 75 then "B" score >= 60 then "C" else "F".
+println("95 →", grade(95), "| 80 →", grade(80), "| 61 →", grade(61), "| 10 →", grade(10)).
+
+verdict(n) = cond n > 0 then "плюс" n < 0 then "минус" else "ноль".
+println("5 →", verdict(5), "| -5 →", verdict(-5), "| 0 →", verdict(0)).
+
+# ветки ленивы: невыбранная не вычисляется вовсе
+safe_divide(a b) = cond b = 0 then nil else a / b.
+println("10/2 =", safe_divide(10 2), "| 10/0 =", safe_divide(10 0)).
