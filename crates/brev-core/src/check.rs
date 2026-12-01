@@ -48,6 +48,8 @@ pub struct Report {
     pub diags: Vec<Diag>,
     pub caps: u32,
     pub defs: Vec<(String, Ar)>,
+    /// Capabilities used but not declared — the one thing `check --fix` can add.
+    pub missing_caps: Vec<&'static str>,
 }
 
 impl Report {
@@ -141,7 +143,12 @@ pub fn check(program: &Program) -> Report {
     }
 
     let module_scope: HashMap<String, Ar> = report.defs.iter().cloned().collect();
-    let mut ck = Checker { scopes: vec![module_scope], diags: Vec::new(), caps: report.caps };
+    let mut ck = Checker {
+        scopes: vec![module_scope],
+        diags: Vec::new(),
+        caps: report.caps,
+        missing_caps: Vec::new(),
+    };
     for item in &program.items {
         match item {
             Item::Clause(c) => {
@@ -164,6 +171,7 @@ pub fn check(program: &Program) -> Report {
         }
     }
     report.diags.extend(ck.diags);
+    report.missing_caps = ck.missing_caps;
     report
 }
 
@@ -171,6 +179,7 @@ struct Checker {
     scopes: Vec<HashMap<String, Ar>>,
     diags: Vec<Diag>,
     caps: u32,
+    missing_caps: Vec<&'static str>,
 }
 
 impl Checker {
@@ -257,6 +266,9 @@ impl Checker {
                     }
                     if let Some(d) = builtins::def(h) {
                         if d.cap != Cap::Pure && (self.caps & d.cap.bit()) == 0 {
+                            if !self.missing_caps.contains(&d.cap.key()) {
+                                self.missing_caps.push(d.cap.key());
+                            }
                             self.err(
                                 "E-EFFECT",
                                 line,

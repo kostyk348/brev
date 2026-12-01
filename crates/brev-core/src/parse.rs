@@ -30,6 +30,7 @@ pub enum Tok {
     RParen,
     Dot,
     Ellipsis,
+    Backslash,
     Op(&'static str),
     Quote,
     Underscore,
@@ -95,6 +96,10 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Error> {
             }
             '\'' => {
                 out.push(Token { tok: Tok::Quote, line });
+                i += 1;
+            }
+            '\\' => {
+                out.push(Token { tok: Tok::Backslash, line });
                 i += 1;
             }
             '.' => {
@@ -715,8 +720,20 @@ impl Parser {
             }
             Tok::Quote => {
                 self.bump();
-                let inner = self.primary()?;
+                // `'` reads *data*, not an expression: `'(a b)` and `'f(1 2)`
+                // both come back as lists, which is what makes dumps re-readable.
+                let inner = self.data()?;
                 Ok(Val::list(vec![Val::sym("quote"), inner]))
+            }
+            Tok::Backslash => {
+                self.bump();
+                let (params, _variadic) = self.params()?;
+                let body = self.expr()?;
+                let mut items = Vec::with_capacity(params.len() + 2);
+                items.push(Val::sym("lambda"));
+                items.push(Val::list(params.into_iter().map(Val::Sym).collect()));
+                items.push(body);
+                Ok(Val::list(items))
             }
             Tok::LParen => {
                 self.bump();
@@ -762,6 +779,112 @@ impl Parser {
         }
     }
 
+    /// Data reader for `'…`: accepts literals, symbols, operator tokens and
+    /// parenthesised lists, so a printed form parses back to the same value.
+    fn data(&mut self) -> Result<Val, Error> {
+        let line = self.line();
+        match self.peek().clone() {
+            Tok::LParen => {
+                self.bump();
+                let mut items = Vec::new();
+                loop {
+                    match self.peek() {
+                        Tok::RParen => {
+                            self.bump();
+                            break;
+                        }
+                        Tok::Eof => {
+                            return Err(Error::new(ErrKind::Read, "unclosed data list")
+                                .at(line)
+                                .hint("close it with `)`"))
+                        }
+                        Tok::Dot => {
+                            return Err(Error::new(ErrKind::Read, "`.` inside quoted data")
+                                .at(line)
+                                .hint("`'` reads until the matching `)`"))
+                        }
+                        _ => items.push(self.data()?),
+                    }
+                }
+                Ok(Val::list(items))
+            }
+            Tok::Quote => {
+                self.bump();
+                let inner = self.data()?;
+                Ok(Val::list(vec![Val::sym("quote"), inner]))
+            }
+            Tok::Int(i) => {
+                self.bump();
+                Ok(Val::Int(i))
+            }
+            Tok::Flt(f) => {
+                self.bump();
+                Ok(Val::Flt(f))
+            }
+            Tok::Str(s) => {
+                self.bump();
+                Ok(Val::Str(s))
+            }
+            Tok::Key(k) => {
+                self.bump();
+                Ok(Val::Key(k))
+            }
+            Tok::KwTrue => {
+                self.bump();
+                Ok(Val::Bool(true))
+            }
+            Tok::KwFalse => {
+                self.bump();
+                Ok(Val::Bool(false))
+            }
+            Tok::KwNil => {
+                self.bump();
+                Ok(Val::Nil)
+            }
+            Tok::Underscore => {
+                self.bump();
+                Ok(Val::sym("_"))
+            }
+            Tok::Op(o) => {
+                self.bump();
+                Ok(Val::sym(o))
+            }
+            Tok::Ellipsis => {
+                self.bump();
+                Ok(Val::sym("..."))
+            }
+            Tok::Name(n) => {
+                self.bump();
+                // `'fact(21)` is data shaped like a call: (fact 21)
+                if matches!(self.peek(), Tok::LParen) {
+                    self.bump();
+                    let mut items = vec![Val::Sym(n)];
+                    loop {
+                        match self.peek() {
+                            Tok::RParen => {
+                                self.bump();
+                                break;
+                            }
+                            Tok::Eof => {
+                                return Err(Error::new(ErrKind::Read, "unclosed data list")
+                                    .at(line))
+                            }
+                            _ => items.push(self.data()?),
+                        }
+                    }
+                    return Ok(Val::list(items));
+                }
+                Ok(Val::Sym(n))
+            }
+            other => Err(Error::new(
+                ErrKind::Read,
+                format!("unexpected token {:?} in quoted data", other),
+            )
+            .at(line)
+            .hint("quoted data is literals, symbols and lists")),
+        }
+    }
+
     fn starts_primary(t: &Tok) -> bool {
         matches!(
             t,
@@ -772,6 +895,7 @@ impl Parser {
                 | Tok::Name(_)
                 | Tok::Underscore
                 | Tok::Quote
+                | Tok::Backslash
                 | Tok::LParen
                 | Tok::KwIf
                 | Tok::KwTrue

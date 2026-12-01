@@ -1,0 +1,340 @@
+//! Canonical printing (`brev fmt`) and image dumping (`brev dump`).
+//!
+//! Two properties are required and tested:
+//! * **idempotent**: `fmt(fmt(x)) == fmt(x)`;
+//! * **re-readable**: `parse(fmt(x))` produces the same program.
+//!
+//! Canonical form: one clause per line, no blank lines, minimal parentheses,
+//! infix operators restored, `if … then … else`, `'data`, `\\(x) body`.
+
+use std::rc::Rc;
+
+use crate::parse::{Item, Program};
+use crate::value::{Env, Val};
+
+pub fn format_program(p: &Program) -> String {
+    let mut out = String::new();
+    for item in &p.items {
+        match item {
+            Item::Clause(c) => {
+                out.push_str(&c.name);
+                params_text(&c.params, c.variadic, &mut out);
+                out.push_str(" = ");
+                expr(&c.body, 0, &mut out);
+                if let Some(g) = &c.guard {
+                    out.push_str(" when ");
+                    expr(g, 0, &mut out);
+                }
+                out.push_str(".\n");
+            }
+            Item::Binding { name, body, .. } => {
+                out.push_str(name);
+                out.push_str(" = ");
+                expr(body, 0, &mut out);
+                out.push_str(".\n");
+            }
+            Item::Expr(e) => {
+                expr(e, 0, &mut out);
+                out.push_str(".\n");
+            }
+        }
+    }
+    out
+}
+
+/// Dump the live image as source. Sorted by name, so two runs are byte-identical.
+/// Function values that are closures over a local scope cannot be rebuilt from
+/// text; they are returned in `skipped` instead of being dumped silently wrong.
+pub fn dump_image(env: &Env) -> (String, Vec<String>) {
+    let scope = env.borrow();
+    let mut keys: Vec<Rc<str>> = scope.vars.keys().cloned().collect();
+    keys.sort();
+    let mut out = String::new();
+    let mut skipped = Vec::new();
+    for k in keys {
+        let v = match scope.vars.get(&k) {
+            Some(v) => v,
+            None => continue,
+        };
+        match v {
+            Val::Builtin(_) => {}
+            Val::Fn(c) => {
+                if &*c.name == "<lambda>" {
+                    skipped.push(k.to_string());
+                    continue;
+                }
+                for cl in &c.clauses {
+                    out.push_str(&c.name);
+                    params_text(&cl.params, cl.variadic, &mut out);
+                    out.push_str(" = ");
+                    expr(&cl.body, 0, &mut out);
+                    if let Some(g) = &cl.guard {
+                        out.push_str(" when ");
+                        expr(g, 0, &mut out);
+                    }
+                    out.push_str(".\n");
+                }
+            }
+            data => {
+                out.push_str(&k);
+                out.push_str(" = ");
+                value_expr(data, &mut out);
+                out.push_str(".\n");
+            }
+        }
+    }
+    (out, skipped)
+}
+
+fn params_text(params: &[Rc<str>], variadic: bool, out: &mut String) {
+    out.push('(');
+    for (i, p) in params.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push_str(p);
+    }
+    if variadic {
+        if !params.is_empty() {
+            out.push(' ');
+        }
+        out.push_str("...");
+    }
+    out.push(')');
+}
+
+/// Binding power of infix forms; higher binds tighter.
+fn op_prec(op: &str) -> Option<u8> {
+    Some(match op {
+        "or" => 1,
+        "and" => 2,
+        "=" | "<" | "<=" | ">" | ">=" => 3,
+        "+" | "-" => 4,
+        "*" | "/" | "%" => 5,
+        _ => return None,
+    })
+}
+
+fn expr(v: &Val, min: u8, out: &mut String) {
+    let (s, prec) = render(v);
+    if prec < min {
+        out.push('(');
+        out.push_str(&s);
+        out.push(')');
+    } else {
+        out.push_str(&s);
+    }
+}
+
+/// An argument keeps its boundary only if it cannot swallow the next one, so a
+/// non-final infix argument is parenthesised. The final argument needs no
+/// parentheses: the head's arity closes the list.
+fn arg_text(v: &Val, is_last: bool) -> String {
+    if !is_last {
+        if let Val::List(items) = v {
+            if let Some(Val::Sym(h)) = items.first() {
+                let is_infix = op_prec(h).is_some() && items.len() == 3;
+                let is_prefix = (&**h == "-" || &**h == "not") && items.len() == 2;
+                if is_infix || is_prefix {
+                    let mut s = String::new();
+                    expr(v, 0, &mut s);
+                    return format!("({})", s);
+                }
+            }
+        }
+    }
+    let mut s = String::new();
+    expr(v, 0, &mut s);
+    s
+}
+
+fn render(v: &Val) -> (String, u8) {
+    if let Val::List(items) = v {
+        if items.is_empty() {
+            return ("()".to_string(), 7);
+        }
+        if let Val::Sym(h) = &items[0] {
+            let name: &str = h;
+            if name == "if" && items.len() == 4 {
+                let mut s = String::from("if ");
+                expr(&items[1], 0, &mut s);
+                s.push_str(" then ");
+                expr(&items[2], 0, &mut s);
+                s.push_str(" else ");
+                expr(&items[3], 0, &mut s);
+                return (s, 0);
+            }
+            if name == "quote" && items.len() == 2 {
+                let mut s = String::from("'");
+                data(&items[1], &mut s);
+                return (s, 7);
+            }
+            if name == "lambda" && items.len() == 3 {
+                let params = items[1].as_list().unwrap_or(&[]);
+                let mut s = String::from("\\(");
+                for (i, p) in params.iter().enumerate() {
+                    if i > 0 {
+                        s.push(' ');
+                    }
+                    s.push_str(&p.to_string());
+                }
+                s.push_str(") ");
+                expr(&items[2], 0, &mut s);
+                return (s, 7);
+            }
+            if let Some(p) = op_prec(name) {
+                if items.len() == 3 {
+                    let mut s = String::new();
+                    expr(&items[1], p, &mut s);
+                    s.push(' ');
+                    s.push_str(name);
+                    s.push(' ');
+                    expr(&items[2], p + 1, &mut s);
+                    return (s, p);
+                }
+            }
+            if (name == "-" || name == "not") && items.len() == 2 {
+                let mut s = String::new();
+                if name == "not" {
+                    s.push_str("not ");
+                } else {
+                    s.push('-');
+                }
+                expr(&items[1], 7, &mut s);
+                return (s, 6);
+            }
+            let mut s = String::from(name);
+            s.push('(');
+            let argc = items.len() - 1;
+            for (i, a) in items[1..].iter().enumerate() {
+                if i > 0 {
+                    s.push(' ');
+                }
+                s.push_str(&arg_text(a, i + 1 == argc));
+            }
+            s.push(')');
+            return (s, 7);
+        }
+        // head is not a name, e.g. an applied lambda: print the list in full
+        let mut s = String::from("(");
+        for (i, it) in items.iter().enumerate() {
+            if i > 0 {
+                s.push(' ');
+            }
+            expr(it, 0, &mut s);
+        }
+        s.push(')');
+        return (s, 7);
+    }
+    (v.to_string(), 7)
+}
+
+/// Runtime value as source. A runtime list is *data*, never a call, so it is
+/// always printed quoted: `nums = '(0 1 2).` re-reads as the same list.
+fn value_expr(v: &Val, out: &mut String) {
+    match v {
+        Val::List(_) => {
+            out.push('\'');
+            data(v, out);
+        }
+        Val::Fn(_) | Val::Builtin(_) => out.push_str("nil"),
+        other => out.push_str(&other.to_string()),
+    }
+}
+
+/// Quoted data always prints in parenthesised list form, which the reader
+/// accepts back as data (`'(a b)`, `'(fact 21)`).
+fn data(v: &Val, out: &mut String) {
+    match v {
+        Val::List(items) => {
+            out.push('(');
+            for (i, it) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                data(it, out);
+            }
+            out.push(')');
+        }
+        other => out.push_str(&other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parse::parse;
+
+    fn fmt(src: &str) -> String {
+        format_program(&parse(src).expect("parse"))
+    }
+
+    #[test]
+    fn canonical_form_is_stable() {
+        let once = fmt("fact(n)=1 when n<=1.\nfact(n) = n*fact(n-1).\n");
+        assert_eq!(once, "fact(n) = 1 when n <= 1.\nfact(n) = n * fact(n - 1).\n");
+        // idempotent
+        assert_eq!(fmt(&once), once);
+    }
+
+    #[test]
+    fn parens_are_minimal_but_preserve_meaning() {
+        assert_eq!(fmt("x = (1 + 2) * 3.\n"), "x = (1 + 2) * 3.\n");
+        assert_eq!(fmt("x = 1 + 2 * 3.\n"), "x = 1 + 2 * 3.\n");
+        assert_eq!(fmt("x = 1 - (2 - 3).\n"), "x = 1 - (2 - 3).\n");
+    }
+
+    #[test]
+    fn arguments_are_parenthesised_when_they_would_swallow_the_next() {
+        // infix inside an argument list keeps its boundary
+        assert_eq!(fmt("f(a b) = a + b.\nx = f(1 + 2 3).\n"), "f(a b) = a + b.\nx = f((1 + 2) 3).\n");
+    }
+
+    #[test]
+    fn pipes_are_expanded_and_still_idempotent() {
+        let once = fmt("r = xs|filter(even?)|map(sq).\n");
+        assert_eq!(once, "r = map(sq filter(even? xs)).\n");
+        assert_eq!(fmt(&once), once);
+    }
+
+    #[test]
+    fn quote_and_lambda_round_trip() {
+        let once = fmt("r = 'fact(21).\nq = \\(x y) x + y.\n");
+        assert_eq!(once, "r = '(fact 21).\nq = \\(x y) x + y.\n");
+        assert_eq!(fmt(&once), once);
+    }
+
+    #[test]
+    fn if_expression_round_trips() {
+        let once = fmt("f(x) = if x > 0 then x else -x.\n");
+        assert_eq!(once, "f(x) = if x > 0 then x else -x.\n");
+        assert_eq!(fmt(&once), once);
+    }
+
+    #[test]
+    fn variadic_head_round_trips() {
+        let once = fmt("sum(...) = reduce(add 0 args).\n");
+        assert_eq!(once, "sum(...) = reduce(add 0 args).\n");
+        assert_eq!(fmt(&once), once);
+    }
+
+    #[test]
+    fn runtime_lists_dump_as_quoted_data() {
+        use crate::eval::{load, Vm};
+        use crate::value::Scope;
+        let mut vm = Vm::new();
+        let env = Scope::child(None);
+        let p = parse("nums = range(0 3).\nf(x) = x * 2.\n").unwrap();
+        load(&mut vm, &p, &env).unwrap();
+        let (text, skipped) = dump_image(&env);
+        assert!(skipped.is_empty());
+        assert_eq!(text, "f(x) = x * 2.\nnums = '(0 1 2).\n");
+        // the dump is a program: loading it reproduces the same image
+        let p2 = parse(&text).unwrap();
+        let mut vm2 = Vm::new();
+        let env2 = Scope::child(None);
+        load(&mut vm2, &p2, &env2).unwrap();
+        let (again, _) = dump_image(&env2);
+        assert_eq!(again, text);
+    }
+}

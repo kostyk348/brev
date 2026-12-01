@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.2.0 — 2026-12-01 (M1)
+
+Tooling that makes the image and the source interchangeable.
+
+### Language
+
+- **Lambdas without braces**: `\(x y) x + y` — a general N-ary lambda next to the `_` placeholder.
+- **Quoted data is readable**: `'…` now reads *data* (literals, symbols, operator tokens, lists), so
+  `'(a b)` and `'fact(21)` come back as lists and `eval` can run them.
+
+### Tooling
+
+- `brev fmt [--write|--check]`: canonical form — one clause per line, minimal parentheses, infix
+  restored, pipes expanded. Idempotent and re-readable; `--check` exits 3 on a non-canonical file.
+- `brev dump [--out img]`: live image back to source, bindings sorted, runtime lists printed as quoted
+  data. Loading the dump reproduces the same output; closures over local scopes are reported as
+  skipped instead of being dumped wrong.
+- `brev check --fix`: adds the missing `caps(...)` declaration after the module header, then re-checks.
+
+### Renamed
+
+The project is now **BREV** (Latin *brevis* — short, Scandinavian *brev* — letter). Crates
+`brev-core` / `brev-cli`, binary `brev`, extension `.brev`.
+
+### Tests
+
+44 unit tests, including fmt idempotency, argument parenthesisation, quote/lambda round-trips and a
+dump → parse → load → dump equality check.
+
 ## 0.1.0 — 2026-12-01 (M0)
 
 First working milestone. Not a language for production; a language whose core loop is measurable.
@@ -22,7 +51,7 @@ First working milestone. Not a language for production; a language whose core lo
 
 ### Tooling
 
-- `mova run | eval | repl | watch | check [--json] | tokens | caps`.
+- `brev run | eval | repl | watch | check [--json] | tokens | caps`.
 - `watch`: 200 ms mtime poll, re-emits the file into the same live image; a rejected reload keeps the
   previous definitions.
 - `check --json`: machine-readable diagnostics `{code,line,msg,hint}` for unbound names, arity and

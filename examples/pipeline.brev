@@ -1,4 +1,4 @@
-# mova — data flow: pipe, placeholder-free closures, persistent lists
+# brev — data flow: pipe, placeholder-free closures, persistent lists
 sq(x) = x * x.
 even?(x) = x % 2 = 0.
 nums = range(0 10).

@@ -1,0 +1,13 @@
+[package]
+name = "brev-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "BREV command line: run, eval, repl, watch, check --json, tokens"
+
+[[bin]]
+name = "brev"
+path = "src/main.rs"
+
+[dependencies]
+brev-core = { path = "../brev-core" }

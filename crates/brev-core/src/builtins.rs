@@ -41,7 +41,7 @@ impl Cap {
             _ => return None,
         })
     }
-    /// Every capability an agent could be granted, for `mova caps` / docs.
+    /// Every capability an agent could be granted, for `brev caps` / docs.
     pub fn all() -> [Cap; 4] {
         [Cap::Fs, Cap::Time, Cap::Rand, Cap::Env]
     }

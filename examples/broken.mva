@@ -1,4 +1,0 @@
-# mova — two deliberate static problems: an unknown name and an
-# undeclared effect. `mova check examples/broken.mva` reports both.
-prn("hello", totally_undefined(1)).
-prn("now", now()).

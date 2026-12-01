@@ -1,5 +1,0 @@
-# mova — effects are declared, then gated: without `caps(:fs)` this file
-# fails with E-CAP instead of silently touching the disk.
-caps(:fs).
-size(path) = len(read(path)).
-println("this file has", size("examples/caps.mva"), "characters").

@@ -1,8 +1,0 @@
-[package]
-name = "mova-core"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-description = "MOVA core: homoiconic, agent-native language (reader, values, evaluator, static checks)"
-
-[dependencies]

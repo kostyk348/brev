@@ -3,12 +3,12 @@
 version = 4
 
 [[package]]
-name = "mova-cli"
-version = "0.1.0"
+name = "brev-cli"
+version = "0.2.0"
 dependencies = [
- "mova-core",
+ "brev-core",
 ]
 
 [[package]]
-name = "mova-core"
-version = "0.1.0"
+name = "brev-core"
+version = "0.2.0"

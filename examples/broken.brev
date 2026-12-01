@@ -1,0 +1,4 @@
+# brev — two deliberate static problems: an unknown name and an
+# undeclared effect. `brev check examples/broken.brev` reports both.
+prn("hello", totally_undefined(1)).
+prn("now", now()).

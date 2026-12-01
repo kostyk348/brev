@@ -1,4 +1,4 @@
-# mova — hot reload demo. Run: mova watch examples/live.mva
+# brev — hot reload demo. Run: brev watch examples/live.brev
 # Edit `tick` and save: the next reload prints new numbers
 # without restarting the process and without losing `hits`.
 hits = range(0 5).

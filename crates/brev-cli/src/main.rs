@@ -1,4 +1,4 @@
-//! `mova` — language tooling for agents first, humans second.
+//! `brev` — language tooling for agents first, humans second.
 //!
 //! Subcommands: run, eval, repl, watch, check, tokens, caps.
 //! Exit codes: 0 ok · 1 execution/read error · 2 usage · 3 static problems found.
@@ -6,26 +6,28 @@
 use std::io::{self, BufRead, Write};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use mova_core::check;
-use mova_core::eval::load;
-use mova_core::parse::{self, count_lexemes, Item};
-use mova_core::value::{Scope, Val};
-use mova_core::{Env, Error, ErrKind, Vm};
+use brev_core::check;
+use brev_core::eval::load;
+use brev_core::parse::{self, count_lexemes, Item};
+use brev_core::value::{Scope, Val};
+use brev_core::{Env, Error, ErrKind, Vm};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn usage() {
     println!(
-        "mova {v} — clause syntax, agent-native, hot reload\n\
+        "brev {v} — clause syntax, agent-native, hot reload\n\
          \n\
          USAGE\n\
-         \x20 mova run <file.mva> [--fuel N] [--max-depth N] [--trace] [--print] [--json] [-- args...]\n\
-         \x20 mova eval \"<source>\"          source may omit the final `.`\n\
-         \x20 mova repl                     live image: clauses redefined in place\n\
-         \x20 mova watch <file.mva>         reload on save, keep the image\n\
-         \x20 mova check <file.mva> [--json] static diagnostics\n\
-         \x20 mova tokens <file...> [--json] token budget of a source\n\
-         \x20 mova caps                     list capabilities\n\
+         \x20 brev run <file.brev> [--fuel N] [--max-depth N] [--trace] [--print] [--json] [-- args...]\n\
+         \x20 brev eval \"<source>\"          source may omit the final `.`\n\
+         \x20 brev repl                     live image: clauses redefined in place\n\
+         \x20 brev watch <file.brev>         reload on save, keep the image\n\
+         \x20 brev fmt <file> [--write|--check]  canonical form (idempotent)\n\
+         \x20 brev dump <file> [--out img]   live image back to source\n\
+         \x20 brev check <file.brev> [--json] [--fix] static diagnostics\n\
+         \x20 brev tokens <file...> [--json] token budget of a source\n\
+         \x20 brev caps                     list capabilities\n\
          \n\
          SYNTAX (the only closing symbol is `.`)\n\
          \x20 fact(n) = 1 when n <= 1.\n\
@@ -43,6 +45,10 @@ struct Opts {
     trace: bool,
     print: bool,
     json: bool,
+    write: bool,
+    check_only: bool,
+    fix: bool,
+    out: Option<String>,
     positional: Vec<String>,
     passthrough: Vec<String>,
 }
@@ -54,6 +60,10 @@ fn parse_opts(args: &[String]) -> Opts {
         trace: false,
         print: false,
         json: false,
+        write: false,
+        check_only: false,
+        fix: false,
+        out: None,
         positional: Vec::new(),
         passthrough: Vec::new(),
     };
@@ -76,9 +86,16 @@ fn parse_opts(args: &[String]) -> Opts {
                     i += 1;
                 }
             }
+            "--out" => {
+                o.out = args.get(i + 1).cloned();
+                i += 1;
+            }
             "--trace" => o.trace = true,
             "--print" => o.print = true,
             "--json" => o.json = true,
+            "--write" => o.write = true,
+            "--check" => o.check_only = true,
+            "--fix" => o.fix = true,
             other => o.positional.push(other.to_string()),
         }
         i += 1;
@@ -111,7 +128,7 @@ fn fail(err: &Error, json: bool) -> i32 {
 fn read_file(path: &str) -> Result<String, Error> {
     std::fs::read_to_string(path).map_err(|e| {
         Error::new(ErrKind::Io, format!("cannot read {:?}: {}", path, e))
-            .hint("pass a path to a .mva file")
+            .hint("pass a path to a .brev file")
     })
 }
 
@@ -120,7 +137,7 @@ fn cmd_run(args: &[String]) -> i32 {
     let path = match o.positional.first() {
         Some(p) => p.clone(),
         None => {
-            eprintln!("run: missing <file.mva>");
+            eprintln!("run: missing <file.brev>");
             return 2;
         }
     };
@@ -130,7 +147,7 @@ fn cmd_run(args: &[String]) -> i32 {
     };
     let mut vm = make_vm(&o);
     let env: Env = Scope::child(None);
-    match mova_core::run_source(&mut vm, &src, &env) {
+    match brev_core::run_source(&mut vm, &src, &env) {
         Ok(v) => {
             if o.print {
                 println!("{}", v);
@@ -153,7 +170,7 @@ fn cmd_eval(args: &[String]) -> i32 {
     }
     let mut vm = make_vm(&o);
     let env: Env = Scope::child(None);
-    match mova_core::run_source(&mut vm, &src, &env) {
+    match brev_core::run_source(&mut vm, &src, &env) {
         Ok(v) => {
             if !matches!(v, Val::Nil) {
                 println!("{}", v);
@@ -226,12 +243,12 @@ fn cmd_repl(args: &[String]) -> i32 {
     let mut vm = make_vm(&o);
     let env: Env = Scope::child(None);
     println!(
-        "mova {} — live image. Clauses end with `.`; a blank line submits a multi-clause paste.",
+        "brev {} — live image. Clauses end with `.`; a blank line submits a multi-clause paste.",
         VERSION
     );
     let mut buf = String::new();
     loop {
-        let prompt = if buf.trim().is_empty() { "mova> " } else { "  ...> " };
+        let prompt = if buf.trim().is_empty() { "brev> " } else { "  ...> " };
         print!("{}", prompt);
         let _ = io::stdout().flush();
         let mut line = String::new();
@@ -267,7 +284,7 @@ fn cmd_repl(args: &[String]) -> i32 {
             }
             // submit whatever is buffered
             let fuel = vm.fuel;
-            match mova_core::run_source(&mut vm, &buf, &env) {
+            match brev_core::run_source(&mut vm, &buf, &env) {
                 Ok(v) => {
                     if !matches!(v, Val::Nil) {
                         println!("{}", v);
@@ -289,7 +306,7 @@ fn cmd_repl(args: &[String]) -> i32 {
             continue;
         }
         let fuel = vm.fuel;
-        match mova_core::run_source(&mut vm, &buf, &env) {
+        match brev_core::run_source(&mut vm, &buf, &env) {
             Ok(v) => {
                 if !matches!(v, Val::Nil) {
                     println!("{}", v);
@@ -327,7 +344,7 @@ fn cmd_watch(args: &[String]) -> i32 {
     let path = match o.positional.first() {
         Some(p) => p.clone(),
         None => {
-            eprintln!("watch: missing <file.mva>");
+            eprintln!("watch: missing <file.brev>");
             return 2;
         }
     };
@@ -399,12 +416,89 @@ fn cmd_watch(args: &[String]) -> i32 {
     }
 }
 
+fn cmd_fmt(args: &[String]) -> i32 {
+    let o = parse_opts(args);
+    let path = match o.positional.first() {
+        Some(p) => p.clone(),
+        None => {
+            eprintln!("fmt: missing <file>");
+            return 2;
+        }
+    };
+    let src = match read_file(&path) {
+        Ok(s) => s,
+        Err(e) => return fail(&e, o.json),
+    };
+    let program = match parse::parse(&src) {
+        Ok(p) => p,
+        Err(e) => return fail(&e, o.json),
+    };
+    let formatted = brev_core::fmt::format_program(&program);
+    if o.check_only {
+        if formatted == src {
+            return 0;
+        }
+        eprintln!("fmt: {} is not in canonical form", path);
+        return 3;
+    }
+    if o.write {
+        if formatted != src {
+            if let Err(e) = std::fs::write(&path, &formatted) {
+                eprintln!("fmt: cannot write {:?}: {}", path, e);
+                return 1;
+            }
+            println!("fmt: rewrote {} ({} bytes)", path, formatted.len());
+        }
+        return 0;
+    }
+    print!("{}", formatted);
+    0
+}
+
+fn cmd_dump(args: &[String]) -> i32 {
+    let o = parse_opts(args);
+    let path = match o.positional.first() {
+        Some(p) => p.clone(),
+        None => {
+            eprintln!("dump: missing <file>");
+            return 2;
+        }
+    };
+    let src = match read_file(&path) {
+        Ok(s) => s,
+        Err(e) => return fail(&e, o.json),
+    };
+    let mut vm = make_vm(&o);
+    let env: Env = Scope::child(None);
+    if let Err(e) = brev_core::run_source(&mut vm, &src, &env) {
+        return fail(&e, o.json);
+    }
+    let (text, skipped) = brev_core::fmt::dump_image(&env);
+    for name in &skipped {
+        eprintln!(
+            "dump: skipped `{}` — a closure over a local scope cannot be rebuilt from text",
+            name
+        );
+    }
+    match &o.out {
+        Some(p) => {
+            if let Err(e) = std::fs::write(p, &text) {
+                eprintln!("dump: cannot write {:?}: {}", p, e);
+                return 1;
+            }
+            println!("dump: {} binding(s) written to {}", text.lines().count(), p);
+        }
+        None => print!("{}", text),
+    }
+    0
+}
+
 fn cmd_check(args: &[String]) -> i32 {
     let o = parse_opts(args);
     let path = match o.positional.first() {
         Some(p) => p.clone(),
         None => {
-            eprintln!("check: missing <file.mva>");
+            eprintln!("check: missing <file.brev>");
             return 2;
         }
     };
@@ -427,7 +521,33 @@ fn cmd_check(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let report = check::check(&program);
+    let mut report = check::check(&program);
+    if o.fix && !report.missing_caps.is_empty() {
+        let mut line = String::from("caps(");
+        for (i, c) in report.missing_caps.iter().enumerate() {
+            if i > 0 {
+                line.push(' ');
+            }
+            line.push(':');
+            line.push_str(c);
+        }
+        line.push_str(").\n");
+        let fixed = insert_after_header(&src, &line);
+        if let Err(e) = std::fs::write(&path, &fixed) {
+            eprintln!("fix: cannot write {:?}: {}", path, e);
+            return 1;
+        }
+        match parse::parse(&fixed) {
+            Ok(p2) => {
+                report = check::check(&p2);
+                println!("fix: added {}", line.trim_end());
+            }
+            Err(e) => {
+                eprintln!("fix: the file did not re-parse after the edit: {}", e);
+                return 1;
+            }
+        }
+    }
     if o.json {
         println!("{}", report.to_json(&path));
     } else {
@@ -438,6 +558,21 @@ fn cmd_check(args: &[String]) -> i32 {
     } else {
         3
     }
+}
+
+/// Insert `line` before the first non-comment, non-blank line, so a module
+/// header comment stays on top.
+fn insert_after_header(src: &str, line: &str) -> String {
+    let mut offset = 0usize;
+    for l in src.split_inclusive('\n') {
+        let t = l.trim_start();
+        if t.starts_with('#') || t.trim().is_empty() {
+            offset += l.len();
+        } else {
+            break;
+        }
+    }
+    format!("{}{}{}", &src[..offset], line, &src[offset..])
 }
 
 /// BPE-free proxy: one unit per alphanumeric run and per punctuation char.
@@ -546,6 +681,8 @@ fn real_main() -> i32 {
         "eval" => cmd_eval(&argv[1..]),
         "repl" => cmd_repl(&argv[1..]),
         "watch" => cmd_watch(&argv[1..]),
+        "fmt" => cmd_fmt(&argv[1..]),
+        "dump" => cmd_dump(&argv[1..]),
         "check" => cmd_check(&argv[1..]),
         "tokens" => cmd_tokens(&argv[1..]),
         "caps" => cmd_caps(),
@@ -554,11 +691,11 @@ fn real_main() -> i32 {
             0
         }
         "-V" | "--version" | "version" => {
-            println!("mova {}", VERSION);
+            println!("brev {}", VERSION);
             0
         }
         other => {
-            eprintln!("mova: unknown command `{}`", other);
+            eprintln!("brev: unknown command `{}`", other);
             usage();
             2
         }

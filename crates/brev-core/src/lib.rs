@@ -1,4 +1,4 @@
-//! MOVA core: a clause-syntax, agent-native language.
+//! BREV core: a clause-syntax, agent-native language.
 //!
 //! Module boundaries (see ARCHITECTURE.md):
 //! * [`parse`]    — text -> programs (lexer, arity pre-scan, parser). Knows
@@ -17,6 +17,7 @@ pub mod builtins;
 pub mod check;
 pub mod error;
 pub mod eval;
+pub mod fmt;
 pub mod parse;
 pub mod value;
 
