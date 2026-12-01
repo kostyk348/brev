@@ -20,6 +20,7 @@ pub mod error;
 pub mod eval;
 pub mod fmt;
 pub mod json;
+pub mod lsp;
 pub mod parse;
 pub mod rx;
 pub mod value;

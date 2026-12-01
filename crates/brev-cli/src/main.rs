@@ -662,6 +662,56 @@ fn cmd_tokens(args: &[String]) -> i32 {
     0
 }
 
+/// `brev lsp` — language server для редакторов: диагностика на открытии и правке.
+fn cmd_lsp() -> i32 {
+    use std::io::{Read, Write};
+    let mut server = brev_core::lsp::Server::new();
+    let mut input = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        // Заголовки: Content-Length, затем ровно столько байт тела.
+        let header_end = loop {
+            if let Some(position) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                break position;
+            }
+            match input.read(&mut chunk) {
+                Ok(0) => return 0,
+                Ok(n) => buffer.extend_from_slice(&chunk[..n]),
+                Err(_) => return 1,
+            }
+        };
+        let header = String::from_utf8_lossy(&buffer[..header_end]).to_string();
+        let length: usize = header
+            .lines()
+            .find_map(|line| line.strip_prefix("Content-Length:"))
+            .and_then(|value| value.trim().parse().ok())
+            .unwrap_or(0);
+        let body_start = header_end + 4;
+        while buffer.len() < body_start + length {
+            match input.read(&mut chunk) {
+                Ok(0) => return 0,
+                Ok(n) => buffer.extend_from_slice(&chunk[..n]),
+                Err(_) => return 1,
+            }
+        }
+        let body = String::from_utf8_lossy(&buffer[body_start..body_start + length]).to_string();
+        buffer.drain(..body_start + length);
+        let outgoing = server.handle(&body);
+        for message in outgoing {
+            let framed = brev_core::lsp::frame(&message);
+            if stdout.write_all(framed.as_bytes()).is_err() {
+                return 0;
+            }
+            let _ = stdout.flush();
+        }
+        if body.contains("\"exit\"") {
+            return 0;
+        }
+    }
+}
+
 /// `brev install` — язык становится скриптовым: `#!/usr/bin/env -S brev run`.
 fn cmd_install(args: &[String]) -> i32 {
     let mut directory = std::env::var("HOME")
@@ -773,6 +823,7 @@ fn real_main() -> i32 {
         "tokens" => cmd_tokens(&argv[1..]),
         "caps" => cmd_caps(),
         "install" => cmd_install(&argv[1..]),
+        "lsp" => cmd_lsp(),
         "-h" | "--help" | "help" => {
             usage();
             0

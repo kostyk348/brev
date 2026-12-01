@@ -7,7 +7,7 @@
 `fact(n) = 1 when n <= 1.` · `fact(n) = n * fact(n - 1).` · hot reload · эффекты под capabilities · детерминированные бюджеты
 
 [![CI](https://github.com/kostyk348/brev/actions/workflows/ci.yml/badge.svg)](https://github.com/kostyk348/brev/actions/workflows/ci.yml)
-[![tests](https://img.shields.io/badge/tests-83%20passing-22c55e)](#пруфы)
+[![tests](https://img.shields.io/badge/tests-89%20passing-22c55e)](#пруфы)
 [![Rust](https://img.shields.io/badge/rust-2021%2C%20zero%20deps-orange)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
@@ -113,11 +113,31 @@ chmod +x report.brev && ./report.brev      # запускается напрям
 | `brev check <file> [--json] [--fix] [--types]` | статика; `--fix` дописывает недостающий `caps(...)`; `--types` ловит очевидные несоответствия типов |
 | `brev tokens <file...>` | бюджет токенов: символы, строки, лексемы, прокси подслов |
 | `brev install [--dir D]` | скопировать бинарь в `~/.local/bin` (или `D`) для скриптов с shebang |
+| `brev lsp` | language server на stdio: диагностика для редакторов (см. [`editors/`](editors)) |
 | `brev caps` | список возможностей |
 
 Глобальные флаги: `--fuel N` (бюджет шагов), `--max-depth N` (бюджет рекурсии),
 `--stack-mb N` (стек интерпретатора — поднимает потолок глубины, см. [Пределы](#пределы)).
 Коды выхода: `0` ок · `1` ошибка исполнения/чтения · `2` использование · `3` найдены статические проблемы.
+
+## Интеграция с редактором (M5)
+
+`brev lsp` говорит по JSON-RPC через stdio и отдаёт ошибки разбора, статики и типов на той
+строке, где они есть. Neovim:
+
+```lua
+vim.lsp.start({ name = "brev", cmd = { "brev", "lsp" }, root_dir = vim.fn.getcwd() })
+```
+
+Битый файл даёт настоящую диагностику, чистый — пустой список:
+
+```
+a = upper(42).      → E-TYPE  `upper`: аргумент 1 имеет тип число, а требуется строка   (строка 0)
+b = "x" + 1.        → E-TYPE  `+`: требуется два числа или две строки …                 (строка 1)
+f(x) = x + 1        → E-READ  clause is not terminated: expected `.`
+```
+
+Готовые сниппеты для Neovim и VS Code: [`editors/README.md`](editors/README.md).
 
 ## Используется по-настоящему
 
@@ -162,7 +182,8 @@ rustc 1.99.0, release. CI гоняет тот же набор на `ubuntu-lates
 
 | Утверждение | Доказательство |
 |---|---|
-| 83 теста зелёные | `cargo test` → `83 passed; 0 failed` |
+| 89 тестов зелёные | `cargo test` → `89 passed; 0 failed` |
+| LSP отвечает реальной сессии | скриптовый прогон stdio: `initialize` → capabilities, `didOpen` битого файла → 2 × `E-TYPE` (строки 0 и 1), чистый файл → `[]`, завершение → `null`, exit 0 |
 | `check --types` ловит настоящие ошибки | файл с `"текст" + 5`, `upper(42)`, `len(3)`, `map(1 …)`, `"x" - 1`, `if 5 then …` → 6 × `E-TYPE` |
 | `check --types` не даёт ложных | все 15 примеров репозитория плюс `health.brev` из tools → 0 `E-TYPE` |
 | CI зелёный на двух платформах | `gh run list` → `success` и для linux-, и для windows-job |
@@ -203,8 +224,10 @@ rustc 1.99.0, release. CI гоняет тот же набор на `ubuntu-lates
 - **Типы локальные, не HM.** `check --types` сообщает только то, что видно по построению —
   литералы и сигнатуры встроенных функций; неизвестное остаётся `Any`, и проверка молчит.
   Аннотаций нет, вывода между функциями нет, типовых переменных нет.
+- **LSP отдаёт только диагностику**: нет автодополнения, переходов к определению, форматирования
+  по запросу и hover. Это настоящий сервер, но не полный набор языковых сервисов.
 - **Пока нет**: полного вывода типов (`--strict`), records, байткод-VM, экосистемы пакетов,
-  ABI для встраивания, FFI, LSP.
+  ABI для встраивания, FFI.
 - Python не заменяется целиком: нет стандартной библиотеки и экосистемы. Заменяется клей для
   файлов, текста и JSON — то, где раньше был shell-скрипт или однострочник на Python.
 
@@ -217,7 +240,7 @@ rustc 1.99.0, release. CI гоняет тот же набор на `ubuntu-lates
 - [x] **M2c** `glob`/`ls` и операции над путями под `:fs` (Bash-клей), переносимые разделители
 - [x] **M3** regex, `format`, модули `load`, `cond`, 13 повседневных примитивов, `brev install` + shebang, шаблонные макросы (не гигиенические)
 - [ ] **M4** AOT через cranelift для «замороженных» модулей, FFI к Rust, рантайм приложений
-- [ ] **M5** сетевой живой образ, LSP
+- [~] **M5** LSP с диагностикой ✅ · [ ] автодополнение и переходы, сетевой образ
 
 ## Файлы
 

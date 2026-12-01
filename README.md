@@ -7,7 +7,7 @@
 `fact(n) = 1 when n <= 1.` · `fact(n) = n * fact(n - 1).` · hot reload · capability-gated effects · deterministic budgets
 
 [![CI](https://github.com/kostyk348/brev/actions/workflows/ci.yml/badge.svg)](https://github.com/kostyk348/brev/actions/workflows/ci.yml)
-[![tests](https://img.shields.io/badge/tests-83%20passing-22c55e)](#proofs)
+[![tests](https://img.shields.io/badge/tests-89%20passing-22c55e)](#proofs)
 [![Rust](https://img.shields.io/badge/rust-2021%2C%20zero%20deps-orange)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
@@ -113,11 +113,31 @@ chmod +x report.brev && ./report.brev      # runs directly, exit codes 0/1/2/3
 | `brev check <file> [--json] [--fix] [--types]` | static diagnostics; `--fix` adds the missing `caps(...)` declaration; `--types` reports obvious type mismatches |
 | `brev tokens <file...>` | token budget: chars, lines, lexemes, approximate subwords |
 | `brev install [--dir D]` | copy the binary to `~/.local/bin` (or `D`) for shebang scripts |
+| `brev lsp` | language server on stdio: diagnostics for editors (see [`editors/`](editors)) |
 | `brev caps` | list capabilities |
 
 Global flags: `--fuel N` (step budget), `--max-depth N` (recursion budget),
 `--stack-mb N` (interpreter stack; raises the depth ceiling — see [Limits](#limits)).
 Exit codes: `0` ok · `1` runtime/read error · `2` usage · `3` static problems found.
+
+## Editor integration (M5)
+
+`brev lsp` speaks JSON-RPC over stdio and reports parse, static and type diagnostics at the
+line where they occur. Neovim:
+
+```lua
+vim.lsp.start({ name = "brev", cmd = { "brev", "lsp" }, root_dir = vim.fn.getcwd() })
+```
+
+A broken file produces real diagnostics, a clean one produces `"diagnostics":[]`:
+
+```
+a = upper(42).      → E-TYPE  `upper`: аргумент 1 имеет тип число, а требуется строка   (line 0)
+b = "x" + 1.        → E-TYPE  `+`: требуется два числа или две строки …                 (line 1)
+f(x) = x + 1        → E-READ  clause is not terminated: expected `.`
+```
+
+Config snippets for Neovim and VS Code: [`editors/README.md`](editors/README.md).
 
 ## Used for real work
 
@@ -162,7 +182,8 @@ rustc 1.99.0, release profile. CI runs the same suite on `ubuntu-latest` and `wi
 
 | Claim | Evidence |
 |---|---|
-| 83 tests, all green | `cargo test` → `83 passed; 0 failed` |
+| 89 tests, all green | `cargo test` → `89 passed; 0 failed` |
+| LSP answers a real editor session | scripted stdio run: `initialize` → capabilities, `didOpen` broken file → 2 × `E-TYPE` on lines 0 and 1, clean file → `[]`, protocol shutdown → `null`, exit 0 |
 | `check --types` catches real mistakes | a file with `"текст" + 5`, `upper(42)`, `len(3)`, `map(1 …)`, `"x" - 1`, `if 5 then …` → 6 × `E-TYPE` |
 | `check --types` has no false positives | all 15 shipped examples plus the tools `health.brev` → 0 `E-TYPE` |
 | CI green on two platforms | `gh run list` → `success` for the linux and windows jobs |
@@ -203,8 +224,10 @@ Named, measured, not hidden:
 - **Types are local, not HM.** `check --types` reports only what is visible by construction —
   literals and builtin signatures; anything unknown stays `Any` and the checker stays silent.
   No annotations, no inference across functions, no type variables.
+- **The LSP reports diagnostics only**: no completion, no go-to-definition, no formatting on
+  request, no hover. It is a real server, not a full language-service feature set.
 - **Not yet**: full type inference (`--strict`), records, a bytecode VM, a package ecosystem,
-  an embedding ABI, FFI, LSP.
+  an embedding ABI, FFI.
 - Python is not replaced wholesale: no standard library, no ecosystem. What is replaced is the
   file/text/JSON glue where a shell script or a Python one-liner used to be.
 
@@ -217,7 +240,7 @@ Named, measured, not hidden:
 - [x] **M2c** `glob`/`ls` and path operations under `:fs` (the Bash-glue set), portable separators
 - [x] **M3** regex, `format`, `load` modules, `cond`, 13 everyday primitives, `brev install` + shebang, template macros (non-hygienic)
 - [ ] **M4** AOT via cranelift for frozen modules, Rust FFI, application runtime
-- [ ] **M5** networked live image, LSP
+- [~] **M5** LSP with diagnostics ✅ · [ ] completion / go-to-definition, networked live image
 
 ## Files
 
