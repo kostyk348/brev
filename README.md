@@ -254,7 +254,7 @@ Config snippets for Neovim and VS Code: [`editors/README.md`](editors/README.md)
 
 ## Used for real work
 
-`scripts/health.brev` in the [tools](https://github.com/kostyk348/tools) repository replaces a bash
+`scripts/health.brev` in the private `tools` repository replaces a bash
 health check and runs straight from its shebang: binary artifacts, an allocator repro suite through
 `exec` under `:proc`, source-tree size — a report backed by measurements.
 
