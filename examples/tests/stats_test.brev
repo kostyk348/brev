@@ -1,0 +1,13 @@
+# stats_test.brev — tests for examples/lib/stats.brev via load().
+# Run from the repository root (load() resolves relative to the cwd):
+#   brev test examples/tests/stats_test.brev
+caps(:fs).
+load("examples/lib/stats.brev").
+
+test_got("sum of 1 2 3", sum(list(1 2 3)), 6).
+test_got("mean of 4 8", mean(list(4 8)), 6).
+test_got("mean of one element is itself", mean(list(4)), 4).
+test_got("sorted", sorted(list(3 1 2)), list(1 2 3)).
+test_got("lowest", lowest(list(5 2 9)), 2).
+test_got("highest", highest(list(5 2 9)), 9).
+test_got("spread", spread(list(2 10 5)), 8).

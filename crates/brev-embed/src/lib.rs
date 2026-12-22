@@ -135,14 +135,20 @@ mod tests {
     fn reports_a_parse_error_as_a_value() {
         let answer = call("f(x) = x + 1");
         assert!(answer.contains("\"ok\":false"), "ответ: {answer}");
-        assert!(answer.contains("clause is not terminated"), "ответ: {answer}");
+        assert!(
+            answer.contains("clause is not terminated"),
+            "ответ: {answer}"
+        );
     }
 
     #[test]
     fn reports_a_runtime_error_as_a_value() {
         let answer = call("spin(n) = spin(n + 1). spin(0).");
         assert!(answer.contains("\"ok\":false"), "ответ: {answer}");
-        assert!(answer.contains("E-DEPTH") || answer.contains("depth"), "ответ: {answer}");
+        assert!(
+            answer.contains("E-DEPTH") || answer.contains("depth"),
+            "ответ: {answer}"
+        );
     }
 
     #[test]

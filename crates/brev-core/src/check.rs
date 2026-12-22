@@ -3,11 +3,12 @@
 //! Design rule: the checker never blocks execution. It returns diagnostics and
 //! the caller (agent or human) decides. Every diagnostic names a fix.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use crate::builtins::{self, Cap};
 use crate::error::json_escape_into;
-use crate::parse::{Item, Program};
+use crate::parse::{load_target, Item, Program};
 use crate::value::Val;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,7 +86,10 @@ impl Report {
                 Some(l) => format!(":{}, ", l),
                 None => String::new(),
             };
-            out.push_str(&format!("{}{} {} — {}\n  hint: {}\n", d.code, at, file, d.msg, d.hint));
+            out.push_str(&format!(
+                "{}{} {} — {}\n  hint: {}\n",
+                d.code, at, file, d.msg, d.hint
+            ));
         }
         out.push_str(&format!(
             "{}: {} problem(s), {} definition(s)",
@@ -98,7 +102,22 @@ impl Report {
 }
 
 pub fn check(program: &Program) -> Report {
+    check_with_base(program, None)
+}
+
+/// Same as [`check`], but `load("…")` targets are also resolved against
+/// `base` (the directory of the checked file) when they are not found
+/// relative to the current directory — the same order the runtime uses.
+pub fn check_with_base(program: &Program, base: Option<&Path>) -> Report {
     let mut report = Report::default();
+
+    // Names from modules reached through top-level `load("…")` are visible to
+    // the importer (the runtime loads them before its own items), so they are
+    // collected before pass 1. Unreadable/unparsable targets are skipped: the
+    // checker never blocks execution and must not invent false positives for
+    // paths it cannot resolve the way the runtime would.
+    let mut loaded = Modules::default();
+    loaded.follow(&program.items, base);
 
     // Pass 1: module-level declarations and declared capabilities. Forward
     // references are legal, so declarations are collected before walking.
@@ -142,7 +161,10 @@ pub fn check(program: &Program) -> Report {
                                 other => report.diags.push(Diag {
                                     code: "E-TYPE",
                                     line: None,
-                                    msg: format!("`caps` expects capability keywords, got {}", other),
+                                    msg: format!(
+                                        "`caps` expects capability keywords, got {}",
+                                        other
+                                    ),
                                     hint: "caps(:fs :time).".to_string(),
                                 }),
                             }
@@ -154,11 +176,19 @@ pub fn check(program: &Program) -> Report {
         }
     }
 
-    let module_scope: HashMap<String, Ar> = report.defs.iter().cloned().collect();
+    let mut module_scope: HashMap<String, Ar> = HashMap::new();
+    // Loaded modules first, then the file's own definitions shadow them —
+    // the runtime evaluates `load(...)` before the rest of the file.
+    for (name, ar) in loaded.defs {
+        module_scope.insert(name, ar);
+    }
+    for (name, ar) in report.defs.iter().cloned() {
+        module_scope.insert(name, ar);
+    }
     let mut ck = Checker {
         scopes: vec![module_scope],
         diags: Vec::new(),
-        caps: report.caps,
+        caps: report.caps | loaded.caps,
         missing_caps: Vec::new(),
     };
     for item in &program.items {
@@ -198,6 +228,97 @@ struct Checker {
     missing_caps: Vec<&'static str>,
 }
 
+/// Modules reached through top-level `load("…")`. Cycle-safe by canonical
+/// path, depth-capped, and merging is idempotent: loading the same module
+/// twice (directly or through a cycle) merges its names once.
+#[derive(Default)]
+struct Modules {
+    defs: HashMap<String, Ar>,
+    caps: u32,
+    seen: HashSet<String>,
+}
+
+impl Modules {
+    const MAX_DEPTH: usize = 32;
+
+    fn follow(&mut self, items: &[Item], base: Option<&Path>) {
+        if self.seen.len() >= Self::MAX_DEPTH {
+            return;
+        }
+        for item in items {
+            if let Some(target) = load_target(item) {
+                self.load_module(&target, base);
+            }
+        }
+    }
+
+    fn load_module(&mut self, target: &str, base: Option<&Path>) {
+        let Some(path) = resolve_target(target, base) else {
+            return;
+        };
+        let key = std::fs::canonicalize(&path)
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| path.to_string_lossy().to_string());
+        if !self.seen.insert(key) {
+            return; // a cycle or a repeated load — merge once
+        }
+        let Ok(source) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let Ok(program) = crate::parse::parse(&source) else {
+            return;
+        };
+        for item in &program.items {
+            match item {
+                Item::Clause(c) => {
+                    let ar = if c.variadic {
+                        Ar::Variadic
+                    } else {
+                        Ar::Exact(c.params.len())
+                    };
+                    self.defs.insert(c.name.to_string(), ar);
+                }
+                Item::Record { name, fields, .. } => {
+                    self.defs.insert(name.to_string(), Ar::Exact(fields.len()));
+                }
+                Item::Macro { name, params, .. } => {
+                    self.defs.insert(name.to_string(), Ar::Exact(params.len()));
+                }
+                Item::Binding { name, .. } => {
+                    self.defs.insert(name.to_string(), Ar::Variadic);
+                }
+                Item::Expr(Val::List(items)) => {
+                    if let Some(Val::Sym(h)) = items.first() {
+                        if &**h == "caps" {
+                            for a in &items[1..] {
+                                if let Val::Key(k) = a {
+                                    if let Some(c) = Cap::from_key(k) {
+                                        self.caps |= c.bit();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Item::Expr(_) => {}
+            }
+        }
+        self.follow(&program.items, base);
+    }
+}
+
+/// Resolution order as in the runtime: absolute paths as-is, then relative to
+/// the current directory, then relative to the file holding the `load`
+/// (`base`). `None` when no candidate exists — the caller skips silently.
+fn resolve_target(target: &str, base: Option<&Path>) -> Option<PathBuf> {
+    let direct = PathBuf::from(target);
+    if direct.is_absolute() || direct.exists() {
+        return Some(direct);
+    }
+    let candidate = base?.join(target);
+    candidate.exists().then_some(candidate)
+}
+
 impl Checker {
     fn resolve(&self, name: &str) -> Option<Ar> {
         for s in self.scopes.iter().rev() {
@@ -212,7 +333,12 @@ impl Checker {
     }
 
     fn err(&mut self, code: &'static str, line: Option<u32>, msg: String, hint: String) {
-        self.diags.push(Diag { code, line, msg, hint });
+        self.diags.push(Diag {
+            code,
+            line,
+            msg,
+            hint,
+        });
     }
 
     fn walk(&mut self, form: &Val, line: Option<u32>) {
@@ -361,5 +487,92 @@ mod tests {
         let r = check(&p);
         assert!(r.is_ok(), "{:?}", r.diags);
         assert_eq!(r.defs.len(), 2);
+    }
+
+    // ------------------------------------------------------------ load()s
+
+    /// Unique scratch dir per call so tests never collide (shared /tmp).
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "brev-check-{}-{}-{}",
+            tag,
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn check_follows_load() {
+        // Pre-fix this reported E-UNBOUND for `sorted`/`sum`/`mean`/… — the
+        // false positives that made `check` useless for modules_demo.brev.
+        let dir = scratch("follow");
+        std::fs::write(
+            dir.join("stats.brev"),
+            "sum(xs) = len(xs).\nmean(xs) = sum(xs).\n",
+        )
+        .unwrap();
+        let p = parse("caps(:fs).\nload(\"stats.brev\").\nr = mean(list(1 2 3)).\n").unwrap();
+        let r = check_with_base(&p, Some(&dir));
+        assert!(r.is_ok(), "{:?}", r.diags);
+
+        // An absolute load path resolves without a base, like `check()` does.
+        let abs = format!(
+            "caps(:fs).\nload(\"{}\").\nr = sum(list(1)).\n",
+            dir.join("stats.brev").display()
+        );
+        let p = parse(&abs).unwrap();
+        assert!(check(&p).is_ok(), "{:?}", check(&p).diags);
+    }
+
+    #[test]
+    fn own_defs_shadow_loaded_ones() {
+        let dir = scratch("shadow");
+        std::fs::write(dir.join("m.brev"), "f(x) = x.\n").unwrap();
+        let p = parse("caps(:fs).\nload(\"m.brev\").\nf(x y) = x + y.\nf(1 2).\n").unwrap();
+        assert!(check_with_base(&p, Some(&dir)).is_ok());
+    }
+
+    #[test]
+    fn load_cycles_terminate() {
+        let dir = scratch("cycle");
+        std::fs::write(dir.join("a.brev"), "load(\"b.brev\").\na(x) = x.\n").unwrap();
+        std::fs::write(dir.join("b.brev"), "load(\"a.brev\").\nb(x) = a(x).\n").unwrap();
+        let p = parse("caps(:fs).\nload(\"a.brev\").\nr = b(1).\n").unwrap();
+        let r = check_with_base(&p, Some(&dir));
+        assert!(r.is_ok(), "{:?}", r.diags);
+    }
+
+    #[test]
+    fn repeated_loads_merge_once() {
+        let dir = scratch("repeat");
+        std::fs::write(dir.join("m.brev"), "f(x) = x.\n").unwrap();
+        let p = parse("caps(:fs).\nload(\"m.brev\").\nload(\"m.brev\").\nr = f(1).\n").unwrap();
+        let r = check_with_base(&p, Some(&dir));
+        assert!(r.is_ok(), "{:?}", r.diags);
+    }
+
+    #[test]
+    fn missing_load_target_is_skipped_silently() {
+        // The checker cannot know how the runtime would resolve a relative
+        // path, so an unresolvable load is never a diagnostic.
+        let dir = scratch("missing");
+        let p = parse("caps(:fs).\nload(\"definitely-not-here.brev\").\nx = 1.\n").unwrap();
+        let r = check_with_base(&p, Some(&dir));
+        assert!(r.is_ok(), "{:?}", r.diags);
+    }
+
+    #[test]
+    fn loaded_module_capabilities_are_merged() {
+        // A module may declare the caps its users rely on (`caps(:fs)` in the
+        // lib); the importing file should not get a false E-EFFECT for them.
+        let dir = scratch("caps");
+        std::fs::write(dir.join("fs.brev"), "caps(:fs).\nloader(p) = read(p).\n").unwrap();
+        let p = parse("load(\"fs.brev\").\nr = read(\"x\").\n").unwrap();
+        let r = check_with_base(&p, Some(&dir));
+        assert!(r.is_ok(), "{:?}", r.diags);
     }
 }

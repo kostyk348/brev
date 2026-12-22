@@ -10,7 +10,7 @@ use brev_core::check;
 use brev_core::eval::load;
 use brev_core::parse::{self, count_lexemes, Item};
 use brev_core::value::{Scope, Val};
-use brev_core::{Env, Error, ErrKind, Vm};
+use brev_core::{Env, ErrKind, Error, Vm};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -26,6 +26,7 @@ fn usage() {
          \x20 brev fmt <file> [--write|--check]  canonical form (idempotent)\n\
          \x20 brev dump <file> [--out img]   live image back to source\n\
          \x20 brev check <file.brev> [--json] [--fix] static diagnostics\n\
+         \x20 brev test <file.brev>... [--json] [--fuel N]  in-language test suite\n\
          \x20 brev tokens <file...> [--json] token budget of a source\n\
          \x20 brev caps                     list capabilities\n\
          \n\
@@ -34,7 +35,9 @@ fn usage() {
          \x20 fact(n) = n * fact(n - 1).\n\
          \x20 main = prn(\"6! =\", fact(6)).\n\
          \n\
-         EXIT CODES  0 ok · 1 runtime/read error · 2 usage · 3 static problems\n",
+         EXIT CODES  0 ok · 1 runtime/read error · 2 usage · 3 static problems\
+         \n\
+         \x20 brev test: 0 all green · 1 failed cases · 3 parse error\n",
         v = VERSION
     );
 }
@@ -126,7 +129,9 @@ fn make_vm(o: &Opts) -> Vm {
             eprintln!(
                 "Warning: --max-depth {} is above the stack ceiling {} for this stack size; \
                  raise it with --stack-mb (currently {} MB).",
-                d, vm.stack_ceiling, std::env::var("BREV_STACK_MB_EFFECTIVE").unwrap_or_default()
+                d,
+                vm.stack_ceiling,
+                std::env::var("BREV_STACK_MB_EFFECTIVE").unwrap_or_default()
             );
         }
         vm.max_depth = d;
@@ -268,7 +273,11 @@ fn cmd_repl(args: &[String]) -> i32 {
     );
     let mut buf = String::new();
     loop {
-        let prompt = if buf.trim().is_empty() { "brev> " } else { "  ...> " };
+        let prompt = if buf.trim().is_empty() {
+            "brev> "
+        } else {
+            "  ...> "
+        };
         print!("{}", prompt);
         let _ = io::stdout().flush();
         let mut line = String::new();
@@ -374,12 +383,7 @@ fn cmd_watch(args: &[String]) -> i32 {
     let load_file = |vm: &mut Vm, env: &Env| -> (Vec<String>, Result<Val, Error>) {
         let src = match std::fs::read_to_string(&path) {
             Ok(s) => s,
-            Err(e) => {
-                return (
-                    Vec::new(),
-                    Err(Error::new(ErrKind::Io, format!("{}", e))),
-                )
-            }
+            Err(e) => return (Vec::new(), Err(Error::new(ErrKind::Io, format!("{}", e)))),
         };
         let program = match parse::parse(&src) {
             Ok(p) => p,
@@ -391,7 +395,11 @@ fn cmd_watch(args: &[String]) -> i32 {
 
     let (mut names, first) = load_file(&mut vm, &env);
     match &first {
-        Ok(_) => println!("[start] {} — {} definition(s), image is live", path, names.len()),
+        Ok(_) => println!(
+            "[start] {} — {} definition(s), image is live",
+            path,
+            names.len()
+        ),
         Err(e) => eprintln!("[start] {}", e),
     }
     let mut stamp = mtime(&path);
@@ -411,7 +419,11 @@ fn cmd_watch(args: &[String]) -> i32 {
             Ok(_) => {
                 let changed: Vec<&String> =
                     new_names.iter().filter(|n| !names.contains(n)).collect();
-                let reloaded = if changed.is_empty() { new_names.len() } else { changed.len() };
+                let reloaded = if changed.is_empty() {
+                    new_names.len()
+                } else {
+                    changed.len()
+                };
                 println!(
                     "[reload {}] {} definition(s) re-emitted{}",
                     now_hms(),
@@ -421,7 +433,11 @@ fn cmd_watch(args: &[String]) -> i32 {
                     } else {
                         format!(
                             " ({})",
-                            changed.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
+                            changed
+                                .iter()
+                                .map(|s| s.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
                         )
                     }
                 );
@@ -596,6 +612,94 @@ fn insert_after_header(src: &str, line: &str) -> String {
         }
     }
     format!("{}{}{}", &src[..offset], line, &src[offset..])
+}
+
+/// `brev test <file.brev>... [--json] [--fuel N]` — the in-language test
+/// framework. Exit codes: 0 all green · 1 failed cases / read error ·
+/// 3 parse error. See `brev_core::test` for the semantics: fresh VM + fuel
+/// per case, isolation between cases, deterministic order.
+fn cmd_test(args: &[String]) -> i32 {
+    let o = parse_opts(args);
+    if o.positional.is_empty() {
+        eprintln!("test: missing <file.brev>...");
+        return 2;
+    }
+    let mut results: Vec<brev_core::test::CaseResult> = Vec::new();
+    let mut parse_errors = 0usize;
+    let mut io_errors = 0usize;
+    for path in &o.positional {
+        let src = match read_file(path) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = fail(&e, o.json);
+                io_errors += 1;
+                continue;
+            }
+        };
+        match brev_core::test::run_source(
+            path,
+            &src,
+            brev_core::test::RunOpts {
+                fuel: o.fuel,
+                max_depth: o.max_depth,
+            },
+        ) {
+            Ok(mut rs) => results.append(&mut rs),
+            Err(e) => {
+                parse_errors += 1;
+                if o.json {
+                    eprintln!("{{\"file\":{},\"error\":{}}}", json_str(path), e.to_json());
+                } else {
+                    eprintln!("{}: {}", path, e);
+                }
+            }
+        }
+    }
+    if o.json {
+        println!(
+            "{}",
+            brev_core::test::summary_json(&results, o.positional.len())
+        );
+    } else {
+        for r in results.iter().filter(|r| !r.ok) {
+            println!("{}", r.human_line());
+        }
+        for path in &o.positional {
+            let rs: Vec<&brev_core::test::CaseResult> =
+                results.iter().filter(|x| &x.file == path).collect();
+            if rs.is_empty() {
+                println!("{}: no test forms found", path);
+                continue;
+            }
+            let passed = rs.iter().filter(|x| x.ok).count();
+            let ms: f64 = rs.iter().map(|x| x.ms).sum();
+            println!(
+                "{}: {} passed, {} failed ({:.1} ms)",
+                path,
+                passed,
+                rs.len() - passed,
+                ms
+            );
+        }
+        let passed = results.iter().filter(|r| r.ok).count();
+        println!(
+            "total: {} passed, {} failed ({} file(s))",
+            passed,
+            results.len() - passed,
+            o.positional.len()
+        );
+    }
+    if parse_errors > 0 {
+        3
+    } else if results.iter().any(|r| !r.ok) || io_errors > 0 {
+        1
+    } else {
+        0
+    }
+}
+
+fn json_str(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 /// BPE-free proxy: one unit per alphanumeric run and per punctuation char.
@@ -884,7 +988,11 @@ fn main() {
         .windows(2)
         .find(|pair| pair[0] == "--stack-mb")
         .and_then(|pair| pair[1].parse::<usize>().ok())
-        .or_else(|| std::env::var("BREV_STACK_MB").ok().and_then(|v| v.parse().ok()))
+        .or_else(|| {
+            std::env::var("BREV_STACK_MB")
+                .ok()
+                .and_then(|v| v.parse().ok())
+        })
         .unwrap_or(32)
         .clamp(8, 1024);
     std::env::set_var("BREV_STACK_MB_EFFECTIVE", stack_mb.to_string());
@@ -910,6 +1018,7 @@ fn real_main() -> i32 {
         "fmt" => cmd_fmt(&argv[1..]),
         "dump" => cmd_dump(&argv[1..]),
         "check" => cmd_check(&argv[1..]),
+        "test" => cmd_test(&argv[1..]),
         "tokens" => cmd_tokens(&argv[1..]),
         "caps" => cmd_caps(),
         "install" => cmd_install(&argv[1..]),

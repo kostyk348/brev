@@ -44,7 +44,12 @@ pub struct Error {
 
 impl Error {
     pub fn new(kind: ErrKind, msg: impl Into<String>) -> Self {
-        Error { kind, msg: msg.into(), line: None, hint: None }
+        Error {
+            kind,
+            msg: msg.into(),
+            line: None,
+            hint: None,
+        }
     }
     pub fn at(mut self, line: u32) -> Self {
         self.line = Some(line);

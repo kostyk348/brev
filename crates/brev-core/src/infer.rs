@@ -100,10 +100,7 @@ impl Infer {
         match self.resolve(ty) {
             Ty::Var(id) => {
                 if self.generic.values().any(|vars| vars.contains(&id)) {
-                    mapping
-                        .entry(id)
-                        .or_insert_with(|| self.fresh())
-                        .clone()
+                    mapping.entry(id).or_insert_with(|| self.fresh()).clone()
                 } else {
                     Ty::Var(id)
                 }
@@ -200,7 +197,10 @@ impl Infer {
                 let args = &items[1..];
                 match name {
                     "+" => {
-                        let left = args.first().map(|a| self.infer(a, scope)).unwrap_or(Ty::Any);
+                        let left = args
+                            .first()
+                            .map(|a| self.infer(a, scope))
+                            .unwrap_or(Ty::Any);
                         let right = args.get(1).map(|a| self.infer(a, scope)).unwrap_or(Ty::Any);
                         let left = self.resolve(&left);
                         let right = self.resolve(&right);
@@ -225,13 +225,19 @@ impl Infer {
                         Ty::Int
                     }
                     "<" | "<=" | ">" | ">=" => {
-                        let left = args.first().map(|a| self.infer(a, scope)).unwrap_or(Ty::Any);
+                        let left = args
+                            .first()
+                            .map(|a| self.infer(a, scope))
+                            .unwrap_or(Ty::Any);
                         let right = args.get(1).map(|a| self.infer(a, scope)).unwrap_or(Ty::Any);
                         self.unify_or_report(&format!("сравнение `{}`", name), &left, &right);
                         Ty::Bool
                     }
                     "=" => {
-                        let left = args.first().map(|a| self.infer(a, scope)).unwrap_or(Ty::Any);
+                        let left = args
+                            .first()
+                            .map(|a| self.infer(a, scope))
+                            .unwrap_or(Ty::Any);
                         let right = args.get(1).map(|a| self.infer(a, scope)).unwrap_or(Ty::Any);
                         self.unify_or_report("сравнение `=`", &left, &right);
                         Ty::Bool
@@ -289,7 +295,10 @@ impl Infer {
                                 _ => false,
                             };
                             if !ok {
-                                self.fail("`len`", format!("{} не имеет длины", self.resolve(&ty).name()));
+                                self.fail(
+                                    "`len`",
+                                    format!("{} не имеет длины", self.resolve(&ty).name()),
+                                );
                             }
                         }
                         Ty::Int
@@ -394,9 +403,10 @@ pub fn typecheck(program: &Program) -> Vec<Diag> {
     // 0) объявления записей
     for item in &program.items {
         if let Item::Record { name, fields, .. } = item {
-            infer
-                .records
-                .insert(name.to_string(), fields.iter().map(|f| f.to_string()).collect());
+            infer.records.insert(
+                name.to_string(),
+                fields.iter().map(|f| f.to_string()).collect(),
+            );
         }
     }
 
@@ -485,7 +495,11 @@ mod tests {
         // параметр зафиксирован числом в теле, а вызов передаёт строку
         let found = messages("f(x) = x + 1.\nf(\"a\").");
         assert!(!found.is_empty(), "ожидалась ошибка, получили {:?}", found);
-        assert!(found[0].contains("число против строка"), "сообщение: {:?}", found);
+        assert!(
+            found[0].contains("число против строка"),
+            "сообщение: {:?}",
+            found
+        );
     }
 
     #[test]
@@ -504,7 +518,11 @@ mod tests {
     fn polymorphic_functions_are_instantiated_per_call() {
         // id(x) = x работает и с числом, и со строкой — это let-полиморфизм
         let found = messages("id(x) = x.\na = id(1).\nb = id(\"s\").");
-        assert!(found.is_empty(), "ложные на полиморфной функции: {:?}", found);
+        assert!(
+            found.is_empty(),
+            "ложные на полиморфной функции: {:?}",
+            found
+        );
     }
 
     #[test]

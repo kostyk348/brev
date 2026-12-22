@@ -20,7 +20,12 @@ pub fn format_program(p: &Program) -> String {
                 let names: Vec<String> = fields.iter().map(|f| f.to_string()).collect();
                 out.push_str(&format!("record {}({}).\n", name, names.join(" ")));
             }
-            Item::Macro { name, params, template, .. } => {
+            Item::Macro {
+                name,
+                params,
+                template,
+                ..
+            } => {
                 let params: Vec<String> = params.iter().map(|p| p.to_string()).collect();
                 out.push_str(&format!("macro {}({}) = ", name, params.join(" ")));
                 render_quasi(template, &mut out);
@@ -126,6 +131,31 @@ fn op_prec(op: &str) -> Option<u8> {
     })
 }
 
+/// Heads whose two-argument form is idiomatic as a pipe: `xs|filter(p)` is
+/// the project's style (all examples, README), so the canonical form keeps
+/// it instead of expanding to `filter(p xs)`. Single-argument calls and
+/// non-pipe heads (constructors, `get`, `format`, user functions) always
+/// print in prefix form.
+fn pipe_head(name: &str) -> bool {
+    matches!(name, "map" | "filter" | "reduce" | "join" | "split")
+}
+
+/// The last argument of a piped call is the *subject* — a bare name or
+/// another piped call (a chain like `xs|filter(p)|map(f)` is subject-shaped
+/// all the way down). Anything else (literals, `if`, infix, constructors)
+/// prints in prefix form.
+fn subject_shaped(v: &Val) -> bool {
+    match v {
+        Val::Sym(_) => true,
+        Val::List(items) => {
+            items.len() >= 3
+                && matches!(&items[0], Val::Sym(h) if pipe_head(&**h))
+                && subject_shaped(items.last().unwrap())
+        }
+        _ => false,
+    }
+}
+
 fn expr(v: &Val, min: u8, out: &mut String) {
     let (s, prec) = render(v);
     if prec < min {
@@ -179,6 +209,39 @@ fn render_quasi(template: &Val, out: &mut String) {
     }
     out.push('`');
     out.push_str(&text(template));
+}
+
+/// Print a subject (the piped value) without wrapping parentheses: a bare
+/// name, or a chain of pipe heads which parses left-associatively
+/// (`xs|filter(p)|map(f)`). Only subject-shaped values reach this, so no
+/// infix can appear here.
+fn render_subject(v: &Val, out: &mut String) {
+    match v {
+        Val::Sym(s) => out.push_str(s),
+        Val::List(items)
+            if items.len() >= 3
+                && matches!(&items[0], Val::Sym(h) if pipe_head(&**h))
+                && subject_shaped(items.last().unwrap()) =>
+        {
+            let name = match &items[0] {
+                Val::Sym(h) => &**h,
+                _ => unreachable!(),
+            };
+            render_subject(items.last().unwrap(), out);
+            out.push('|');
+            out.push_str(name);
+            out.push('(');
+            for (i, a) in items[1..items.len() - 1].iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                out.push_str(&arg_text(a, false));
+            }
+            out.push(')');
+        }
+        // subject_shaped guarantees the two arms above; kept total for safety
+        other => expr(other, 0, out),
+    }
 }
 
 fn render(v: &Val) -> (String, u8) {
@@ -253,6 +316,27 @@ fn render(v: &Val) -> (String, u8) {
                 }
                 expr(&items[1], 7, &mut s);
                 return (s, 6);
+            }
+            // Canonical keeps the pipe idiom: `xs|filter(even?)|map(sq)`
+            // instead of `map(sq filter(even? xs))`. The piped value parses
+            // back to the same call (the pipe appends the subject as the
+            // last argument), so this is a pure printing choice.
+            if items.len() >= 3 && pipe_head(name) && subject_shaped(items.last().unwrap()) {
+                let mut s = String::new();
+                render_subject(&items[items.len() - 1], &mut s);
+                s.push('|');
+                s.push_str(name);
+                s.push('(');
+                for (i, a) in items[1..items.len() - 1].iter().enumerate() {
+                    if i > 0 {
+                        s.push(' ');
+                    }
+                    // These are no longer the final argument, so an infix
+                    // one keeps its boundary like any non-final argument.
+                    s.push_str(&arg_text(a, false));
+                }
+                s.push(')');
+                return (s, 1);
             }
             let mut s = String::from(name);
             s.push('(');
@@ -335,7 +419,10 @@ mod tests {
     #[test]
     fn canonical_form_is_stable() {
         let once = fmt("fact(n)=1 when n<=1.\nfact(n) = n*fact(n-1).\n");
-        assert_eq!(once, "fact(n) = 1 when n <= 1.\nfact(n) = n * fact(n - 1).\n");
+        assert_eq!(
+            once,
+            "fact(n) = 1 when n <= 1.\nfact(n) = n * fact(n - 1).\n"
+        );
         // idempotent
         assert_eq!(fmt(&once), once);
     }
@@ -350,13 +437,48 @@ mod tests {
     #[test]
     fn arguments_are_parenthesised_when_they_would_swallow_the_next() {
         // infix inside an argument list keeps its boundary
-        assert_eq!(fmt("f(a b) = a + b.\nx = f(1 + 2 3).\n"), "f(a b) = a + b.\nx = f((1 + 2) 3).\n");
+        assert_eq!(
+            fmt("f(a b) = a + b.\nx = f(1 + 2 3).\n"),
+            "f(a b) = a + b.\nx = f((1 + 2) 3).\n"
+        );
     }
 
     #[test]
-    fn pipes_are_expanded_and_still_idempotent() {
+    fn pipes_are_canonical_and_idempotent() {
+        // W1: `fmt --check` must accept the pipe style the project writes
+        // in, so the canonical form keeps it. The expanded form maps to the
+        // same canonical text, because both parse to the same AST.
         let once = fmt("r = xs|filter(even?)|map(sq).\n");
-        assert_eq!(once, "r = map(sq filter(even? xs)).\n");
+        assert_eq!(once, "r = xs|filter(even?)|map(sq).\n");
+        assert_eq!(fmt("r = map(sq filter(even? xs)).\n"), once);
+        assert_eq!(fmt(&once), once);
+        // chains render without nesting parentheses
+        assert_eq!(
+            fmt("r = reduce(add 0 map(sq filter(even? nums))).\n"),
+            "r = nums|filter(even?)|map(sq)|reduce(add 0).\n"
+        );
+    }
+
+    #[test]
+    fn non_pipe_heads_stay_prefix() {
+        assert_eq!(fmt("r = len(xs).\n"), "r = len(xs).\n");
+        assert_eq!(fmt("r = get(\"a\" d).\n"), "r = get(\"a\" d).\n");
+        assert_eq!(
+            fmt("r = join(\", \" list(1 2)).\n"),
+            "r = join(\", \" list(1 2)).\n"
+        );
+        assert_eq!(fmt("p = Point(3 4).\n"), "p = Point(3 4).\n");
+        // a literal or constructed last argument is not a subject
+        assert_eq!(fmt("r = map(f list(1 2)).\n"), "r = map(f list(1 2)).\n");
+        assert_eq!(fmt("r = map(f 1).\n"), "r = map(f 1).\n");
+    }
+
+    #[test]
+    fn pipe_in_infix_operand_keeps_its_boundary() {
+        // `|` binds looser than `/`, so the operand gets parentheses; the
+        // result re-parses and re-prints identically.
+        let once = fmt("m = reduce(add 0 xs) / len(xs).\n");
+        assert_eq!(once, "m = (xs|reduce(add 0)) / len(xs).\n");
         assert_eq!(fmt(&once), once);
     }
 
@@ -377,7 +499,7 @@ mod tests {
     #[test]
     fn variadic_head_round_trips() {
         let once = fmt("sum(...) = reduce(add 0 args).\n");
-        assert_eq!(once, "sum(...) = reduce(add 0 args).\n");
+        assert_eq!(once, "sum(...) = args|reduce(add 0).\n");
         assert_eq!(fmt(&once), once);
     }
 

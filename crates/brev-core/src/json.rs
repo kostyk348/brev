@@ -254,7 +254,9 @@ impl P {
     fn hex4(&mut self) -> Result<u32, Error> {
         let mut v = 0u32;
         for _ in 0..4 {
-            let c = self.bump().ok_or_else(|| self.err("truncated \\u escape"))?;
+            let c = self
+                .bump()
+                .ok_or_else(|| self.err("truncated \\u escape"))?;
             let d = c.to_digit(16).ok_or_else(|| self.err("bad hex digit"))?;
             v = v * 16 + d;
         }

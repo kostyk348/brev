@@ -9,6 +9,7 @@
 //! * [`eval`]     — clause dispatch, fuel, recursion depth, capabilities, hot reload.
 //! * [`check`]    — static diagnostics over programs: unbound names, arity,
 //!   undeclared effects.
+//! * [`test`]     — `brev test`: the in-language test framework (W1-test).
 //!
 //! M0 is a tree-walking interpreter on purpose: hot reload needs a live image,
 //! and a live image is exactly what an AOT binary cannot give you.
@@ -16,7 +17,6 @@
 pub mod builtins;
 pub mod bytecode;
 pub mod check;
-pub mod types;
 pub mod error;
 pub mod eval;
 pub mod fmt;
@@ -26,6 +26,8 @@ pub mod lsp;
 pub mod parse;
 pub mod rx;
 pub mod serve;
+pub mod test;
+pub mod types;
 pub mod value;
 
 pub use error::{ErrKind, Error};

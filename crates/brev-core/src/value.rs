@@ -19,7 +19,10 @@ pub struct Scope {
 
 impl Scope {
     pub fn child(parent: Option<Env>) -> Env {
-        Rc::new(RefCell::new(Scope { vars: HashMap::new(), parent }))
+        Rc::new(RefCell::new(Scope {
+            vars: HashMap::new(),
+            parent,
+        }))
     }
 }
 
@@ -261,8 +264,19 @@ fn is_call_head(s: &str) -> bool {
     first_ok
         && !matches!(
             s,
-            "if" | "then" | "else" | "when" | "and" | "or" | "not" | "true" | "false" | "nil"
-                | "quote" | "lambda" | "caps" | "dbg"
+            "if" | "then"
+                | "else"
+                | "when"
+                | "and"
+                | "or"
+                | "not"
+                | "true"
+                | "false"
+                | "nil"
+                | "quote"
+                | "lambda"
+                | "caps"
+                | "dbg"
         )
 }
 

@@ -16,7 +16,7 @@ import subprocess
 import sys
 import time
 
-BREV = "target/release/brev"
+BREV = os.environ.get("BREV_BIN", "target/release/brev")
 
 CASES = {
     "fib(22) рекурсия": "fib(n) = n when n < 2. fib(n) = fib(n - 1) + fib(n - 2). fib(22).",

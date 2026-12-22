@@ -7,12 +7,27 @@
 //! * `fuel` counts evaluation steps, not wall-clock, so an error is reproducible
 //!   on any machine.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::builtins::{self, Cap, BUILTINS};
 use crate::error::{ErrKind, Error};
 use crate::parse::{Item, Program};
 use crate::value::{self, Closure, Env, FnClause, Val};
+
+/// Монофонический inline-кеш одного места вызова (docs/PERF.md §3): резолв
+/// имени запоминается вместе с эпохой загрузки. Перезапись имени в образе
+/// (`load`, hot reload) поднимает эпоху — все кеши пере-резолвятся при первом
+/// же вызове, поэтому старая клауза не может «застрять» в кеше.
+pub struct CallIC {
+    pub epoch: u64,
+    pub target: Option<Val>,
+}
+
+/// Потолок числа мест вызовов: после него места остаются динамическими,
+/// чтобы долгоживущий образ не растить `call_ics` бесконечно.
+pub(crate) const IC_CAP: usize = 1 << 20;
 
 pub struct Vm {
     /// 0 = unlimited (debug only); otherwise a hard step budget.
@@ -36,6 +51,10 @@ pub struct Vm {
     pub macros: Vec<(String, Vec<String>, Val)>,
     /// Объявленные записи: имя → поля (в порядке объявления).
     pub records: Vec<(String, Vec<String>)>,
+    /// Inline-кеши мест вызовов, индекс = номер места (PERF §3).
+    pub call_ics: Vec<CallIC>,
+    /// Эпоха загрузки: инвалидирует inline-кеши при любой перезаписи образа.
+    pub def_epoch: u64,
 }
 
 impl Default for Vm {
@@ -60,6 +79,9 @@ impl Vm {
             loaded: Vec::new(),
             macros: Vec::new(),
             records: Vec::new(),
+            call_ics: Vec::new(),
+            // Эпоха начинается с 1: незаполненный кеш (epoch 0) всегда промах.
+            def_epoch: 1,
             rng: 0x2545_F491_4F6C_DD1D,
         }
     }
@@ -94,6 +116,40 @@ impl Vm {
     }
 }
 
+/// Выделить номер места вызова для inline-кеша (PERF §3). После `IC_CAP`
+/// места остаются динамическими (`NO_SITE`) — корректность не зависит от лимита.
+pub(crate) fn alloc_call_site(vm: &mut Vm) -> u32 {
+    if vm.call_ics.len() >= IC_CAP {
+        return crate::bytecode::NO_SITE;
+    }
+    vm.call_ics.push(CallIC {
+        epoch: 0,
+        target: None,
+    });
+    (vm.call_ics.len() - 1) as u32
+}
+
+thread_local! {
+    /// HashMap поверх линейного скана `builtins::index_of` (PERF §3): таблица
+    /// ~80 примитивов сканировалась строковыми сравнениями на каждый вызов.
+    /// Заполняется лениво, один раз на имя за жизнь потока.
+    static BUILTIN_IDS: RefCell<HashMap<String, usize>> = RefCell::new(HashMap::new());
+}
+
+/// Индекс встроенной функции по имени с кешем (замена линейного скана).
+pub(crate) fn builtin_index(name: &str) -> Option<usize> {
+    BUILTIN_IDS.with(|map| {
+        if let Some(index) = map.borrow().get(name) {
+            return Some(*index);
+        }
+        let found = builtins::index_of(name);
+        if let Some(index) = found {
+            map.borrow_mut().insert(name.to_string(), index);
+        }
+        found
+    })
+}
+
 fn arity_err(who: &str, want: usize, got: usize) -> Error {
     Error::new(
         ErrKind::Arity,
@@ -105,7 +161,13 @@ fn arity_err(who: &str, want: usize, got: usize) -> Error {
 fn type_err(who: &str, want: &str, got: &Val) -> Error {
     Error::new(
         ErrKind::Type,
-        format!("`{}` expects {}, got {} ({})", who, want, got.type_name(), got),
+        format!(
+            "`{}` expects {}, got {} ({})",
+            who,
+            want,
+            got.type_name(),
+            got
+        ),
     )
 }
 
@@ -118,6 +180,9 @@ fn type_err(who: &str, want: &str, got: &Val) -> Error {
 ///    semantics). Re-loading the same program into the same image is exactly
 ///    what hot reload does.
 pub fn load(vm: &mut Vm, program: &Program, env: &Env) -> Result<Val, Error> {
+    // Любая перезапись образа инвалидирует все inline-кеши вызовов: прежний
+    // резолв мог указывать на старую клаузу (hot reload, docs/PERF.md §3).
+    vm.def_epoch += 1;
     let mut groups: Vec<(Rc<str>, Vec<FnClause>)> = Vec::new();
     for item in &program.items {
         if let Item::Clause(c) = item {
@@ -128,7 +193,7 @@ pub fn load(vm: &mut Vm, program: &Program, env: &Env) -> Result<Val, Error> {
                 let names: Vec<String> = c.params.iter().map(|p| p.to_string()).collect();
                 let macros: Vec<String> =
                     vm.macros.iter().map(|(name, _, _)| name.clone()).collect();
-                crate::bytecode::compile(&c.body, &names, &macros)
+                crate::bytecode::compile(&c.body, &names, &macros, vm)
                     .ok()
                     .map(std::rc::Rc::new)
             };
@@ -149,7 +214,11 @@ pub fn load(vm: &mut Vm, program: &Program, env: &Env) -> Result<Val, Error> {
         value::define_rc(
             env,
             name.clone(),
-            Val::Fn(Rc::new(Closure { name, clauses, env: env.clone() })),
+            Val::Fn(Rc::new(Closure {
+                name,
+                clauses,
+                env: env.clone(),
+            })),
         );
     }
 
@@ -159,21 +228,30 @@ pub fn load(vm: &mut Vm, program: &Program, env: &Env) -> Result<Val, Error> {
             Item::Binding { name, body, .. } => {
                 let v = eval(vm, body, env)?;
                 value::define_rc(env, name.clone(), v.clone());
+                // Привязка могла перекрыть имя, закешированное местом вызова.
+                vm.def_epoch += 1;
                 last = v;
             }
             Item::Expr(e) => last = eval(vm, e, env)?,
-            Item::Macro { name, params, template, .. } => {
+            Item::Macro {
+                name,
+                params,
+                template,
+                ..
+            } => {
                 let params: Vec<String> = params.iter().map(|p| p.to_string()).collect();
                 let name = name.to_string();
                 // Переопределение заменяет прежний макрос — как и у функций.
                 vm.macros.retain(|(existing, _, _)| existing != &name);
                 vm.macros.push((name, params, template.clone()));
+                vm.def_epoch += 1;
             }
             Item::Record { name, fields, .. } => {
                 let fields: Vec<String> = fields.iter().map(|f| f.to_string()).collect();
                 let name = name.to_string();
                 vm.records.retain(|(existing, _)| existing != &name);
                 vm.records.push((name, fields));
+                vm.def_epoch += 1;
             }
             Item::Clause(_) => {}
         }
@@ -188,10 +266,12 @@ pub fn eval(vm: &mut Vm, form: &Val, env: &Env) -> Result<Val, Error> {
             Some(v) => Ok(v),
             // Primitives live in the table, not in the image: a binding with the
             // same name still shadows them, because the environment wins.
-            None => match builtins::index_of(s) {
+            None => match builtin_index(s) {
                 Some(i) => Ok(Val::Builtin(i)),
-                None => Err(Error::new(ErrKind::Unbound, format!("unbound name `{}`", s))
-                    .hint(format!("define it first: {} = ... .", s))),
+                None => Err(
+                    Error::new(ErrKind::Unbound, format!("unbound name `{}`", s))
+                        .hint(format!("define it first: {} = ... .", s)),
+                ),
             },
         },
         Val::List(items) => {
@@ -210,7 +290,12 @@ pub fn eval(vm: &mut Vm, form: &Val, env: &Env) -> Result<Val, Error> {
                     if forms.len() != params.len() {
                         return Err(Error::new(
                             ErrKind::Arity,
-                            format!("macro `{}` expects {} form(s), got {}", name, params.len(), forms.len()),
+                            format!(
+                                "macro `{}` expects {} form(s), got {}",
+                                name,
+                                params.len(),
+                                forms.len()
+                            ),
                         )
                         .hint("a macro takes exactly as many forms as it declares parameters"));
                     }
@@ -334,7 +419,7 @@ fn if_form(vm: &mut Vm, args: &[Val], env: &Env) -> Result<Val, Error> {
     }
 }
 
-fn lambda_form(vm: &Vm, args: &[Val], env: &Env) -> Result<Val, Error> {
+fn lambda_form(vm: &mut Vm, args: &[Val], env: &Env) -> Result<Val, Error> {
     if args.len() != 2 {
         return Err(arity_err("lambda", 2, args.len()));
     }
@@ -365,7 +450,7 @@ fn lambda_form(vm: &Vm, args: &[Val], env: &Env) -> Result<Val, Error> {
             } else {
                 let macros: Vec<String> =
                     vm.macros.iter().map(|(name, _, _)| name.clone()).collect();
-                crate::bytecode::compile(&args[1], &names, &macros)
+                crate::bytecode::compile(&args[1], &names, &macros, vm)
                     .ok()
                     .map(std::rc::Rc::new)
             },
@@ -493,54 +578,68 @@ pub fn expand(template: &Val, bindings: &[(String, Val)]) -> Result<Val, Error> 
     }
 }
 
+/// Клауза «быстрой формы»: одна, без охраны, не variadic, арность совпала,
+/// тело уже в байткоде. Параметры VM берёт из среза `args` (Instr::Local),
+/// глобали — по цепочке окружения замыкания, поэтому Scope::child +
+/// bind_params на каждый вызов не нужны.
+fn fast_clause(c: &Closure, argc: usize) -> Option<&FnClause> {
+    if c.clauses.len() != 1 {
+        return None;
+    }
+    let cl = &c.clauses[0];
+    let fast = cl.guard.is_none() && !cl.variadic && cl.params.len() == argc && cl.code.is_some();
+    fast.then_some(cl)
+}
+
+/// Исполнить клаузу быстрой формы — общий код `apply` и HOF-моста map/filter/
+/// reduce (PERF §6.1). Откат на полное дерево при Unbound/Runtime (макрос или
+/// имя, появившееся позже) — как в общем пути ниже.
+fn call_fast(vm: &mut Vm, c: &Rc<Closure>, cl: &FnClause, args: &[Val]) -> Result<Val, Error> {
+    let code = cl.code.as_ref().unwrap();
+    if vm.depth >= vm.max_depth.min(vm.stack_ceiling) {
+        let ceiling = vm.max_depth.min(vm.stack_ceiling);
+        let why = if vm.max_depth > vm.stack_ceiling {
+            format!(
+                "stack ceiling {} (raise it with `--stack-mb`)",
+                vm.stack_ceiling
+            )
+        } else {
+            format!("--max-depth {}", vm.max_depth)
+        };
+        return Err(Error::new(
+            ErrKind::Depth,
+            format!("recursion depth {} exceeded ({})", ceiling, why),
+        )
+        .hint("rewrite with an accumulator, or raise `--max-depth` / `--stack-mb`"));
+    }
+    vm.depth += 1;
+    if vm.trace {
+        eprintln!(
+            "{}{}/{}",
+            "  ".repeat(vm.depth as usize),
+            c.name,
+            args.len()
+        );
+    }
+    let r = crate::bytecode::run(vm, code, args, &c.env);
+    vm.depth -= 1;
+    match r {
+        Err(error) if matches!(error.kind, ErrKind::Unbound | ErrKind::Runtime) => {
+            let call_env = value::Scope::child(Some(c.env.clone()));
+            bind_params(&call_env, cl, args);
+            eval(vm, &cl.body, &call_env)
+        }
+        other => other,
+    }
+}
+
 pub fn apply(vm: &mut Vm, f: Val, args: Vec<Val>, env: &Env) -> Result<Val, Error> {
     match f {
         Val::Fn(c) => {
             // Быстрый путь вызова: ровно одна клауза, без охраны, не variadic,
-            // арность совпала, тело уже в байткоде. Параметры VM берёт из среза
-            // `args` (Instr::Local), глобали — по цепочке окружения замыкания,
-            // поэтому Scope::child + bind_params на каждый вызов не нужны.
-            let fast = if c.clauses.len() == 1 {
-                let cl = &c.clauses[0];
-                cl.guard.is_none()
-                    && !cl.variadic
-                    && cl.params.len() == args.len()
-                    && cl.code.is_some()
-            } else {
-                false
-            };
-            if fast {
-                let cl = &c.clauses[0];
-                let code = cl.code.as_ref().unwrap();
-                if vm.depth >= vm.max_depth.min(vm.stack_ceiling) {
-                    let ceiling = vm.max_depth.min(vm.stack_ceiling);
-                    let why = if vm.max_depth > vm.stack_ceiling {
-                        format!("stack ceiling {} (raise it with `--stack-mb`)", vm.stack_ceiling)
-                    } else {
-                        format!("--max-depth {}", vm.max_depth)
-                    };
-                    return Err(Error::new(
-                        ErrKind::Depth,
-                        format!("recursion depth {} exceeded ({})", ceiling, why),
-                    )
-                    .hint("rewrite with an accumulator, or raise `--max-depth` / `--stack-mb`"));
-                }
-                vm.depth += 1;
-                if vm.trace {
-                    eprintln!("{}{}/{}", "  ".repeat(vm.depth as usize), c.name, args.len());
-                }
-                let r = crate::bytecode::run(vm, code, &args, &c.env);
-                vm.depth -= 1;
-                return match r {
-                    // Безопасный откат на полное дерево (макрос или имя,
-                    // появившееся позже) — как в общем пути ниже.
-                    Err(error) if matches!(error.kind, ErrKind::Unbound | ErrKind::Runtime) => {
-                        let call_env = value::Scope::child(Some(c.env.clone()));
-                        bind_params(&call_env, cl, &args);
-                        eval(vm, &cl.body, &call_env)
-                    }
-                    other => other,
-                };
+            // арность совпала, тело уже в байткоде.
+            if let Some(cl) = fast_clause(&c, args.len()) {
+                return call_fast(vm, &c, cl, &args);
             }
             if vm.depth >= vm.max_depth.min(vm.stack_ceiling) {
                 let ceiling = vm.max_depth.min(vm.stack_ceiling);
@@ -561,7 +660,12 @@ pub fn apply(vm: &mut Vm, f: Val, args: Vec<Val>, env: &Env) -> Result<Val, Erro
             let call_env = value::Scope::child(Some(c.env.clone()));
             vm.depth += 1;
             if vm.trace {
-                eprintln!("{}{}/{}", "  ".repeat(vm.depth as usize), c.name, args.len());
+                eprintln!(
+                    "{}{}/{}",
+                    "  ".repeat(vm.depth as usize),
+                    c.name,
+                    args.len()
+                );
             }
             let mut result: Option<Result<Val, Error>> = None;
             for cl in c.clauses.iter() {
@@ -583,9 +687,7 @@ pub fn apply(vm: &mut Vm, f: Val, args: Vec<Val>, env: &Env) -> Result<Val, Erro
                 result = Some(match &cl.code {
                     Some(code) => match crate::bytecode::run(vm, code, &args, &call_env) {
                         // Макрос или имя, появившееся позже: безопасный откат на дерево.
-                        Err(error)
-                            if matches!(error.kind, ErrKind::Unbound | ErrKind::Runtime) =>
-                        {
+                        Err(error) if matches!(error.kind, ErrKind::Unbound | ErrKind::Runtime) => {
                             eval(vm, &cl.body, &call_env)
                         }
                         other => other,
@@ -599,7 +701,11 @@ pub fn apply(vm: &mut Vm, f: Val, args: Vec<Val>, env: &Env) -> Result<Val, Erro
                 Some(r) => r,
                 None => Err(Error::new(
                     ErrKind::Arity,
-                    format!("no clause of `{}` matched {} argument(s)", c.name, args.len()),
+                    format!(
+                        "no clause of `{}` matched {} argument(s)",
+                        c.name,
+                        args.len()
+                    ),
                 )
                 .hint("add a clause for this arity, or a fallback clause without a guard")),
             }
@@ -621,7 +727,7 @@ pub fn apply(vm: &mut Vm, f: Val, args: Vec<Val>, env: &Env) -> Result<Val, Erro
                     def.cap.key()
                 )));
             }
-            call_builtin(vm, def.name, args, env)
+            call_builtin(vm, def.name, &args, env)
         }
         other => Err(Error::new(
             ErrKind::Type,
@@ -677,11 +783,20 @@ fn write_out(s: &str) {
 
 /// Число из значения — общий помощник для min/max/round/slice.
 /// Сколько кадров гарантирует текущий размер стека (см. `--stack-mb`).
+///
+/// 480 кадров/МБ — это release-кадры (~2 КБ). В debug-сборке кадры
+/// интерпретатора в ~8 раз толще, а `BREV_STACK_MB_EFFECTIVE` описывает поток
+/// CLI, а не тест-поток libtest: без занижения потолка `E-DEPTH` приходит
+/// ПОСЛЕ переполнения нативного стека, и процесс умирает вместо чистой ошибки.
+/// Замер (debug, 32 МБ воркер): переполнение между 1600 и 3200 уровнями.
 fn stack_ceiling_for() -> u32 {
     let mb: u32 = std::env::var("BREV_STACK_MB_EFFECTIVE")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(32);
+    if cfg!(debug_assertions) {
+        return mb.saturating_mul(8).min(256);
+    }
     mb.saturating_mul(480)
 }
 
@@ -689,7 +804,10 @@ fn num_of(value: &Val) -> Result<f64, Error> {
     match value {
         Val::Int(number) => Ok(*number as f64),
         Val::Flt(number) => Ok(*number),
-        other => Err(Error::new(ErrKind::Type, format!("ожидалось число, получили {:?}", other))),
+        other => Err(Error::new(
+            ErrKind::Type,
+            format!("ожидалось число, получили {:?}", other),
+        )),
     }
 }
 
@@ -701,9 +819,19 @@ pub(crate) fn call_builtin_public(
     args: Vec<Val>,
     env: &Env,
 ) -> Result<Val, Error> {
-    let def = crate::builtins::BUILTINS
-        .get(index)
-        .ok_or_else(|| Error::new(ErrKind::Runtime, format!("нет встроенной функции #{}", index)))?;
+    let def = crate::builtins::BUILTINS.get(index).ok_or_else(|| {
+        Error::new(
+            ErrKind::Runtime,
+            format!("нет встроенной функции #{}", index),
+        )
+    })?;
+    // Арность — как в дереве (`apply` проверяет то же самое): без проверки
+    // `f(x) = nth(1).` падало паникой индекса вместо чистой ошибки Arity.
+    if let Some(want) = def.arity {
+        if args.len() != want as usize {
+            return Err(arity_err(def.name, want as usize, args.len()));
+        }
+    }
     // Гейт capability обязателен на пути байткода: `Instr::Builtin` шёл мимо
     // проверки в `apply`, и `f(x) = now().` исполнялся без `caps(:time)`.
     // Замер (7 пар, вперемешку): проверка не стоит ничего (~1 мс на 200k вызовов).
@@ -718,10 +846,43 @@ pub(crate) fn call_builtin_public(
         )));
     }
     let name = def.name;
-    call_builtin(vm, name, args, env)
+    call_builtin(vm, name, &args, env)
 }
 
-fn call_builtin(vm: &mut Vm, name: &str, args: Vec<Val>, env: &Env) -> Result<Val, Error> {
+/// Суперинструкции вызывают встроенную функцию ровно с двумя аргументами,
+/// собранными в стеке — без `split_off` и аллокации вектора на вызов.
+pub(crate) fn call_builtin_pair(
+    vm: &mut Vm,
+    index: usize,
+    a: Val,
+    b: Val,
+    env: &Env,
+) -> Result<Val, Error> {
+    let def = crate::builtins::BUILTINS.get(index).ok_or_else(|| {
+        Error::new(
+            ErrKind::Runtime,
+            format!("нет встроенной функции #{}", index),
+        )
+    })?;
+    if let Some(want) = def.arity {
+        if want != 2 {
+            return Err(arity_err(def.name, want as usize, 2));
+        }
+    }
+    if !vm.permits(def.cap) {
+        return Err(Error::new(
+            ErrKind::Capability,
+            format!("`{}` requires capability :{}", def.name, def.cap.key()),
+        )
+        .hint(format!(
+            "declare it at the top of the module: caps(:{}).",
+            def.cap.key()
+        )));
+    }
+    call_builtin(vm, def.name, &[a, b], env)
+}
+
+fn call_builtin(vm: &mut Vm, name: &str, args: &[Val], env: &Env) -> Result<Val, Error> {
     // Named aliases of the infix operators: `add`/`sub`/… are the same
     // functions, reachable as values (e.g. `reduce(add 0 xs)`).
     let name = match name {
@@ -742,7 +903,7 @@ fn call_builtin(vm: &mut Vm, name: &str, args: Vec<Val>, env: &Env) -> Result<Va
             // Strings concatenate: in a glue language `"a" + b` is not a typo.
             if !args.is_empty() && args.iter().all(|v| matches!(v, Val::Str(_))) {
                 let mut s = String::new();
-                for a in &args {
+                for a in args {
                     if let Val::Str(x) = a {
                         s.push_str(x);
                     }
@@ -751,7 +912,7 @@ fn call_builtin(vm: &mut Vm, name: &str, args: Vec<Val>, env: &Env) -> Result<Va
             }
             if all_ints(&args) {
                 let mut acc: i64 = 0;
-                for a in &args {
+                for a in args {
                     acc = acc
                         .checked_add(a.as_i64().unwrap_or(0))
                         .ok_or_else(|| Error::new(ErrKind::Runtime, "integer overflow in `+`"))?;
@@ -759,7 +920,7 @@ fn call_builtin(vm: &mut Vm, name: &str, args: Vec<Val>, env: &Env) -> Result<Va
                 Ok(Val::Int(acc))
             } else {
                 let mut acc = 0.0;
-                for a in &args {
+                for a in args {
                     acc += need_num("+", a)?;
                 }
                 Ok(Val::Flt(acc))
@@ -793,7 +954,7 @@ fn call_builtin(vm: &mut Vm, name: &str, args: Vec<Val>, env: &Env) -> Result<Va
         "*" => {
             if all_ints(&args) {
                 let mut acc: i64 = 1;
-                for a in &args {
+                for a in args {
                     acc = acc
                         .checked_mul(a.as_i64().unwrap_or(1))
                         .ok_or_else(|| Error::new(ErrKind::Runtime, "integer overflow in `*`"))?;
@@ -801,7 +962,7 @@ fn call_builtin(vm: &mut Vm, name: &str, args: Vec<Val>, env: &Env) -> Result<Va
                 Ok(Val::Int(acc))
             } else {
                 let mut acc = 1.0;
-                for a in &args {
+                for a in args {
                     acc *= need_num("*", a)?;
                 }
                 Ok(Val::Flt(acc))
@@ -849,7 +1010,10 @@ fn call_builtin(vm: &mut Vm, name: &str, args: Vec<Val>, env: &Env) -> Result<Va
                 }
             }
             .ok_or_else(|| {
-                Error::new(ErrKind::Type, format!("`{}` cannot compare these values", name))
+                Error::new(
+                    ErrKind::Type,
+                    format!("`{}` cannot compare these values", name),
+                )
             })?;
             let r = match name {
                 "<" => ord.is_lt(),
@@ -860,7 +1024,7 @@ fn call_builtin(vm: &mut Vm, name: &str, args: Vec<Val>, env: &Env) -> Result<Va
             Ok(Val::Bool(r))
         }
         "not" => Ok(Val::Bool(!args[0].truthy())),
-        "list" => Ok(Val::list(args)),
+        "list" => Ok(Val::list(args.to_vec())),
         "len" => match &args[0] {
             Val::List(v) => Ok(Val::Int(v.len() as i64)),
             Val::Map(m) => Ok(Val::Int(m.len() as i64)),
@@ -928,6 +1092,19 @@ fn call_builtin(vm: &mut Vm, name: &str, args: Vec<Val>, env: &Env) -> Result<Va
             let f = args[0].clone();
             let items = need_list("map", &args[1])?.to_vec();
             let mut out = Vec::with_capacity(items.len());
+            // HOF-мост без Vec на элемент (PERF §6.1): для быстрой формы замыкания
+            // аргументы едут в одном переиспользуемом буфере на весь конвейер.
+            if let Val::Fn(c) = &f {
+                if let Some(cl) = fast_clause(c, 1) {
+                    let mut buf: Vec<Val> = Vec::with_capacity(1);
+                    for it in items {
+                        buf.clear();
+                        buf.push(it);
+                        out.push(call_fast(vm, c, cl, &buf)?);
+                    }
+                    return Ok(Val::list(out));
+                }
+            }
             for it in items {
                 out.push(apply(vm, f.clone(), vec![it], env)?);
             }
@@ -937,6 +1114,19 @@ fn call_builtin(vm: &mut Vm, name: &str, args: Vec<Val>, env: &Env) -> Result<Va
             let f = args[0].clone();
             let items = need_list("filter", &args[1])?.to_vec();
             let mut out = Vec::new();
+            if let Val::Fn(c) = &f {
+                if let Some(cl) = fast_clause(c, 1) {
+                    let mut buf: Vec<Val> = Vec::with_capacity(1);
+                    for it in items {
+                        buf.clear();
+                        buf.push(it.clone());
+                        if call_fast(vm, c, cl, &buf)?.truthy() {
+                            out.push(it);
+                        }
+                    }
+                    return Ok(Val::list(out));
+                }
+            }
             for it in items {
                 let keep = apply(vm, f.clone(), vec![it.clone()], env)?;
                 if keep.truthy() {
@@ -949,6 +1139,18 @@ fn call_builtin(vm: &mut Vm, name: &str, args: Vec<Val>, env: &Env) -> Result<Va
             let f = args[0].clone();
             let mut acc = args[1].clone();
             let items = need_list("reduce", &args[2])?.to_vec();
+            if let Val::Fn(c) = &f {
+                if let Some(cl) = fast_clause(c, 2) {
+                    let mut buf: Vec<Val> = Vec::with_capacity(2);
+                    for it in items {
+                        buf.clear();
+                        buf.push(acc.clone());
+                        buf.push(it);
+                        acc = call_fast(vm, c, cl, &buf)?;
+                    }
+                    return Ok(acc);
+                }
+            }
             for it in items {
                 acc = apply(vm, f.clone(), vec![acc, it], env)?;
             }
@@ -963,8 +1165,9 @@ fn call_builtin(vm: &mut Vm, name: &str, args: Vec<Val>, env: &Env) -> Result<Va
                 .hint("dict(\"a\" 1 \"b\" 2)"));
             }
             let mut pairs: Vec<(Val, Val)> = Vec::new();
-            let mut it = args.into_iter();
-            while let (Some(k), Some(v)) = (it.next(), it.next()) {
+            for i in (0..args.len()).step_by(2) {
+                let k = args[i].clone();
+                let v = args[i + 1].clone();
                 match pairs.iter().position(|(k2, _)| value::val_eq(k2, &k)) {
                     Some(p) => pairs[p].1 = v, // last duplicate wins
                     None => pairs.push((k, v)),
@@ -1001,10 +1204,16 @@ fn call_builtin(vm: &mut Vm, name: &str, args: Vec<Val>, env: &Env) -> Result<Va
             Ok(Val::map(pairs))
         }
         "keys" => Ok(Val::list(
-            need_map("keys", &args[0])?.iter().map(|(k, _)| k.clone()).collect(),
+            need_map("keys", &args[0])?
+                .iter()
+                .map(|(k, _)| k.clone())
+                .collect(),
         )),
         "vals" => Ok(Val::list(
-            need_map("vals", &args[0])?.iter().map(|(_, v)| v.clone()).collect(),
+            need_map("vals", &args[0])?
+                .iter()
+                .map(|(_, v)| v.clone())
+                .collect(),
         )),
         "json_parse" => {
             let s = need_str("json_parse", &args[0])?;
@@ -1048,8 +1257,14 @@ fn call_builtin(vm: &mut Vm, name: &str, args: Vec<Val>, env: &Env) -> Result<Va
                     let code = o.status.code().unwrap_or(-1) as i64;
                     Ok(Val::map(vec![
                         (Val::string("code"), Val::Int(code)),
-                        (Val::string("out"), Val::string(String::from_utf8_lossy(&o.stdout).into_owned())),
-                        (Val::string("err"), Val::string(String::from_utf8_lossy(&o.stderr).into_owned())),
+                        (
+                            Val::string("out"),
+                            Val::string(String::from_utf8_lossy(&o.stdout).into_owned()),
+                        ),
+                        (
+                            Val::string("err"),
+                            Val::string(String::from_utf8_lossy(&o.stderr).into_owned()),
+                        ),
                     ]))
                 }
                 Err(e) => Ok(Val::map(vec![
@@ -1064,7 +1279,7 @@ fn call_builtin(vm: &mut Vm, name: &str, args: Vec<Val>, env: &Env) -> Result<Va
         }
         "str" => {
             let mut s = String::new();
-            for a in &args {
+            for a in args {
                 s.push_str(&a.render());
             }
             Ok(Val::string(s))
@@ -1112,25 +1327,23 @@ fn call_builtin(vm: &mut Vm, name: &str, args: Vec<Val>, env: &Env) -> Result<Va
         "int" => match &args[0] {
             Val::Int(i) => Ok(Val::Int(*i)),
             Val::Flt(f) => Ok(Val::Int(*f as i64)),
-            Val::Str(s) => s
-                .trim()
-                .parse::<i64>()
-                .map(Val::Int)
-                .map_err(|_| Error::new(ErrKind::Type, format!("`int`: cannot parse {:?}", s))
-                    .hint("expected digits, optional leading `-`")),
+            Val::Str(s) => s.trim().parse::<i64>().map(Val::Int).map_err(|_| {
+                Error::new(ErrKind::Type, format!("`int`: cannot parse {:?}", s))
+                    .hint("expected digits, optional leading `-`")
+            }),
             Val::Bool(b) => Ok(Val::Int(if *b { 1 } else { 0 })),
             other => Err(type_err("int", "int, float, bool or string", other)),
         },
-        "float" => match &args[0] {
-            Val::Flt(f) => Ok(Val::Flt(*f)),
-            Val::Int(i) => Ok(Val::Flt(*i as f64)),
-            Val::Str(s) => s
-                .trim()
-                .parse::<f64>()
-                .map(Val::Flt)
-                .map_err(|_| Error::new(ErrKind::Type, format!("`float`: cannot parse {:?}", s))),
-            other => Err(type_err("float", "float, int or string", other)),
-        },
+        "float" => {
+            match &args[0] {
+                Val::Flt(f) => Ok(Val::Flt(*f)),
+                Val::Int(i) => Ok(Val::Flt(*i as f64)),
+                Val::Str(s) => s.trim().parse::<f64>().map(Val::Flt).map_err(|_| {
+                    Error::new(ErrKind::Type, format!("`float`: cannot parse {:?}", s))
+                }),
+                other => Err(type_err("float", "float, int or string", other)),
+            }
+        }
         "error" => Err(Error::new(ErrKind::Runtime, args[0].render())
             .hint("raised by the program with `error(...)`")),
         "read" => {
@@ -1175,7 +1388,9 @@ fn call_builtin(vm: &mut Vm, name: &str, args: Vec<Val>, env: &Env) -> Result<Va
         }
         "glob" => {
             let pattern = need_str("glob", &args[0])?;
-            Ok(Val::list(glob_paths(pattern).into_iter().map(Val::string).collect()))
+            Ok(Val::list(
+                glob_paths(pattern).into_iter().map(Val::string).collect(),
+            ))
         }
         "exists?" => {
             let path = need_str("exists?", &args[0])?;
@@ -1221,7 +1436,7 @@ fn call_builtin(vm: &mut Vm, name: &str, args: Vec<Val>, env: &Env) -> Result<Va
         }
         "path_join" => {
             let mut joined = std::path::PathBuf::new();
-            for arg in &args {
+            for arg in args {
                 joined.push(unix_path(need_str("path_join", arg)?));
             }
             Ok(Val::string(unix_path(&joined.to_string_lossy())))
@@ -1245,8 +1460,9 @@ fn call_builtin(vm: &mut Vm, name: &str, args: Vec<Val>, env: &Env) -> Result<Va
         "find" => {
             let pattern = need_str("find", &args[0])?;
             let text = need_str("find", &args[1])?;
-            let found = crate::rx::find_all(pattern, text)
-                .map_err(|e| Error::new(ErrKind::Runtime, format!("регэксп {:?}: {}", pattern, e)))?;
+            let found = crate::rx::find_all(pattern, text).map_err(|e| {
+                Error::new(ErrKind::Runtime, format!("регэксп {:?}: {}", pattern, e))
+            })?;
             Ok(match found.first() {
                 Some((start, end)) => Val::string(text[*start..*end].to_string()),
                 None => Val::Str("".into()),
@@ -1255,8 +1471,9 @@ fn call_builtin(vm: &mut Vm, name: &str, args: Vec<Val>, env: &Env) -> Result<Va
         "find_all" => {
             let pattern = need_str("find_all", &args[0])?;
             let text = need_str("find_all", &args[1])?;
-            let found = crate::rx::find_all(pattern, text)
-                .map_err(|e| Error::new(ErrKind::Runtime, format!("регэксп {:?}: {}", pattern, e)))?;
+            let found = crate::rx::find_all(pattern, text).map_err(|e| {
+                Error::new(ErrKind::Runtime, format!("регэксп {:?}: {}", pattern, e))
+            })?;
             Ok(Val::list(
                 found
                     .iter()
@@ -1277,7 +1494,10 @@ fn call_builtin(vm: &mut Vm, name: &str, args: Vec<Val>, env: &Env) -> Result<Va
             let list = match &args[0] {
                 Val::List(items) => items.clone(),
                 other => {
-                    return Err(Error::new(ErrKind::Type, format!("{}: ожидался список, получили {:?}", name, other)))
+                    return Err(Error::new(
+                        ErrKind::Type,
+                        format!("{}: ожидался список, получили {:?}", name, other),
+                    ))
                 }
             };
             let mut best: Option<Val> = None;
@@ -1287,7 +1507,11 @@ fn call_builtin(vm: &mut Vm, name: &str, args: Vec<Val>, env: &Env) -> Result<Va
                     Some(current) => {
                         let (a, b) = (num_of(item)?, num_of(&current)?);
                         let better = if name == "min" { a < b } else { a > b };
-                        if better { item.clone() } else { current }
+                        if better {
+                            item.clone()
+                        } else {
+                            current
+                        }
                     }
                 });
             }
@@ -1296,40 +1520,54 @@ fn call_builtin(vm: &mut Vm, name: &str, args: Vec<Val>, env: &Env) -> Result<Va
         "abs" => Ok(match &args[0] {
             Val::Int(value) => Val::Int(value.abs()),
             Val::Flt(value) => Val::Flt(value.abs()),
-            other => return Err(Error::new(ErrKind::Type, format!("abs: не число: {:?}", other))),
+            other => {
+                return Err(Error::new(
+                    ErrKind::Type,
+                    format!("abs: не число: {:?}", other),
+                ))
+            }
         }),
         "round" => Ok(Val::Int(num_of(&args[0])?.round() as i64)),
         "floor" => Ok(Val::Int(num_of(&args[0])?.floor() as i64)),
         "ceil" => Ok(Val::Int(num_of(&args[0])?.ceil() as i64)),
         "sort" => {
             let Val::List(items) = &args[0] else {
-                return Err(Error::new(ErrKind::Type, "sort: ожидался список".to_string()));
+                return Err(Error::new(
+                    ErrKind::Type,
+                    "sort: ожидался список".to_string(),
+                ));
             };
             let mut sorted: Vec<Val> = items.to_vec();
-            sorted.sort_by(|left, right| {
-                match (left, right) {
-                    (Val::Str(a), Val::Str(b)) => a.cmp(b),
-                    (Val::Int(a), Val::Int(b)) => a.cmp(b),
-                    _ => {
-                        let (a, b) = (num_of(left).unwrap_or(0.0), num_of(right).unwrap_or(0.0));
-                        a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal)
-                    }
+            sorted.sort_by(|left, right| match (left, right) {
+                (Val::Str(a), Val::Str(b)) => a.cmp(b),
+                (Val::Int(a), Val::Int(b)) => a.cmp(b),
+                _ => {
+                    let (a, b) = (num_of(left).unwrap_or(0.0), num_of(right).unwrap_or(0.0));
+                    a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal)
                 }
             });
             Ok(Val::list(sorted))
         }
         "contains?" => Ok(match (&args[1], &args[0]) {
             (Val::Str(haystack), Val::Str(needle)) => Val::Bool(haystack.contains(&**needle)),
-            (Val::List(items), needle) => Val::Bool(items.iter().any(|item| value::val_eq(item, needle))),
+            (Val::List(items), needle) => {
+                Val::Bool(items.iter().any(|item| value::val_eq(item, needle)))
+            }
             _ => Val::Bool(false),
         }),
         "starts?" => match (&args[1], &args[0]) {
             (Val::Str(text), Val::Str(prefix)) => Ok(Val::Bool(text.starts_with(&**prefix))),
-            _ => Err(Error::new(ErrKind::Type, "starts?: нужны две строки".to_string())),
+            _ => Err(Error::new(
+                ErrKind::Type,
+                "starts?: нужны две строки".to_string(),
+            )),
         },
         "ends?" => match (&args[1], &args[0]) {
             (Val::Str(text), Val::Str(suffix)) => Ok(Val::Bool(text.ends_with(&**suffix))),
-            _ => Err(Error::new(ErrKind::Type, "ends?: нужны две строки".to_string())),
+            _ => Err(Error::new(
+                ErrKind::Type,
+                "ends?: нужны две строки".to_string(),
+            )),
         },
         "slice" => {
             let start = num_of(&args[1])? as usize;
@@ -1346,7 +1584,12 @@ fn call_builtin(vm: &mut Vm, name: &str, args: Vec<Val>, env: &Env) -> Result<Va
                     let take_start = start.min(take_end);
                     Val::list(items[take_start..take_end].to_vec())
                 }
-                other => return Err(Error::new(ErrKind::Type, format!("slice: не строка и не список: {:?}", other))),
+                other => {
+                    return Err(Error::new(
+                        ErrKind::Type,
+                        format!("slice: не строка и не список: {:?}", other),
+                    ))
+                }
             })
         }
         "repeat" => {
@@ -1360,14 +1603,24 @@ fn call_builtin(vm: &mut Vm, name: &str, args: Vec<Val>, env: &Env) -> Result<Va
                     }
                     Val::list(out)
                 }
-                other => return Err(Error::new(ErrKind::Type, format!("repeat: не строка и не список: {:?}", other))),
+                other => {
+                    return Err(Error::new(
+                        ErrKind::Type,
+                        format!("repeat: не строка и не список: {:?}", other),
+                    ))
+                }
             })
         }
         "index_of" => match (&args[1], &args[0]) {
             (Val::Str(text), Val::Str(needle)) => Ok(Val::Int(
-                text.find(&**needle).map(|byte| text[..byte].chars().count() as i64).unwrap_or(-1),
+                text.find(&**needle)
+                    .map(|byte| text[..byte].chars().count() as i64)
+                    .unwrap_or(-1),
             )),
-            _ => Err(Error::new(ErrKind::Type, "index_of: нужны две строки".to_string())),
+            _ => Err(Error::new(
+                ErrKind::Type,
+                "index_of: нужны две строки".to_string(),
+            )),
         },
         // ——— модули и форматирование (M3) ———
         "load" => {
@@ -1410,7 +1663,9 @@ fn call_builtin(vm: &mut Vm, name: &str, args: Vec<Val>, env: &Env) -> Result<Va
                 Err(_) => Ok(Val::Nil),
             }
         }
-        "args" => Ok(Val::list(vm.args.iter().map(|a| Val::string(a.clone())).collect())),
+        "args" => Ok(Val::list(
+            vm.args.iter().map(|a| Val::string(a.clone())).collect(),
+        )),
         other => Err(Error::new(
             ErrKind::Runtime,
             format!("builtin `{}` has no implementation", other),
@@ -1427,15 +1682,25 @@ mod tests {
 
     #[test]
     fn record_builds_a_dict_and_fields_read_back() {
-        assert_eq!(value_of("record Point(x y).\nPoint(3 4).").contains(":x 3"), true);
-        assert_eq!(value_of("record Point(x y).\np = Point(3 4).\np:x + p:y."), "7");
+        assert_eq!(
+            value_of("record Point(x y).\nPoint(3 4).").contains(":x 3"),
+            true
+        );
+        assert_eq!(
+            value_of("record Point(x y).\np = Point(3 4).\np:x + p:y."),
+            "7"
+        );
     }
 
     #[test]
     fn record_arity_is_checked() {
         let (mut vm, env) = fresh();
         let error = run(&mut vm, &env, "record Point(x y).\nPoint(1).").expect_err("арность");
-        assert!(error.msg.contains("expects 2 field"), "сообщение: {}", error.msg);
+        assert!(
+            error.msg.contains("expects 2 field"),
+            "сообщение: {}",
+            error.msg
+        );
     }
 
     // ——— M2b: байткод-VM не меняет смысл ———
@@ -1453,6 +1718,14 @@ mod tests {
             "record Point(x y).\nmk(a b) = Point(a b).\np = mk(3 4).\np:x + p:y.",
             "record Point(x y).\nshift(p d) = Point(p:x + d p:y).\nq = shift(Point(1 2) 10).\nq:x.",
             "macro twice(x) = `(+ ,x ,x).\ndouble(n) = twice(n).\ndouble(21).",
+            // короткое замыкание: значение falsy/истинного операнда сохраняется
+            "f(x) = x > 0 and x < 10.\nf(5).",
+            "f(x) = x and 1.\nf(false).",
+            "f(x) = x or nil.\nf(false).",
+            "f(x) = false or x.\nf(7).",
+            "f(x) = x and nil.\nf(2).",
+            "f(x) = nil and x.\nf(1).",
+            "f(x) = x < 0 or x.\nf(-3).",
         ];
         for source in programs {
             // Тестовый поток живёт на стеке поменьше, чем CLI: держим глубину скромной.
@@ -1477,7 +1750,8 @@ mod tests {
     fn macro_expands_and_evaluates() {
         assert_eq!(value_of("macro twice(x) = `(+ ,x ,x).\ntwice(21)."), "42");
         assert_eq!(
-            value_of("macro unless(c t) = `(if ,c nil ,t).\nunless(1 > 2 \"да\").").trim_matches('"'),
+            value_of("macro unless(c t) = `(if ,c nil ,t).\nunless(1 > 2 \"да\").")
+                .trim_matches('"'),
             "да"
         );
     }
@@ -1494,8 +1768,13 @@ mod tests {
     #[test]
     fn macro_arity_is_checked_before_expansion() {
         let (mut vm, env) = fresh();
-        let error = run(&mut vm, &env, "macro u(c t) = `(if ,c nil ,t).\nu(1).").expect_err("арность");
-        assert!(error.msg.contains("expects 2 form"), "сообщение: {}", error.msg);
+        let error =
+            run(&mut vm, &env, "macro u(c t) = `(if ,c nil ,t).\nu(1).").expect_err("арность");
+        assert!(
+            error.msg.contains("expects 2 form"),
+            "сообщение: {}",
+            error.msg
+        );
     }
 
     // ——— M3: cond ———
@@ -1541,9 +1820,13 @@ len(glob("src\\*.rs"))."#;
     #[test]
     fn glob_handles_dot_prefix_and_double_star() {
         // Ровно то, что ломалось: шаблон с ведущим `./` давал 0 файлов.
-        let dotted: i64 = value_of("caps(:fs).\nlen(glob(\"./src/*.rs\")).").parse().expect("число");
+        let dotted: i64 = value_of("caps(:fs).\nlen(glob(\"./src/*.rs\")).")
+            .parse()
+            .expect("число");
         assert!(dotted >= 5, "glob с ./ нашёл {}", dotted);
-        let star: i64 = value_of("caps(:fs).\nlen(glob(\"./**/*.rs\")).").parse().expect("число");
+        let star: i64 = value_of("caps(:fs).\nlen(glob(\"./**/*.rs\")).")
+            .parse()
+            .expect("число");
         assert!(star >= dotted, "** нашёл {} при {} в src", star, dotted);
     }
 
@@ -1609,7 +1892,6 @@ len(glob("src\\*.rs"))."#;
         let _ = std::fs::remove_file(&path);
     }
 
-
     fn fresh() -> (Vm, Env) {
         (Vm::new(), value::Scope::child(None))
     }
@@ -1640,9 +1922,15 @@ len(glob("src\\*.rs"))."#;
     fn ls_lists_directory_sorted() {
         let root = env!("CARGO_MANIFEST_DIR").replace('\\', "/");
         let value = fs_program(&format!("ls(\"{root}/../../crates\").")).expect("ls");
-        let Val::List(items) = value else { panic!("не список") };
+        let Val::List(items) = value else {
+            panic!("не список")
+        };
         let names: Vec<String> = items.iter().map(as_text).collect();
-        assert!(names.iter().any(|n| n == "brev-core"), "в списке нет brev-core: {:?}", names);
+        assert!(
+            names.iter().any(|n| n == "brev-core"),
+            "в списке нет brev-core: {:?}",
+            names
+        );
         let mut sorted = names.clone();
         sorted.sort();
         assert_eq!(names, sorted, "ls обязан возвращать отсортированный список");
@@ -1652,9 +1940,18 @@ len(glob("src\\*.rs"))."#;
     fn glob_finds_rust_files_recursively() {
         let root = env!("CARGO_MANIFEST_DIR").replace('\\', "/");
         let value = fs_program(&format!("glob(\"{root}/../../crates/**/*.rs\").")).expect("glob");
-        let Val::List(items) = value else { panic!("не список") };
-        assert!(items.len() >= 5, "ожидалось ≥5 файлов, найдено {}", items.len());
-        assert!(items.iter().all(|v| as_text(v).ends_with(".rs")), "не все пути .rs");
+        let Val::List(items) = value else {
+            panic!("не список")
+        };
+        assert!(
+            items.len() >= 5,
+            "ожидалось ≥5 файлов, найдено {}",
+            items.len()
+        );
+        assert!(
+            items.iter().all(|v| as_text(v).ends_with(".rs")),
+            "не все пути .rs"
+        );
     }
 
     #[test]
@@ -1666,15 +1963,25 @@ len(glob("src\\*.rs"))."#;
         let is_file = fs_program(&format!("is_file?(\"{root}/Cargo.toml\").")).expect("is_file?");
         assert!(matches!(is_dir, Val::Bool(true)) && matches!(is_file, Val::Bool(true)));
         let value = fs_program("path_join(\"crates\" \"brev-core\" \"src\").").expect("path_join");
-        assert!(as_text(&value).ends_with("crates/brev-core/src"), "получили {}", as_text(&value));
+        assert!(
+            as_text(&value).ends_with("crates/brev-core/src"),
+            "получили {}",
+            as_text(&value)
+        );
         let value = fs_program(&format!("size(\"{root}/Cargo.toml\").")).expect("size");
         assert!(value.to_string().parse::<i64>().unwrap_or(0) > 0);
     }
 
     #[test]
     fn path_components() {
-        assert_eq!(as_text(&fs_program("basename(\"a/b/c.rs\").").unwrap()), "c.rs");
-        assert_eq!(as_text(&fs_program("dirname(\"a/b/c.rs\").").unwrap()), "a/b");
+        assert_eq!(
+            as_text(&fs_program("basename(\"a/b/c.rs\").").unwrap()),
+            "c.rs"
+        );
+        assert_eq!(
+            as_text(&fs_program("dirname(\"a/b/c.rs\").").unwrap()),
+            "a/b"
+        );
         assert_eq!(as_text(&fs_program("ext(\"a/b/c.rs\").").unwrap()), "rs");
         assert_eq!(as_text(&fs_program("ext(\"a/b/c\").").unwrap()), "");
     }
@@ -1733,6 +2040,31 @@ len(glob("src\\*.rs"))."#;
     }
 
     #[test]
+    fn inline_cache_is_invalidated_when_the_function_is_redefined() {
+        let (mut vm, env) = fresh();
+        // место вызова `f(1)` внутри call() кеширует резолв первой клаузы
+        run(&mut vm, &env, "f(x) = x * 2.\ncall() = f(1).\ncall().").unwrap();
+        // hot reload поднимает эпоху: кеш обязан пере-резолвиться, иначе
+        // старая клауза «застряла» бы в кеше навсегда
+        run(&mut vm, &env, "f(x) = x * 3.\n").unwrap();
+        assert_eq!(run(&mut vm, &env, "call().").unwrap().to_string(), "3");
+        // привязка тоже перезаписывает имя в образе → та же инвалидация
+        run(&mut vm, &env, "f(x) = x * 4.\n").unwrap();
+        assert_eq!(run(&mut vm, &env, "call().").unwrap().to_string(), "4");
+    }
+
+    #[test]
+    fn parameter_head_calls_stay_dynamic() {
+        let (mut vm, env) = fresh();
+        // головной символ — параметр: значение меняется от вызова к вызову,
+        // кешировать его нельзя (место вызова помечается NO_SITE)
+        let v = run(&mut vm, &env, "apply1(f) = f(2).\napply1(\\(x) x * 5).").unwrap();
+        assert_eq!(v.to_string(), "10");
+        let v = run(&mut vm, &env, "apply1(\\(x) x + 1).").unwrap();
+        assert_eq!(v.to_string(), "3");
+    }
+
+    #[test]
     fn bindings_see_later_definitions() {
         let (mut vm, env) = fresh();
         let v = run(&mut vm, &env, "x = double(5).\ndouble(n) = n * 2.\nx.").unwrap();
@@ -1742,10 +2074,17 @@ len(glob("src\\*.rs"))."#;
     #[test]
     fn fuel_stops_runaway_recursion() {
         let (mut vm, env) = fresh();
-        vm.fuel = 2_000;
-        let e = run(&mut vm, &env, "sum(n) = 0 when n = 0.\nsum(n) = n + sum(n - 1).\nsum(100000).")
-            .unwrap_err();
-        assert!(matches!(e.kind, ErrKind::Fuel | ErrKind::Depth), "{:?}", e.kind);
+        // Топливо, а не нативный стек, обязано остановить рекурсию: кап подбирают
+        // так, чтобы E-FUEL наступил заметно раньше потолка глубины и стека
+        // тест-потока (в debug-сборке кадры интерпретатора толстые).
+        vm.fuel = 250;
+        let e = run(
+            &mut vm,
+            &env,
+            "sum(n) = 0 when n = 0.\nsum(n) = n + sum(n - 1).\nsum(100000).",
+        )
+        .unwrap_err();
+        assert_eq!(e.kind, ErrKind::Fuel, "{:?}", e.kind);
     }
 
     #[test]
@@ -1851,12 +2190,7 @@ len(glob("src\\*.rs"))."#;
     #[test]
     fn attempt_catches_program_errors_but_not_capability_denials() {
         let (mut vm, env) = fresh();
-        let v = run(
-            &mut vm,
-            &env,
-            "r = attempt(\\() 1 / 0).\nget(\"code\" r).",
-        )
-        .unwrap();
+        let v = run(&mut vm, &env, "r = attempt(\\() 1 / 0).\nget(\"code\" r).").unwrap();
         assert_eq!(v.render(), "E-RUNTIME");
 
         let ok = run(&mut vm, &env, "attempt(\\() 42).\n1.").unwrap();
@@ -1935,7 +2269,9 @@ fn glob_paths(pattern: &str) -> Vec<String> {
 
     fn entries(dir: &str) -> Vec<(String, String, bool)> {
         let probe = if dir.is_empty() { "." } else { dir };
-        let Ok(read) = std::fs::read_dir(probe) else { return Vec::new() };
+        let Ok(read) = std::fs::read_dir(probe) else {
+            return Vec::new();
+        };
         let mut out = Vec::new();
         for entry in read.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();

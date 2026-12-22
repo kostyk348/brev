@@ -54,7 +54,10 @@ impl Server {
                 self.initialized = true;
                 vec![result_response(
                     &id,
-                    &format!(r#"{{"capabilities":{{"textDocumentSync":1,"hoverProvider":true,"completionProvider":{{"triggerCharacters":["(",":"]}},"definitionProvider":true,"documentFormattingProvider":true}},"serverInfo":{{"name":"brev","version":"{}"}}}}"#, env!("CARGO_PKG_VERSION")),
+                    &format!(
+                        r#"{{"capabilities":{{"textDocumentSync":1,"hoverProvider":true,"completionProvider":{{"triggerCharacters":["(",":"]}},"definitionProvider":true,"documentFormattingProvider":true}},"serverInfo":{{"name":"brev","version":"{}"}}}}"#,
+                        env!("CARGO_PKG_VERSION")
+                    ),
                 )]
             }
             "initialized" => vec![],
@@ -149,15 +152,18 @@ impl Server {
                 .and_then(|doc| key(&doc, "text"))
                 .and_then(|value| text_of(&value))
                 .unwrap_or_default(),
-            _ => key(&key(message, "params").unwrap_or(Val::Nil), "contentChanges")
-                .and_then(|changes| match changes {
-                    Val::List(items) => items
-                        .first()
-                        .and_then(|first| key(first, "text"))
-                        .and_then(|value| text_of(&value)),
-                    _ => None,
-                })
-                .unwrap_or_default(),
+            _ => key(
+                &key(message, "params").unwrap_or(Val::Nil),
+                "contentChanges",
+            )
+            .and_then(|changes| match changes {
+                Val::List(items) => items
+                    .first()
+                    .and_then(|first| key(first, "text"))
+                    .and_then(|value| text_of(&value)),
+                _ => None,
+            })
+            .unwrap_or_default(),
         };
         self.documents.insert(uri.clone(), source.clone());
         let found = analyse(&source);
@@ -213,7 +219,11 @@ fn uri_of(message: &Val) -> Option<String> {
 }
 
 fn result_response(id: &Val, result: &str) -> String {
-    format!(r#"{{"jsonrpc":"2.0","id":{},"result":{}}}"#, crate::json::print(id), result)
+    format!(
+        r#"{{"jsonrpc":"2.0","id":{},"result":{}}}"#,
+        crate::json::print(id),
+        result
+    )
 }
 
 fn error_response(id: &Val, code: i64, message: &str) -> String {
@@ -252,16 +262,22 @@ pub fn completion_items(text: &str) -> Vec<(String, &'static str)> {
     for def in crate::builtins::BUILTINS {
         items.push((def.name.to_string(), "function"));
     }
-    for keyword in ["if", "then", "else", "cond", "when", "record", "macro", "caps", "load"] {
+    for keyword in [
+        "if", "then", "else", "cond", "when", "record", "macro", "caps", "load",
+    ] {
         items.push((keyword.to_string(), "keyword"));
     }
     if let Ok(program) = crate::parse::parse(text) {
         for item in &program.items {
             match item {
                 crate::parse::Item::Clause(c) => items.push((c.name.to_string(), "function")),
-                crate::parse::Item::Binding { name, .. } => items.push((name.to_string(), "variable")),
+                crate::parse::Item::Binding { name, .. } => {
+                    items.push((name.to_string(), "variable"))
+                }
                 crate::parse::Item::Record { name, .. } => items.push((name.to_string(), "struct")),
-                crate::parse::Item::Macro { name, .. } => items.push((name.to_string(), "function")),
+                crate::parse::Item::Macro { name, .. } => {
+                    items.push((name.to_string(), "function"))
+                }
                 crate::parse::Item::Expr(_) => {}
             }
         }
@@ -426,12 +442,7 @@ fn uri_to_path(uri: &str) -> Option<std::path::PathBuf> {
 }
 
 /// Переход по `load("…")`: объявление может жить в подключённом модуле.
-fn definition_in_modules(
-    uri: &str,
-    text: &str,
-    line: usize,
-    character: usize,
-) -> Option<String> {
+fn definition_in_modules(uri: &str, text: &str, line: usize, character: usize) -> Option<String> {
     let base = uri_to_path(uri)
         .and_then(|path| path.parent().map(|p| p.to_path_buf()))
         .unwrap_or_default();
@@ -519,7 +530,11 @@ mod tests {
         let mut server = Server::new();
         let out = server.handle(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#);
         assert_eq!(out.len(), 1);
-        assert!(out[0].contains("\"textDocumentSync\":1"), "ответ: {}", out[0]);
+        assert!(
+            out[0].contains("\"textDocumentSync\":1"),
+            "ответ: {}",
+            out[0]
+        );
         assert!(server.initialized);
     }
 
@@ -534,7 +549,11 @@ mod tests {
     #[test]
     fn did_open_is_silent_on_a_clean_file() {
         let mut server = Server::new();
-        let out = open(&mut server, "file:///b.brev", "fact(n) = 1 when n <= 1.\nfact(n) = n * fact(n - 1).\n");
+        let out = open(
+            &mut server,
+            "file:///b.brev",
+            "fact(n) = 1 when n <= 1.\nfact(n) = n * fact(n - 1).\n",
+        );
         assert!(out.contains("\"diagnostics\":[]"), "вывод: {}", out);
     }
 
@@ -572,7 +591,10 @@ mod feature_tests {
         let items = completion_items(SOURCE);
         let labels: Vec<&str> = items.iter().map(|(label, _)| label.as_str()).collect();
         for expected in ["fact", "Point", "upper", "cond", "record"] {
-            assert!(labels.contains(&expected), "нет `{expected}` в автодополнении");
+            assert!(
+                labels.contains(&expected),
+                "нет `{expected}` в автодополнении"
+            );
         }
     }
 
@@ -589,8 +611,14 @@ mod feature_tests {
 
     #[test]
     fn definition_is_null_for_unknown_names() {
-        assert!(definition_at("x = 1.\n", 0, 0).is_some(), "объявление находится");
-        assert!(definition_at("f(1).\n", 0, 1).is_none(), "неизвестное имя — null");
+        assert!(
+            definition_at("x = 1.\n", 0, 0).is_some(),
+            "объявление находится"
+        );
+        assert!(
+            definition_at("f(1).\n", 0, 1).is_none(),
+            "неизвестное имя — null"
+        );
     }
 
     #[test]
@@ -608,8 +636,14 @@ mod feature_tests {
         assert!(builtin.contains("1 арг"), "нет арности: {builtin}");
 
         // неизвестное имя — без подсказки
-        assert!(hover_text("x = 1.\n", 0, 0).is_some(), "привязка объясняется");
-        assert!(hover_text("f(1 2 3).\n", 0, 0).is_none(), "неизвестное — null");
+        assert!(
+            hover_text("x = 1.\n", 0, 0).is_some(),
+            "привязка объясняется"
+        );
+        assert!(
+            hover_text("f(1 2 3).\n", 0, 0).is_none(),
+            "неизвестное — null"
+        );
     }
 
     #[test]

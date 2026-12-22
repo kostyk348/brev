@@ -12,7 +12,10 @@
 enum Item {
     Char(char),
     Any,
-    Class { negated: bool, ranges: Vec<(char, char)> },
+    Class {
+        negated: bool,
+        ranges: Vec<(char, char)>,
+    },
     Start,
     End,
 }
@@ -29,10 +32,16 @@ fn shorthand(letter: char) -> Option<Item> {
     let (ranges, negated) = match letter.to_ascii_lowercase() {
         'd' => (vec![('0', '9')], false),
         'w' => (vec![('a', 'z'), ('A', 'Z'), ('0', '9'), ('_', '_')], false),
-        's' => (vec![(' ', ' '), ('\t', '\t'), ('\n', '\n'), ('\r', '\r')], false),
+        's' => (
+            vec![(' ', ' '), ('\t', '\t'), ('\n', '\n'), ('\r', '\r')],
+            false,
+        ),
         _ => return None,
     };
-    Some(Item::Class { negated: letter.is_ascii_uppercase() != negated, ranges })
+    Some(Item::Class {
+        negated: letter.is_ascii_uppercase() != negated,
+        ranges,
+    })
 }
 
 pub fn compile(pattern: &str) -> Result<Vec<Node>, String> {
@@ -119,7 +128,9 @@ fn item_matches(item: &Item, character: char, at_start: bool, at_end: bool) -> b
         Item::Char(expected) => *expected == character,
         Item::Any => character != '\n',
         Item::Class { negated, ranges } => {
-            let inside = ranges.iter().any(|(start, end)| character >= *start && character <= *end);
+            let inside = ranges
+                .iter()
+                .any(|(start, end)| character >= *start && character <= *end);
             inside != *negated
         }
         Item::Start => at_start,
@@ -127,7 +138,12 @@ fn item_matches(item: &Item, character: char, at_start: bool, at_end: bool) -> b
     }
 }
 
-fn match_here(nodes: &[Node], text: &[char], position: usize, at_start_anchor: bool) -> Option<usize> {
+fn match_here(
+    nodes: &[Node],
+    text: &[char],
+    position: usize,
+    at_start_anchor: bool,
+) -> Option<usize> {
     let Some((node, rest)) = nodes.split_first() else {
         return Some(position);
     };
@@ -165,7 +181,9 @@ fn match_here(nodes: &[Node], text: &[char], position: usize, at_start_anchor: b
             }
         }
         Node::Single(item) => attempt(item, position),
-        Node::Opt(item) => attempt(item, position).or_else(|| match_here(rest, text, position, at_start_anchor)),
+        Node::Opt(item) => {
+            attempt(item, position).or_else(|| match_here(rest, text, position, at_start_anchor))
+        }
         Node::Star(item) => {
             let mut furthest = position;
             while furthest < text.len()
@@ -215,7 +233,11 @@ fn match_here(nodes: &[Node], text: &[char], position: usize, at_start_anchor: b
 pub fn find_all(pattern: &str, text: &str) -> Result<Vec<(usize, usize)>, String> {
     let nodes = compile(pattern)?;
     let chars: Vec<char> = text.chars().collect();
-    let offsets: Vec<usize> = text.char_indices().map(|(offset, _)| offset).chain(std::iter::once(text.len())).collect();
+    let offsets: Vec<usize> = text
+        .char_indices()
+        .map(|(offset, _)| offset)
+        .chain(std::iter::once(text.len()))
+        .collect();
     let mut results = Vec::new();
     let mut position = 0;
     while position <= chars.len() {

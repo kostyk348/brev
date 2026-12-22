@@ -89,35 +89,59 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Error> {
         }
         match c {
             '(' => {
-                out.push(Token { tok: Tok::LParen, line });
+                out.push(Token {
+                    tok: Tok::LParen,
+                    line,
+                });
                 i += 1;
             }
             ')' => {
-                out.push(Token { tok: Tok::RParen, line });
+                out.push(Token {
+                    tok: Tok::RParen,
+                    line,
+                });
                 i += 1;
             }
             '\'' => {
-                out.push(Token { tok: Tok::Quote, line });
+                out.push(Token {
+                    tok: Tok::Quote,
+                    line,
+                });
                 i += 1;
             }
             '`' => {
-                out.push(Token { tok: Tok::Backtick, line });
+                out.push(Token {
+                    tok: Tok::Backtick,
+                    line,
+                });
                 i += 1;
             }
             ',' => {
-                out.push(Token { tok: Tok::Comma, line });
+                out.push(Token {
+                    tok: Tok::Comma,
+                    line,
+                });
                 i += 1;
             }
             '\\' => {
-                out.push(Token { tok: Tok::Backslash, line });
+                out.push(Token {
+                    tok: Tok::Backslash,
+                    line,
+                });
                 i += 1;
             }
             '.' => {
                 if i + 2 < n && chars[i + 1] == '.' && chars[i + 2] == '.' {
-                    out.push(Token { tok: Tok::Ellipsis, line });
+                    out.push(Token {
+                        tok: Tok::Ellipsis,
+                        line,
+                    });
                     i += 3;
                 } else {
-                    out.push(Token { tok: Tok::Dot, line });
+                    out.push(Token {
+                        tok: Tok::Dot,
+                        line,
+                    });
                     i += 1;
                 }
             }
@@ -144,7 +168,9 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Error> {
                         let e = match chars.get(i).copied() {
                             Some(e) => e,
                             None => {
-                                return Err(Error::new(ErrKind::Read, "unterminated escape").at(line))
+                                return Err(
+                                    Error::new(ErrKind::Read, "unterminated escape").at(line)
+                                )
                             }
                         };
                         match e {
@@ -169,7 +195,10 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Error> {
                     s.push(ch);
                     i += 1;
                 }
-                out.push(Token { tok: Tok::Str(Rc::from(s)), line });
+                out.push(Token {
+                    tok: Tok::Str(Rc::from(s)),
+                    line,
+                });
             }
             ':' => {
                 i += 1;
@@ -178,12 +207,17 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Error> {
                     i += 1;
                 }
                 if start == i {
-                    return Err(Error::new(ErrKind::Read, "expected a keyword name after `:`")
-                        .at(line)
-                        .hint("capabilities are written `caps(:fs :time)`."));
+                    return Err(
+                        Error::new(ErrKind::Read, "expected a keyword name after `:`")
+                            .at(line)
+                            .hint("capabilities are written `caps(:fs :time)`."),
+                    );
                 }
                 let text: String = chars[start..i].iter().collect();
-                out.push(Token { tok: Tok::Key(Rc::from(text.as_str())), line });
+                out.push(Token {
+                    tok: Tok::Key(Rc::from(text.as_str())),
+                    line,
+                });
             }
             _ if c.is_ascii_digit() => {
                 let start = i;
@@ -257,7 +291,10 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Error> {
             }
         }
     }
-    out.push(Token { tok: Tok::Eof, line });
+    out.push(Token {
+        tok: Tok::Eof,
+        line,
+    });
     Ok(out)
 }
 
@@ -289,7 +326,11 @@ pub enum Item {
         template: Val,
         line: u32,
     },
-    Binding { name: Rc<str>, body: Val, line: u32 },
+    Binding {
+        name: Rc<str>,
+        body: Val,
+        line: u32,
+    },
     Expr(Val),
 }
 
@@ -321,7 +362,6 @@ impl Program {
     }
 }
 
-
 /// Ссылка на модуль в верхнеуровневой клаузе `load("путь")` — для `brev build`.
 pub fn load_target(item: &Item) -> Option<String> {
     let Item::Expr(Val::List(items)) = item else {
@@ -338,7 +378,10 @@ pub fn load_target(item: &Item) -> Option<String> {
 
 /// Собрать программу в один файл: `load("…")` заменяется содержимым модуля.
 /// Циклы и повторные загрузки отсекаются по каноническому пути.
-pub fn bundle(entry: &std::path::Path, loader: &mut dyn FnMut(&str) -> Result<String, String>) -> Result<String, String> {
+pub fn bundle(
+    entry: &std::path::Path,
+    loader: &mut dyn FnMut(&str) -> Result<String, String>,
+) -> Result<String, String> {
     let mut collected: Vec<Item> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
     inline(entry, loader, &mut seen, &mut collected)?;
@@ -360,8 +403,8 @@ fn inline(
     seen.push(key);
     let source = loader(&path.to_string_lossy())
         .map_err(|error| format!("{}: {}", path.display(), error))?;
-    let program = crate::parse::parse(&source)
-        .map_err(|e| format!("{}: {}", path.display(), e.msg))?;
+    let program =
+        crate::parse::parse(&source).map_err(|e| format!("{}: {}", path.display(), e.msg))?;
     let base = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
     for item in program.items {
         match load_target(&item) {
@@ -480,7 +523,9 @@ pub fn prescan(toks: &[Token]) -> Result<Arities, Error> {
                         ),
                     )
                     .at(toks[i].line)
-                    .hint("arity drives parsing, so overloading by arity is not allowed: use guards"));
+                    .hint(
+                        "arity drives parsing, so overloading by arity is not allowed: use guards",
+                    ));
                 }
             } else {
                 ar.arity.insert(name.clone(), params);
@@ -508,7 +553,12 @@ pub struct Parser {
 pub fn parse(src: &str) -> Result<Program, Error> {
     let toks = lex(src)?;
     let ar = prescan(&toks)?;
-    let mut p = Parser { toks, pos: 0, ar, stage: false };
+    let mut p = Parser {
+        toks,
+        pos: 0,
+        ar,
+        stage: false,
+    };
     p.program()
 }
 
@@ -576,9 +626,11 @@ impl Parser {
                     self.bump(); // имя
                     let (params, _variadic) = self.params()?;
                     if !matches!(self.peek(), Tok::Op("=")) {
-                        return Err(Error::new(ErrKind::Read, "expected `=` after the macro name")
-                            .at(line)
-                            .hint("macro unless(c t) = `if ,c then nil else ,t."));
+                        return Err(
+                            Error::new(ErrKind::Read, "expected `=` after the macro name")
+                                .at(line)
+                                .hint("macro unless(c t) = `if ,c then nil else ,t."),
+                        );
                     }
                     self.bump();
                     let raw = self.expr()?;
@@ -601,7 +653,12 @@ impl Parser {
                         }
                     };
                     self.dot()?;
-                    return Ok(Item::Macro { name, params, template, line });
+                    return Ok(Item::Macro {
+                        name,
+                        params,
+                        template,
+                        line,
+                    });
                 }
             }
         }
@@ -617,9 +674,11 @@ impl Parser {
                 self.bump(); // name
                 let (params, variadic) = self.params()?;
                 if !matches!(self.peek(), Tok::Op("=")) {
-                    return Err(Error::new(ErrKind::Read, "expected `=` after the parameter list")
-                        .at(line)
-                        .hint("a clause is written: f(a b) = expr ."));
+                    return Err(
+                        Error::new(ErrKind::Read, "expected `=` after the parameter list")
+                            .at(line)
+                            .hint("a clause is written: f(a b) = expr ."),
+                    );
                 }
                 self.bump();
                 let body = self.expr()?;
@@ -973,15 +1032,18 @@ impl Parser {
                 self.bump();
                 let cond = self.quasi()?;
                 if !matches!(self.peek(), Tok::KwThen) {
-                    return Err(Error::new(ErrKind::Read, "expected `then` in a macro template")
-                        .at(line)
-                        .hint("if cond then a else b"));
+                    return Err(
+                        Error::new(ErrKind::Read, "expected `then` in a macro template")
+                            .at(line)
+                            .hint("if cond then a else b"),
+                    );
                 }
                 self.bump();
                 let a = self.quasi()?;
                 if !matches!(self.peek(), Tok::KwElse) {
-                    return Err(Error::new(ErrKind::Read, "expected `else` in a macro template")
-                        .at(line));
+                    return Err(
+                        Error::new(ErrKind::Read, "expected `else` in a macro template").at(line),
+                    );
                 }
                 self.bump();
                 let b = self.quasi()?;
@@ -1001,8 +1063,11 @@ impl Parser {
                     }
                     let condition = self.quasi()?;
                     if !matches!(self.peek(), Tok::KwThen) {
-                        return Err(Error::new(ErrKind::Read, "expected `then` in a macro template")
-                            .at(line));
+                        return Err(Error::new(
+                            ErrKind::Read,
+                            "expected `then` in a macro template",
+                        )
+                        .at(line));
                     }
                     self.bump();
                     let value = self.quasi()?;
@@ -1137,8 +1202,7 @@ impl Parser {
                                 break;
                             }
                             Tok::Eof => {
-                                return Err(Error::new(ErrKind::Read, "unclosed data list")
-                                    .at(line))
+                                return Err(Error::new(ErrKind::Read, "unclosed data list").at(line))
                             }
                             _ => items.push(self.data()?),
                         }
@@ -1299,8 +1363,19 @@ fn is_head_name(s: &str) -> bool {
     first_ok
         && !matches!(
             s,
-            "if" | "then" | "else" | "when" | "and" | "or" | "not" | "true" | "false" | "nil"
-                | "quote" | "lambda" | "caps" | "dbg"
+            "if" | "then"
+                | "else"
+                | "when"
+                | "and"
+                | "or"
+                | "not"
+                | "true"
+                | "false"
+                | "nil"
+                | "quote"
+                | "lambda"
+                | "caps"
+                | "dbg"
         )
 }
 
@@ -1383,13 +1458,22 @@ mod tests {
     fn bundle_inlines_modules_and_drops_loads() {
         let dir = temp_dir("plain");
         std::fs::write(dir.join("lib.brev"), "twice(x) = x * 2.\n").expect("модуль");
-        std::fs::write(dir.join("main.brev"), "load(\"lib.brev\").\nprintln(twice(21)).")
-            .expect("главный");
+        std::fs::write(
+            dir.join("main.brev"),
+            "load(\"lib.brev\").\nprintln(twice(21)).",
+        )
+        .expect("главный");
         let entry = dir.join("main.brev");
         let mut loader = |name: &str| std::fs::read_to_string(name).map_err(|e| e.to_string());
         let bundled = bundle(&entry, &mut loader).expect("сборка");
-        assert!(bundled.contains("twice(x) = x * 2"), "нет функции: {bundled}");
-        assert!(bundled.contains("println(twice(21))"), "нет вызова: {bundled}");
+        assert!(
+            bundled.contains("twice(x) = x * 2"),
+            "нет функции: {bundled}"
+        );
+        assert!(
+            bundled.contains("println(twice(21))"),
+            "нет вызова: {bundled}"
+        );
         assert!(!bundled.contains("load("), "остался load: {bundled}");
     }
 
@@ -1422,7 +1506,12 @@ mod tests {
     fn macro_template_keeps_unquotes() {
         let p = parse_ok("macro unless(c t) = `(if ,c nil ,t).");
         match &p.items[0] {
-            Item::Macro { name, params, template, .. } => {
+            Item::Macro {
+                name,
+                params,
+                template,
+                ..
+            } => {
                 assert_eq!(&**name, "unless");
                 assert_eq!(params.len(), 2);
                 assert_eq!(template.to_string(), "(if unquote(c) nil unquote(t))");
@@ -1460,7 +1549,10 @@ mod tests {
     #[test]
     fn argument_list_closes_by_arity() {
         // no closing paren anywhere, two calls, infix between them
-        assert_eq!(body_of("x = area(2 3) + area(4 5)."), "(+ area(2 3) area(4 5))");
+        assert_eq!(
+            body_of("x = area(2 3) + area(4 5)."),
+            "(+ area(2 3) area(4 5))"
+        );
     }
 
     #[test]
@@ -1495,10 +1587,7 @@ mod tests {
 
     #[test]
     fn if_then_else() {
-        assert_eq!(
-            body_of("x = if a > 1 then b else c."),
-            "(if (> a 1) b c)"
-        );
+        assert_eq!(body_of("x = if a > 1 then b else c."), "(if (> a 1) b c)");
     }
 
     #[test]

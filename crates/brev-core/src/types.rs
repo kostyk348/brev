@@ -85,7 +85,12 @@ fn mismatch(what: &str, expected: &str, got: Ty, line: u32) -> Diag {
     diag(
         "E-TYPE",
         line,
-        format!("{}: требуется {}, а выражение имеет тип {}", what, expected, got.name()),
+        format!(
+            "{}: требуется {}, а выражение имеет тип {}",
+            what,
+            expected,
+            got.name()
+        ),
         "проверяются только очевидные случаи: литералы и встроенные функции",
     )
 }
@@ -200,11 +205,22 @@ fn infer(form: &Val, line: u32, diags: &mut Vec<Diag>) -> Ty {
                     if let Some(cond) = items.get(1) {
                         let cond_ty = infer(cond, line, diags);
                         if cond_ty.known() && !matches!(cond_ty, Ty::Bool | Ty::Nil) {
-                            diags.push(mismatch("условие `if`", "логическое значение", cond_ty, line));
+                            diags.push(mismatch(
+                                "условие `if`",
+                                "логическое значение",
+                                cond_ty,
+                                line,
+                            ));
                         }
                     }
-                    let a = items.get(2).map(|v| infer(v, line, diags)).unwrap_or(Ty::Any);
-                    let b = items.get(3).map(|v| infer(v, line, diags)).unwrap_or(Ty::Any);
+                    let a = items
+                        .get(2)
+                        .map(|v| infer(v, line, diags))
+                        .unwrap_or(Ty::Any);
+                    let b = items
+                        .get(3)
+                        .map(|v| infer(v, line, diags))
+                        .unwrap_or(Ty::Any);
                     if a == b {
                         a
                     } else {
@@ -252,9 +268,8 @@ fn infer(form: &Val, line: u32, diags: &mut Vec<Diag>) -> Ty {
                     }
                     Ty::Str
                 }
-                "matches?" | "contains?" | "starts?" | "ends?" | "exists?" | "is_dir?" | "is_file?" => {
-                    Ty::Bool
-                }
+                "matches?" | "contains?" | "starts?" | "ends?" | "exists?" | "is_dir?"
+                | "is_file?" => Ty::Bool,
                 "abs" | "round" | "floor" | "ceil" | "min" | "max" => {
                     let got = arg_type(items, 0, line, diags);
                     if got.known() && !got.is_number() && got != Ty::List {
@@ -309,14 +324,15 @@ mod tests {
 
     fn errors(source: &str) -> Vec<String> {
         let program = parse(source).expect("разбор");
-        typecheck_local(&program).into_iter().map(|d| d.msg).collect()
+        typecheck_local(&program)
+            .into_iter()
+            .map(|d| d.msg)
+            .collect()
     }
 
     #[test]
     fn catches_obvious_mismatches() {
-        let found = errors(
-            "a = \"текст\" + 5.\nb = upper(42).\nc = len(3).\nd = map(1 \\(x) x).",
-        );
+        let found = errors("a = \"текст\" + 5.\nb = upper(42).\nc = len(3).\nd = map(1 \\(x) x).");
         assert_eq!(found.len(), 4, "нашли: {:?}", found);
         assert!(found.iter().any(|m| m.contains("`upper`")));
         assert!(found.iter().any(|m| m.contains("`len`")));

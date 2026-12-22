@@ -34,7 +34,8 @@ pub fn declared_effects(program: &parse::Program) -> Vec<String> {
 
 /// Исполнить программу из сети. `Err` — отказ (эффекты, разбор, статика).
 pub fn run_pure(source: &str) -> Result<String, String> {
-    let program = parse::parse(source).map_err(|error| format!("{} (строка {})", error.msg, error.line.unwrap_or(0)))?;
+    let program = parse::parse(source)
+        .map_err(|error| format!("{} (строка {})", error.msg, error.line.unwrap_or(0)))?;
     let effects = declared_effects(&program);
     if !effects.is_empty() {
         return Err(format!(
@@ -84,7 +85,11 @@ font-family:ui-monospace,monospace}pre{background:#f4f4f4;padding:1rem;overflow:
 <p><button>выполнить</button></p></form><p>API: <code>POST /run</code> с телом-программой → JSON.</p>";
 
 /// Один запрос: `<метод> <путь>` + тело. Возвращает статус и тело ответа.
-pub fn handle_request(method: &str, path: &str, body: &str) -> (&'static str, &'static str, String) {
+pub fn handle_request(
+    method: &str,
+    path: &str,
+    body: &str,
+) -> (&'static str, &'static str, String) {
     match (method, path) {
         ("GET", "/") => ("200 OK", "text/html; charset=utf-8", PAGE.to_string()),
         ("POST", "/run") => {
@@ -102,8 +107,16 @@ pub fn handle_request(method: &str, path: &str, body: &str) -> (&'static str, &'
                 ),
             }
         }
-        ("GET", _) => ("404 Not Found", "application/json", "{\"ok\":false,\"error\":\"нет такого пути\"}".to_string()),
-        _ => ("405 Method Not Allowed", "application/json", "{\"ok\":false,\"error\":\"только GET / и POST /run\"}".to_string()),
+        ("GET", _) => (
+            "404 Not Found",
+            "application/json",
+            "{\"ok\":false,\"error\":\"нет такого пути\"}".to_string(),
+        ),
+        _ => (
+            "405 Method Not Allowed",
+            "application/json",
+            "{\"ok\":false,\"error\":\"только GET / и POST /run\"}".to_string(),
+        ),
     }
 }
 
@@ -183,7 +196,11 @@ mod tests {
 
     #[test]
     fn pure_program_runs_over_http() {
-        let (status, kind, body) = handle_request("POST", "/run", "sum_to(n) = 0 when n = 0. sum_to(n) = n + sum_to(n - 1). sum_to(100).");
+        let (status, kind, body) = handle_request(
+            "POST",
+            "/run",
+            "sum_to(n) = 0 when n = 0. sum_to(n) = n + sum_to(n - 1). sum_to(100).",
+        );
         assert_eq!(status, "200 OK");
         assert_eq!(kind, "application/json");
         assert!(body.contains("\"ok\":true"), "тело: {body}");
@@ -200,13 +217,15 @@ mod tests {
 
     #[test]
     fn process_effects_are_refused_too() {
-        let (_, _, body) = handle_request("POST", "/run", "caps(:proc). exec(\"sh\" \"-c\" \"id\").");
+        let (_, _, body) =
+            handle_request("POST", "/run", "caps(:proc). exec(\"sh\" \"-c\" \"id\").");
         assert!(body.contains("эффекты запрещены"), "тело: {body}");
     }
 
     #[test]
     fn form_body_is_decoded() {
-        let (status, _, body) = handle_request("POST", "/run", "src=f%28x%29+%3D+x+%2A+2.%0Af%285%29.");
+        let (status, _, body) =
+            handle_request("POST", "/run", "src=f%28x%29+%3D+x+%2A+2.%0Af%285%29.");
         assert_eq!(status, "200 OK");
         assert!(body.contains("10"), "тело: {body}");
     }
@@ -222,6 +241,9 @@ mod tests {
     fn index_and_unknown_paths() {
         assert_eq!(handle_request("GET", "/", "").0, "200 OK");
         assert_eq!(handle_request("GET", "/nope", "").0, "404 Not Found");
-        assert_eq!(handle_request("PUT", "/run", "").0, "405 Method Not Allowed");
+        assert_eq!(
+            handle_request("PUT", "/run", "").0,
+            "405 Method Not Allowed"
+        );
     }
 }

@@ -1,0 +1,15 @@
+# lang.brev — records, macros, cond: more of the language under `brev test`.
+# Run from the repository root: brev test examples/tests/lang.brev
+record Point(x y).
+
+grade(n) = cond n >= 90 then "A" n >= 75 then "B" else "F".
+even?(x) = x % 2 = 0.
+macro twice(x) = `(+ ,x ,x).
+
+test record_fields() = Point(3 4):x + Point(3 4):y = 7.
+test record_is_a_dict() = get(:x Point(1 2)) = 1.
+test record_arity_is_checked() = get("code" attempt(\() Point(1))) = "E-ARITY".
+test cond_picks_first_true() = grade(95) + grade(80) + grade(10) = "ABF".
+test cond_without_match_is_nil() = not (grade(0) = 0).
+test macro_expands() = twice(21) = 42.
+test pipe_filter_reduce() = (range(0 10)|filter(even?)|reduce(add 0)) = 20.
