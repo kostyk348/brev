@@ -263,7 +263,7 @@ fn special(vm: &mut Vm, name: &str, args: &[Val], env: &Env) -> Option<Result<Va
         "cond" => cond_form(vm, args, env),
         // `\`form` вне определения макроса: строит данные, вычисляя `,expr`.
         "quasiquote" => quasi_value(vm, &args[0], env),
-        "lambda" => lambda_form(args, env),
+        "lambda" => lambda_form(vm, args, env),
         "and" => and_form(vm, args, env),
         "or" => or_form(vm, args, env),
         "caps" => caps_form(vm, args),
@@ -334,7 +334,7 @@ fn if_form(vm: &mut Vm, args: &[Val], env: &Env) -> Result<Val, Error> {
     }
 }
 
-fn lambda_form(args: &[Val], env: &Env) -> Result<Val, Error> {
+fn lambda_form(vm: &Vm, args: &[Val], env: &Env) -> Result<Val, Error> {
     if args.len() != 2 {
         return Err(arity_err("lambda", 2, args.len()));
     }
@@ -349,6 +349,7 @@ fn lambda_form(args: &[Val], env: &Env) -> Result<Val, Error> {
             other => return Err(type_err("lambda", "symbols as parameters", other)),
         }
     }
+    let names: Vec<String> = params.iter().map(|p| p.to_string()).collect();
     Ok(Val::Fn(Rc::new(Closure {
         name: Rc::from("<lambda>"),
         clauses: vec![FnClause {
@@ -356,7 +357,18 @@ fn lambda_form(args: &[Val], env: &Env) -> Result<Val, Error> {
             variadic: false,
             guard: None,
             body: args[1].clone(),
-            code: None,
+            // Тело лямбды компилируется тем же компилятором, что и клауза:
+            // это делает пайплайн `xs|map(\(x) ...)` быстрым путём VM.
+            // Формы типа вложенной лямбды/quote дают Err — откат на дерево.
+            code: if vm.vm_disabled {
+                None
+            } else {
+                let macros: Vec<String> =
+                    vm.macros.iter().map(|(name, _, _)| name.clone()).collect();
+                crate::bytecode::compile(&args[1], &names, &macros)
+                    .ok()
+                    .map(std::rc::Rc::new)
+            },
         }],
         env: env.clone(),
     })))
@@ -484,6 +496,52 @@ pub fn expand(template: &Val, bindings: &[(String, Val)]) -> Result<Val, Error> 
 pub fn apply(vm: &mut Vm, f: Val, args: Vec<Val>, env: &Env) -> Result<Val, Error> {
     match f {
         Val::Fn(c) => {
+            // Быстрый путь вызова: ровно одна клауза, без охраны, не variadic,
+            // арность совпала, тело уже в байткоде. Параметры VM берёт из среза
+            // `args` (Instr::Local), глобали — по цепочке окружения замыкания,
+            // поэтому Scope::child + bind_params на каждый вызов не нужны.
+            let fast = if c.clauses.len() == 1 {
+                let cl = &c.clauses[0];
+                cl.guard.is_none()
+                    && !cl.variadic
+                    && cl.params.len() == args.len()
+                    && cl.code.is_some()
+            } else {
+                false
+            };
+            if fast {
+                let cl = &c.clauses[0];
+                let code = cl.code.as_ref().unwrap();
+                if vm.depth >= vm.max_depth.min(vm.stack_ceiling) {
+                    let ceiling = vm.max_depth.min(vm.stack_ceiling);
+                    let why = if vm.max_depth > vm.stack_ceiling {
+                        format!("stack ceiling {} (raise it with `--stack-mb`)", vm.stack_ceiling)
+                    } else {
+                        format!("--max-depth {}", vm.max_depth)
+                    };
+                    return Err(Error::new(
+                        ErrKind::Depth,
+                        format!("recursion depth {} exceeded ({})", ceiling, why),
+                    )
+                    .hint("rewrite with an accumulator, or raise `--max-depth` / `--stack-mb`"));
+                }
+                vm.depth += 1;
+                if vm.trace {
+                    eprintln!("{}{}/{}", "  ".repeat(vm.depth as usize), c.name, args.len());
+                }
+                let r = crate::bytecode::run(vm, code, &args, &c.env);
+                vm.depth -= 1;
+                return match r {
+                    // Безопасный откат на полное дерево (макрос или имя,
+                    // появившееся позже) — как в общем пути ниже.
+                    Err(error) if matches!(error.kind, ErrKind::Unbound | ErrKind::Runtime) => {
+                        let call_env = value::Scope::child(Some(c.env.clone()));
+                        bind_params(&call_env, cl, &args);
+                        eval(vm, &cl.body, &call_env)
+                    }
+                    other => other,
+                };
+            }
             if vm.depth >= vm.max_depth.min(vm.stack_ceiling) {
                 let ceiling = vm.max_depth.min(vm.stack_ceiling);
                 let why = if vm.max_depth > vm.stack_ceiling {
@@ -643,10 +701,23 @@ pub(crate) fn call_builtin_public(
     args: Vec<Val>,
     env: &Env,
 ) -> Result<Val, Error> {
-    let name = crate::builtins::BUILTINS
+    let def = crate::builtins::BUILTINS
         .get(index)
-        .map(|def| def.name)
         .ok_or_else(|| Error::new(ErrKind::Runtime, format!("нет встроенной функции #{}", index)))?;
+    // Гейт capability обязателен на пути байткода: `Instr::Builtin` шёл мимо
+    // проверки в `apply`, и `f(x) = now().` исполнялся без `caps(:time)`.
+    // Замер (7 пар, вперемешку): проверка не стоит ничего (~1 мс на 200k вызовов).
+    if !vm.permits(def.cap) {
+        return Err(Error::new(
+            ErrKind::Capability,
+            format!("`{}` requires capability :{}", def.name, def.cap.key()),
+        )
+        .hint(format!(
+            "declare it at the top of the module: caps(:{}).",
+            def.cap.key()
+        )));
+    }
+    let name = def.name;
     call_builtin(vm, name, args, env)
 }
 
