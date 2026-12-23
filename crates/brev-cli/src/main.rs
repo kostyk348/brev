@@ -19,13 +19,13 @@ fn usage() {
         "brev {v} — clause syntax, agent-native, hot reload\n\
          \n\
          USAGE\n\
-         \x20 brev run <file.brev> [--fuel N] [--max-depth N] [--trace] [--print] [--json] [-- args...]\n\
+         \x20 brev run <file.brev> [--fuel N] [--max-depth N] [--trace] [--print] [--json] [--assert[=pre|post|all]] [-- args...]\n\
          \x20 brev eval \"<source>\"          source may omit the final `.`\n\
          \x20 brev repl                     live image: clauses redefined in place\n\
          \x20 brev watch <file.brev>         reload on save, keep the image\n\
          \x20 brev fmt <file> [--write|--check]  canonical form (idempotent)\n\
          \x20 brev dump <file> [--out img]   live image back to source\n\
-         \x20 brev check <file.brev> [--json] [--fix] static diagnostics\n\
+         \x20 brev check <file.brev> [--json] [--fix] [--totality] [--contracts] static diagnostics + per-def profiles\n\
          \x20 brev test <file.brev>... [--json] [--fuel N]  in-language test suite\n\
          \x20 brev tokens <file...> [--json] token budget of a source\n\
          \x20 brev caps                     list capabilities\n\
@@ -54,6 +54,9 @@ struct Opts {
     types: bool,
     relaxed: bool,
     no_vm: bool,
+    totality: bool,
+    contracts: bool,
+    assert_mode: Option<u8>,
     out: Option<String>,
     positional: Vec<String>,
     passthrough: Vec<String>,
@@ -72,6 +75,9 @@ fn parse_opts(args: &[String]) -> Opts {
         types: false,
         relaxed: false,
         no_vm: false,
+        totality: false,
+        contracts: false,
+        assert_mode: None,
         out: None,
         positional: Vec::new(),
         passthrough: Vec::new(),
@@ -112,6 +118,19 @@ fn parse_opts(args: &[String]) -> Opts {
             "--types" => o.types = true,
             "--relaxed" => o.relaxed = true,
             "--no-vm" => o.no_vm = true,
+            "--totality" => o.totality = true,
+            "--contracts" => o.contracts = true,
+            "--assert" => o.assert_mode = Some(3),
+            other if other.starts_with("--assert=") => {
+                let v = &other["--assert=".len()..];
+                o.assert_mode = Some(match v {
+                    "pre" | "needs" | "require" => 1,
+                    "post" | "ensures" | "ensure" => 2,
+                    "all" | "on" | "yes" => 3,
+                    "off" | "none" | "no" => 0,
+                    _ => 3,
+                });
+            }
             other => o.positional.push(other.to_string()),
         }
         i += 1;
@@ -141,6 +160,9 @@ fn make_vm(o: &Opts) -> Vm {
     }
     vm.trace = o.trace;
     vm.args = o.passthrough.clone();
+    if let Some(m) = o.assert_mode {
+        vm.assert_mode = m;
+    }
     vm
 }
 
@@ -683,7 +705,14 @@ fn cmd_check(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let mut report = check::check(&program);
+    let mut report = check::check_with_opts(
+        &program,
+        std::path::Path::new(&path).parent(),
+        brev_core::effects::Opts {
+            totality: o.totality,
+            contracts: o.contracts,
+        },
+    );
     // W3: строгая линза типов по умолчанию (E-TYPE + E-DYN); relaxed — флаг.
     let type_diags = if o.relaxed {
         brev_core::types::typecheck_relaxed(&program)
@@ -708,7 +737,14 @@ fn cmd_check(args: &[String]) -> i32 {
         }
         match parse::parse(&fixed) {
             Ok(p2) => {
-                report = check::check(&p2);
+                report = check::check_with_opts(
+                    &p2,
+                    std::path::Path::new(&path).parent(),
+                    brev_core::effects::Opts {
+                        totality: o.totality,
+                        contracts: o.contracts,
+                    },
+                );
                 println!("fix: added {}", line.trim_end());
             }
             Err(e) => {

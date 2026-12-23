@@ -57,6 +57,24 @@ pub fn format_program(p: &Program) -> String {
                 }
                 out.push_str(".\n");
             }
+            Item::Contract {
+                name,
+                needs,
+                ensures,
+                ..
+            } => {
+                out.push_str("contract ");
+                out.push_str(name);
+                if let Some(n) = needs {
+                    out.push_str(" needs ");
+                    expr(n, 0, &mut out);
+                }
+                if let Some(e) = ensures {
+                    out.push_str(" ensures ");
+                    expr(e, 0, &mut out);
+                }
+                out.push_str(".\n");
+            }
             Item::Binding { name, body, .. } => {
                 out.push_str(name);
                 out.push_str(" = ");
@@ -70,6 +88,14 @@ pub fn format_program(p: &Program) -> String {
         }
     }
     out
+}
+
+/// Canonical text of one expression — used by diagnostics that quote a guard,
+/// a contract clause or an argument (`verify`/`effects`).
+pub fn render_expr(v: &Val) -> String {
+    let mut s = String::new();
+    expr(v, 0, &mut s);
+    s
 }
 
 /// Dump the live image as source. Sorted by name, so two runs are byte-identical.
@@ -338,6 +364,17 @@ fn render(v: &Val) -> (String, u8) {
                 s.push_str(") ");
                 expr(&items[2], 0, &mut s);
                 return (s, 7);
+            }
+            // `x is int` — the surface form of `is(x :int)`. Printing the call
+            // form would not re-parse: `n :int` is parsed as field access.
+            if name == "is" && items.len() == 3 {
+                if let Val::Key(k) = &items[2] {
+                    let mut s = String::new();
+                    expr(&items[1], 3, &mut s);
+                    s.push_str(" is ");
+                    s.push_str(k);
+                    return (s, 3);
+                }
             }
             if let Some(p) = op_prec(name) {
                 if items.len() == 3 {

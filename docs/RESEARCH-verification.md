@@ -289,3 +289,47 @@ crates/brev-core/src/
 - *Teaching DbC using Snap!* (arXiv 2107.05679) — современная сводка: runtime assertion checking vs. deductive verification, роль Boogie/wp.
 - D. Leijen, *Koka: Programming with Row Polymorphic Effect Types* (arXiv 1406.2061) — total/exn/div/alloc-эффекты, полиморфизм по строкам; именно `div` связывает termination и систему эффектов.
 - *Type directed compilation of row-typed algebraic effects* (POPL 2017) и *Rows and Capabilities as Modal Effects* (POPL 2026) — почему для first-order клей-языка достаточно capabilities/monotonic-set эффектов, а row-polymorphism — опция, а не необходимость.
+
+---
+
+## 7. Статус реализации (W4)
+
+Реализовано без крейтов, база 688b957; файлы: `crates/brev-core/src/verify.rs`
+(разностная логика/DBM, DNF-охран, полнота со свидетелем, назад-достижимость базы,
+контрактные проверки), `sct.rs` (size-change графы, замыкание, идемпотентные графы,
+свидетель-путь), `effects.rs` (фиксированная точка эффектов, `exn`, `div`/`total`,
+профили и диагностики). Синтаксис `contract f needs … ensures … .` и оператор
+`x is int` — новые формы, проведённые через parse/fmt/check/lsp/eval/VM/дифтест.
+
+Фазы из §5 закрыты так:
+
+1. **Эффекты** — `defs[]` в `check --json` (и строки в текстовом `check`):
+   `{name, arity, effects, effect-poly, exn, total, div, contract}`. Фиксированная
+   точка по графу вызовов (включая `load`-модули), HOF-параметр/`eval`/неизвестное
+   имя → `∀` + `effect-poly:true`; лямбда-колбэк сохраняет конкретный эффект.
+2. **Exhaustiveness** — `W-PARTIAL` (warning) со свидетелем: `sum(n)` без
+   отрицательных → `sum(-1)` (назад-достижимость базы: диспетчер-то полон, но
+   `n = -1` не доходит до базы). Для `fact`/`fib` — тишина. `W-GUARDFALL` снимается
+   для функций, где семантика доказала полноту. Нелинейные/opaque охраны → `unknown`,
+   без диагностики; `x % 2 = 0` и строковые предикаты — opaque.
+3. **Termination** — `sct.rs`: дуги `x` (≤), `x - c`, `x + c` с отр. суммой,
+   `slice(x 1 …)`, `x / 2` при `needs x >= 0`, lambda-элемент `map`/`filter`/`reduce`
+   как строгий подтерм; замыкание композицией; идемпотентные `f → f` → строгая
+   диагональ. `spin(n + 1)` → `W-TERM` со свидетелем-путём (взаимная рекурсия:
+   `even → odd → even`). Выбран **W-TERM** (warning), а не E-TERM: SCT доказывает
+   завершение или «не доказано», но не расходимость. Флаг `--totality`.
+4. **Контракты** — `needs`/`ensures` (Eiffel-уровни), `ensures` в JSON со статусом
+   `proven`/`unproven`/`failed` (wp только для констант/аффинных тел), `E-CONTRACT`
+   с контрпримером на вызове, `W-CONTRACT-UNPROVEN` для невыводимого; `--contracts`.
+   Динамика — `--assert[=needs|ensures|all|off]` → `E-ASSERT` (не ловится `attempt`);
+   при включённом assert контрактные функции идут мимо быстрого пути VM, поэтому
+   дерево и байткод ведут себя одинаково.
+5. **Сборка** — `check --totality --contracts`: `examples/verify.brev` чист;
+   `examples/lib` под `--totality` даёт 2 честных `W-TERM` (`chunk` — `slice` со
+   сдвигом-переменной, `pow_int` — `flipped(e)`), это объявленная граница.
+
+Чего статически НЕ доказывается (честно): нелинейная арифметика, `%`, `x / 2` без
+`needs x >= 0`, пользовательские предикаты и строковые/списочные условия в охранах
+(opaque), `ensures` для рекурсивных/нелинейных тел, `x - c` ниже нуля (считается
+убыванием по ℕ; такие входы ловит `W-PARTIAL`/`needs`), `flipped(e)`/`n % m` в SCT,
+контракты при структурных паттернах в голове (только warning-заглушка).

@@ -59,6 +59,19 @@ pub struct Vm {
     pub call_ics: HashMap<u32, CallIC>,
     /// Эпоха загрузки: инвалидирует inline-кеши при любой перезаписи образа.
     pub def_epoch: u64,
+    /// W4: контракты функций (`contract f needs … ensures …`) — для `--assert`.
+    pub contracts: HashMap<String, ContractSpec>,
+    /// W4 `--assert`: 0 выкл, 1 needs, 2 ensures, 3 оба (уровни Eiffel).
+    pub assert_mode: u8,
+}
+
+/// Контракт функции в рантайме: имена параметров (из головы первой клаузы)
+/// и формулы `needs`/`ensures` в виде данных.
+#[derive(Clone)]
+pub struct ContractSpec {
+    pub params: Vec<String>,
+    pub needs: Option<Val>,
+    pub ensures: Option<Val>,
 }
 
 impl Default for Vm {
@@ -88,6 +101,8 @@ impl Vm {
             // Эпоха начинается с 1: незаполненный кеш (epoch 0) всегда промах.
             def_epoch: 1,
             rng: 0x2545_F491_4F6C_DD1D,
+            contracts: HashMap::new(),
+            assert_mode: 0,
         }
     }
 
@@ -266,6 +281,38 @@ pub fn load(vm: &mut Vm, program: &Program, env: &Env) -> Result<Val, Error> {
             }
         }
     }
+    // W4: параметры контракта — имена слотов первой клаузы (для all-var головы
+    // это ровно имена параметров).
+    let mut sig_params: HashMap<String, Vec<String>> = HashMap::new();
+    for (name, cls) in &groups {
+        if let Some(cl) = cls.first() {
+            sig_params.insert(
+                name.to_string(),
+                cl.params.iter().map(|p| p.to_string()).collect(),
+            );
+        }
+    }
+    for item in &program.items {
+        if let Item::Contract {
+            name,
+            needs,
+            ensures,
+            ..
+        } = item
+        {
+            vm.contracts.insert(
+                name.to_string(),
+                ContractSpec {
+                    params: sig_params
+                        .get(&name.to_string())
+                        .cloned()
+                        .unwrap_or_default(),
+                    needs: needs.clone(),
+                    ensures: ensures.clone(),
+                },
+            );
+        }
+    }
     for (name, clauses) in groups {
         let tree = Rc::new(build_tree(&clauses));
         value::define_rc(
@@ -312,6 +359,7 @@ pub fn load(vm: &mut Vm, program: &Program, env: &Env) -> Result<Val, Error> {
                 vm.def_epoch += 1;
             }
             Item::Clause(_) => {}
+            Item::Contract { .. } => {}
             Item::Variant { .. } => {}
         }
     }
@@ -1506,10 +1554,25 @@ fn call_fast(vm: &mut Vm, c: &Rc<Closure>, cl: &FnClause, args: &[Val]) -> Resul
 pub fn apply(vm: &mut Vm, f: Val, args: Vec<Val>, env: &Env) -> Result<Val, Error> {
     match f {
         Val::Fn(c) => {
+            // W4 `--assert`: контракт проверяется на каждом вызове (Eiffel
+            // pre/post). Контракт отключает быстрый путь: иначе проверка
+            // потерялась бы на горячей форме.
+            let contract: Option<ContractSpec> = if vm.assert_mode != 0 {
+                vm.contracts.get(c.name.as_ref()).cloned()
+            } else {
+                None
+            };
+            if let Some(ct) = &contract {
+                if vm.assert_mode & 1 != 0 {
+                    check_contract(vm, &c, ct, &args, None)?;
+                }
+            }
             // Быстрый путь вызова: ровно одна клауза, без охраны, не variadic,
             // арность совпала, тело уже в байткоде.
-            if let Some(cl) = fast_clause(&c, args.len()) {
-                return call_fast(vm, &c, cl, &args);
+            if contract.is_none() {
+                if let Some(cl) = fast_clause(&c, args.len()) {
+                    return call_fast(vm, &c, cl, &args);
+                }
             }
             if vm.depth >= vm.max_depth.min(vm.stack_ceiling) {
                 let ceiling = vm.max_depth.min(vm.stack_ceiling);
@@ -1566,7 +1629,7 @@ pub fn apply(vm: &mut Vm, f: Val, args: Vec<Val>, env: &Env) -> Result<Val, Erro
                 }
             };
             vm.depth -= 1;
-            match result {
+            let out = match result {
                 Some(r) => r,
                 None => Err(Error::new(
                     ErrKind::Arity,
@@ -1577,7 +1640,15 @@ pub fn apply(vm: &mut Vm, f: Val, args: Vec<Val>, env: &Env) -> Result<Val, Erro
                     ),
                 )
                 .hint("add a clause for this arity, or a fallback clause without a guard")),
+            };
+            if let Some(ct) = &contract {
+                if vm.assert_mode & 2 != 0 {
+                    if let Ok(v) = &out {
+                        check_contract(vm, &c, ct, &args, Some(v))?;
+                    }
+                }
             }
+            out
         }
         Val::Builtin(i) => {
             let def = &BUILTINS[i];
@@ -1604,6 +1675,64 @@ pub fn apply(vm: &mut Vm, f: Val, args: Vec<Val>, env: &Env) -> Result<Val, Erro
         )
         .hint("the head of a call must be a function")),
     }
+}
+
+/// W4 `--assert`: проверить `needs` (`result = None`) или `ensures`
+/// (`result = Some`) на конкретном вызове. Нарушение — E-ASSERT (не ловится
+/// `attempt`/`try`: контракт — не исключение, а отказ дисциплины).
+fn check_contract(
+    vm: &mut Vm,
+    c: &Rc<Closure>,
+    ct: &ContractSpec,
+    args: &[Val],
+    result: Option<&Val>,
+) -> Result<(), Error> {
+    let (expr, is_post) = match (result.is_none(), &ct.needs, &ct.ensures) {
+        (true, Some(n), _) => (n, false),
+        (false, _, Some(e)) => (e, true),
+        _ => return Ok(()),
+    };
+    let chk = value::Scope::child(Some(c.env.clone()));
+    for (i, p) in ct.params.iter().enumerate() {
+        if p != "_" {
+            if let Some(v) = args.get(i) {
+                value::define(&chk, p, v.clone());
+            }
+        }
+    }
+    if let Some(r) = result {
+        value::define(&chk, "result", r.clone());
+    }
+    let ok = eval(vm, expr, &chk)?.truthy();
+    if ok {
+        return Ok(());
+    }
+    let call = render_call(&c.name, args);
+    let text = crate::fmt::render_expr(expr);
+    let msg = if is_post {
+        format!(
+            "`{}` violated its contract: ensures `{}` failed for {} = {}",
+            c.name,
+            text,
+            call,
+            result.map(|r| r.render()).unwrap_or_default()
+        )
+    } else {
+        format!(
+            "`{}` violated its contract: needs `{}` failed for {}",
+            c.name, text, call
+        )
+    };
+    Err(Error::new(ErrKind::Assert, msg).hint(if is_post {
+        "the body must return a value satisfying `ensures`, or relax the contract"
+    } else {
+        "call it only with arguments satisfying `needs`, or relax the contract"
+    }))
+}
+
+fn render_call(name: &str, args: &[Val]) -> String {
+    let parts: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    format!("{}({})", name, parts.join(" "))
 }
 
 fn all_ints(args: &[Val]) -> bool {
@@ -1964,14 +2093,16 @@ fn call_builtin(vm: &mut Vm, name: &str, args: &[Val], env: &Env) -> Result<Val,
             // HOF-мост без Vec на элемент (PERF §6.1): для быстрой формы замыкания
             // аргументы едут в одном переиспользуемом буфере на весь конвейер.
             if let Val::Fn(c) = &f {
-                if let Some(cl) = fast_clause(c, 1) {
-                    let mut buf: Vec<Val> = Vec::with_capacity(1);
-                    for it in items {
-                        buf.clear();
-                        buf.push(it);
-                        out.push(call_fast(vm, c, cl, &buf)?);
+                if vm.assert_mode == 0 {
+                    if let Some(cl) = fast_clause(c, 1) {
+                        let mut buf: Vec<Val> = Vec::with_capacity(1);
+                        for it in items {
+                            buf.clear();
+                            buf.push(it);
+                            out.push(call_fast(vm, c, cl, &buf)?);
+                        }
+                        return Ok(Val::list(out));
                     }
-                    return Ok(Val::list(out));
                 }
             }
             for it in items {
@@ -1984,16 +2115,18 @@ fn call_builtin(vm: &mut Vm, name: &str, args: &[Val], env: &Env) -> Result<Val,
             let items = need_list("filter", &args[1])?.to_vec();
             let mut out = Vec::new();
             if let Val::Fn(c) = &f {
-                if let Some(cl) = fast_clause(c, 1) {
-                    let mut buf: Vec<Val> = Vec::with_capacity(1);
-                    for it in items {
-                        buf.clear();
-                        buf.push(it.clone());
-                        if call_fast(vm, c, cl, &buf)?.truthy() {
-                            out.push(it);
+                if vm.assert_mode == 0 {
+                    if let Some(cl) = fast_clause(c, 1) {
+                        let mut buf: Vec<Val> = Vec::with_capacity(1);
+                        for it in items {
+                            buf.clear();
+                            buf.push(it.clone());
+                            if call_fast(vm, c, cl, &buf)?.truthy() {
+                                out.push(it);
+                            }
                         }
+                        return Ok(Val::list(out));
                     }
-                    return Ok(Val::list(out));
                 }
             }
             for it in items {
@@ -2009,15 +2142,17 @@ fn call_builtin(vm: &mut Vm, name: &str, args: &[Val], env: &Env) -> Result<Val,
             let mut acc = args[1].clone();
             let items = need_list("reduce", &args[2])?.to_vec();
             if let Val::Fn(c) = &f {
-                if let Some(cl) = fast_clause(c, 2) {
-                    let mut buf: Vec<Val> = Vec::with_capacity(2);
-                    for it in items {
-                        buf.clear();
-                        buf.push(acc.clone());
-                        buf.push(it);
-                        acc = call_fast(vm, c, cl, &buf)?;
+                if vm.assert_mode == 0 {
+                    if let Some(cl) = fast_clause(c, 2) {
+                        let mut buf: Vec<Val> = Vec::with_capacity(2);
+                        for it in items {
+                            buf.clear();
+                            buf.push(acc.clone());
+                            buf.push(it);
+                            acc = call_fast(vm, c, cl, &buf)?;
+                        }
+                        return Ok(acc);
                     }
-                    return Ok(acc);
                 }
             }
             for it in items {
@@ -2189,6 +2324,38 @@ fn call_builtin(vm: &mut Vm, name: &str, args: &[Val], env: &Env) -> Result<Val,
             Ok(Val::Nil)
         }
         "type" => Ok(Val::string(args[0].type_name())),
+        "is" => {
+            let Val::Key(t) = &args[1] else {
+                return Err(Error::new(
+                    ErrKind::Type,
+                    "`is` expects a type keyword as the second argument",
+                )
+                .hint("`x is int` (parsed as is(x :int)), or is(x :list)"));
+            };
+            let yes = match &**t {
+                "int" => matches!(args[0], Val::Int(_)),
+                "nat" => matches!(args[0], Val::Int(i) if i >= 0),
+                "pos" => matches!(args[0], Val::Int(i) if i > 0),
+                "float" => matches!(args[0], Val::Flt(_)),
+                "num" => matches!(args[0], Val::Int(_) | Val::Flt(_)),
+                "str" => matches!(args[0], Val::Str(_)),
+                "bool" => matches!(args[0], Val::Bool(_)),
+                "nil" => matches!(args[0], Val::Nil),
+                "list" => matches!(args[0], Val::List(_)),
+                "map" => matches!(args[0], Val::Map(_)),
+                "key" => matches!(args[0], Val::Key(_)),
+                "sym" => matches!(args[0], Val::Sym(_)),
+                "fn" => matches!(args[0], Val::Fn(_) | Val::Builtin(_)),
+                other => {
+                    return Err(Error::new(
+                        ErrKind::Type,
+                        format!("unknown type predicate `:{}`", other),
+                    )
+                    .hint("known: int nat pos float num str bool nil list map key sym fn"))
+                }
+            };
+            Ok(Val::Bool(yes))
+        }
         "eval" => {
             let form = args[0].clone();
             eval(vm, &form, env)

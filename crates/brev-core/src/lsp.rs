@@ -279,6 +279,9 @@ pub fn completion_items(text: &str) -> Vec<(String, &'static str)> {
                 crate::parse::Item::Macro { name, .. } => {
                     items.push((name.to_string(), "function"))
                 }
+                crate::parse::Item::Contract { name, .. } => {
+                    items.push((name.to_string(), "function"))
+                }
                 crate::parse::Item::Expr(_) => {}
             }
         }

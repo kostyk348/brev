@@ -492,6 +492,14 @@ pub struct Clause {
 
 pub enum Item {
     Clause(Clause),
+    /// `contract f needs … ensures … .` — контракт функции (W4). Не исполняется
+    /// в обычном режиме; `--assert` проверяет пре-/постусловия на вызове.
+    Contract {
+        name: Rc<str>,
+        needs: Option<Val>,
+        ensures: Option<Val>,
+        line: u32,
+    },
     /// `record Point(x y).` — объявление формы; `Point(1 2)` строит словарь,
     /// `p:x` читает поле.
     Record {
@@ -543,6 +551,7 @@ impl Program {
                 Item::Record { name, .. } => out.push(name.to_string()),
                 Item::Variant { name, .. } => out.push(name.to_string()),
                 Item::Binding { name, .. } => out.push(name.to_string()),
+                Item::Contract { .. } => {}
                 Item::Expr(_) => {}
             }
         }
@@ -834,6 +843,63 @@ impl Parser {
 
     fn item(&mut self) -> Result<Item, Error> {
         let line = self.line();
+        // `contract fact needs n >= 0 and n is int ensures result >= 1.` — W4.
+        // Разбирается до клауз: `needs`/`ensures` — обычные имена, роль задаёт
+        // позиция после `contract <имя>`.
+        if matches!(self.peek(), Tok::Name(n) if &**n == "contract") {
+            if let Tok::Name(cname) = self.at(1).clone() {
+                if matches!(self.at(2), Tok::Name(k) if &**k == "needs" || &**k == "ensures") {
+                    self.bump(); // contract
+                    self.bump(); // имя функции
+                    let mut needs: Option<Val> = None;
+                    let mut ensures: Option<Val> = None;
+                    loop {
+                        let kw = match self.peek() {
+                            Tok::Name(k) if &**k == "needs" => "needs",
+                            Tok::Name(k) if &**k == "ensures" => "ensures",
+                            _ => break,
+                        };
+                        self.bump();
+                        if kw == "needs" {
+                            if needs.is_some() {
+                                return Err(Error::new(
+                                    ErrKind::Read,
+                                    "duplicate `needs` in a contract",
+                                )
+                                .at(self.line())
+                                .hint("one `needs` and one `ensures` per contract"));
+                            }
+                            needs = Some(self.expr()?);
+                        } else {
+                            if ensures.is_some() {
+                                return Err(Error::new(
+                                    ErrKind::Read,
+                                    "duplicate `ensures` in a contract",
+                                )
+                                .at(self.line())
+                                .hint("one `needs` and one `ensures` per contract"));
+                            }
+                            ensures = Some(self.expr()?);
+                        }
+                    }
+                    if needs.is_none() && ensures.is_none() {
+                        return Err(Error::new(
+                            ErrKind::Read,
+                            "empty contract: need `needs` or `ensures`",
+                        )
+                        .at(line)
+                        .hint("contract fact needs n >= 0 ensures result >= 1."));
+                    }
+                    self.dot()?;
+                    return Ok(Item::Contract {
+                        name: cname,
+                        needs,
+                        ensures,
+                        line,
+                    });
+                }
+            }
+        }
         // `variant Opt(some(x) none).` — объявление суммы типов (W3).
         if matches!(self.peek(), Tok::Name(n) if &**n == "variant") {
             if let Tok::Name(name) = self.at(1).clone() {
@@ -1451,6 +1517,27 @@ impl Parser {
 
     fn cmp_expr(&mut self) -> Result<Val, Error> {
         let left = self.pipe()?;
+        // `x is int` — числовой предикат-домен (W4): разворачивается в
+        // `is(x :int)`, чтобы у формы был один рантайм и один тип (builtin `is`).
+        if matches!(self.peek(), Tok::Name(n) if &**n == "is") {
+            self.bump();
+            return match self.peek().clone() {
+                Tok::Name(ty) => {
+                    self.bump();
+                    Ok(Val::list(vec![
+                        Val::sym("is"),
+                        left,
+                        Val::Key(Rc::from(ty.as_ref())),
+                    ]))
+                }
+                other => Err(Error::new(
+                    ErrKind::Read,
+                    format!("expected a type name after `is`, got {:?}", other),
+                )
+                .at(self.line())
+                .hint("`x is int`, `x is nat` (int >= 0), `x is pos` (int > 0)")),
+            };
+        }
         let op = match self.peek() {
             Tok::Op(o) if matches!(*o, "=" | "<" | "<=" | ">" | ">=") => Some(*o),
             _ => None,
@@ -2177,6 +2264,7 @@ mod tests {
             Item::Macro { template, .. } => template.to_string(),
             Item::Record { name, .. } => name.to_string(),
             Item::Variant { name, .. } => name.to_string(),
+            Item::Contract { name, .. } => name.to_string(),
             Item::Expr(e) => e.to_string(),
         }
     }

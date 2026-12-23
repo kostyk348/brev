@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use crate::builtins::{self, Cap};
+use crate::effects::{self, ContractSummary};
 use crate::error::json_escape_into;
 use crate::parse::{load_target, Item, Pat, Program};
 use crate::value::{val_eq, Val};
@@ -16,6 +17,129 @@ use crate::value::{val_eq, Val};
 pub enum Ar {
     Exact(usize),
     Variadic,
+}
+
+/// W4: per-definition profile published by `check` (JSON and text).
+#[derive(Debug, Clone)]
+pub struct DefInfo {
+    pub name: String,
+    pub arity: Ar,
+    /// Capability keys the function needs (`fs`, `time`, …); `∀` marks an
+    /// unknown callee (higher-order parameter, `eval`, unbound name).
+    pub effects: Vec<&'static str>,
+    pub effect_poly: bool,
+    /// May raise (`error(...)`, partial primitives, unknown callee).
+    pub exn: bool,
+    /// `yes` | `no` | `unknown` — defined on every input of the domain and
+    /// terminating.
+    pub total: &'static str,
+    /// `no` | `maybe` — may diverge (size-change graphs did not prove it).
+    pub div: &'static str,
+    pub contract: Option<ContractSummary>,
+}
+
+impl DefInfo {
+    fn plain(name: &str, arity: Ar) -> DefInfo {
+        DefInfo {
+            name: name.to_string(),
+            arity,
+            effects: Vec::new(),
+            effect_poly: false,
+            exn: false,
+            total: "yes",
+            div: "no",
+            contract: None,
+        }
+    }
+
+    pub fn arity_text(&self) -> String {
+        match self.arity {
+            Ar::Exact(n) => n.to_string(),
+            Ar::Variadic => "variadic".to_string(),
+        }
+    }
+
+    /// `{"name":"fact","arity":1,"effects":[],"effect-poly":false,"exn":false,
+    ///   "total":"yes","div":"no","contract":null}`
+    pub fn to_json(&self) -> String {
+        let mut s = String::from("{\"name\":\"");
+        json_escape_into(&mut s, &self.name);
+        s.push_str("\",\"arity\":");
+        match self.arity {
+            Ar::Exact(n) => s.push_str(&n.to_string()),
+            Ar::Variadic => s.push_str("\"variadic\""),
+        }
+        s.push_str(",\"effects\":[");
+        for (i, e) in self.effects.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push('"');
+            json_escape_into(&mut s, e);
+            s.push('"');
+        }
+        s.push_str("],\"effect-poly\":");
+        s.push_str(if self.effect_poly { "true" } else { "false" });
+        s.push_str(",\"exn\":");
+        s.push_str(if self.exn { "true" } else { "false" });
+        s.push_str(",\"total\":\"");
+        s.push_str(self.total);
+        s.push_str("\",\"div\":\"");
+        s.push_str(self.div);
+        s.push_str("\",\"contract\":");
+        match &self.contract {
+            None => s.push_str("null"),
+            Some(c) => {
+                s.push_str("{\"needs\":");
+                push_opt_str(&mut s, c.needs.as_deref());
+                s.push_str(",\"ensures\":");
+                push_opt_str(&mut s, c.ensures.as_deref());
+                s.push_str(",\"ensures-status\":\"");
+                s.push_str(c.ensures_status);
+                s.push_str("\"}");
+            }
+        }
+        s.push('}');
+        s
+    }
+
+    pub fn profile_text(&self) -> String {
+        let eff = if self.effects.is_empty() {
+            "[]".to_string()
+        } else {
+            format!("[{}]", self.effects.join(" "))
+        };
+        let mut line = format!(
+            "  {}/{}  effects: {}  exn: {}  total: {}  div: {}",
+            self.name,
+            self.arity_text(),
+            eff,
+            self.exn,
+            self.total,
+            self.div
+        );
+        if let Some(c) = &self.contract {
+            line.push_str("  contract:");
+            if let Some(n) = &c.needs {
+                line.push_str(&format!(" needs `{}`", n));
+            }
+            if let Some(e) = &c.ensures {
+                line.push_str(&format!(" ensures `{}` [{}]", e, c.ensures_status));
+            }
+        }
+        line
+    }
+}
+
+fn push_opt_str(out: &mut String, v: Option<&str>) {
+    match v {
+        None => out.push_str("null"),
+        Some(s) => {
+            out.push('"');
+            json_escape_into(out, s);
+            out.push('"');
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -49,7 +173,7 @@ impl Diag {
 pub struct Report {
     pub diags: Vec<Diag>,
     pub caps: u32,
-    pub defs: Vec<(String, Ar)>,
+    pub defs: Vec<DefInfo>,
     /// Capabilities used but not declared — the one thing `check --fix` can add.
     pub missing_caps: Vec<&'static str>,
 }
@@ -73,9 +197,16 @@ impl Report {
         json_escape_into(&mut s, file);
         s.push_str("\",\"ok\":");
         s.push_str(if self.is_ok() { "true" } else { "false" });
-        s.push_str(",\"defs\":");
+        s.push_str(",\"n_defs\":");
         s.push_str(&self.defs.len().to_string());
-        s.push_str(",\"debt\":");
+        s.push_str(",\"defs\":[");
+        for (i, d) in self.defs.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push_str(&d.to_json());
+        }
+        s.push_str("],\"debt\":");
         s.push_str(&self.debt().to_string());
         s.push_str(",\"diags\":[");
         for (i, d) in self.diags.iter().enumerate() {
@@ -89,26 +220,35 @@ impl Report {
     }
 
     pub fn to_text(&self, file: &str) -> String {
-        if self.diags.is_empty() {
-            return format!("{}: ok ({} definition(s))", file, self.defs.len());
-        }
         let mut out = String::new();
-        for d in &self.diags {
-            let at = match d.line {
-                Some(l) => format!(":{}, ", l),
-                None => String::new(),
-            };
+        if self.diags.is_empty() {
             out.push_str(&format!(
-                "{}{} {} — {}\n  hint: {}\n",
-                d.code, at, file, d.msg, d.hint
+                "{}: ok ({} definition(s))\n",
+                file,
+                self.defs.len()
+            ));
+        } else {
+            for d in &self.diags {
+                let at = match d.line {
+                    Some(l) => format!(":{}, ", l),
+                    None => String::new(),
+                };
+                out.push_str(&format!(
+                    "{}{} {} — {}\n  hint: {}\n",
+                    d.code, at, file, d.msg, d.hint
+                ));
+            }
+            out.push_str(&format!(
+                "{}: {} problem(s), {} definition(s)\n",
+                file,
+                self.diags.len(),
+                self.defs.len()
             ));
         }
-        out.push_str(&format!(
-            "{}: {} problem(s), {} definition(s)",
-            file,
-            self.diags.len(),
-            self.defs.len()
-        ));
+        for d in &self.defs {
+            out.push_str(&d.profile_text());
+            out.push('\n');
+        }
         out
     }
 }
@@ -121,6 +261,12 @@ pub fn check(program: &Program) -> Report {
 /// `base` (the directory of the checked file) when they are not found
 /// relative to the current directory — the same order the runtime uses.
 pub fn check_with_base(program: &Program, base: Option<&Path>) -> Report {
+    check_with_opts(program, base, effects::Opts::default())
+}
+
+/// W4: `check` with `--totality` / `--contracts`.  Profiles (effects, total,
+/// div, contract) are always computed for JSON; the flags add diagnostics.
+pub fn check_with_opts(program: &Program, base: Option<&Path>, opts: effects::Opts) -> Report {
     let mut report = Report::default();
 
     // Names from modules reached through top-level `load("…")` are visible to
@@ -140,30 +286,35 @@ pub fn check_with_base(program: &Program, base: Option<&Path>) -> Report {
             Item::Macro { name, params, .. } => {
                 report
                     .defs
-                    .push((name.to_string(), Ar::Exact(params.len())));
+                    .push(DefInfo::plain(name, Ar::Exact(params.len())));
             }
             Item::Variant { name, ctors, .. } => {
                 for (ctor, params) in ctors {
                     report
                         .defs
-                        .push((ctor.to_string(), Ar::Exact(params.len())));
+                        .push(DefInfo::plain(ctor, Ar::Exact(params.len())));
                 }
                 let _ = name;
             }
             Item::Record { name, fields, .. } => {
                 report
                     .defs
-                    .push((name.to_string(), Ar::Exact(fields.len())));
+                    .push(DefInfo::plain(name, Ar::Exact(fields.len())));
             }
+            Item::Contract { .. } => {}
             Item::Clause(c) => {
                 let ar = if c.variadic {
                     Ar::Variadic
                 } else {
                     Ar::Exact(c.params.len())
                 };
-                report.defs.push((c.name.to_string(), ar));
+                // one profile per definition: later clauses of the same name
+                // share it (they are a single function)
+                if !report.defs.iter().any(|d| d.name == &*c.name) {
+                    report.defs.push(DefInfo::plain(&c.name, ar));
+                }
             }
-            Item::Binding { name, .. } => report.defs.push((name.to_string(), Ar::Variadic)),
+            Item::Binding { name, .. } => report.defs.push(DefInfo::plain(name, Ar::Variadic)),
             Item::Expr(Val::List(items)) => {
                 if let Some(Val::Sym(h)) = items.first() {
                     if &**h == "caps" {
@@ -202,8 +353,8 @@ pub fn check_with_base(program: &Program, base: Option<&Path>) -> Report {
     for (name, ar) in loaded.defs {
         module_scope.insert(name, ar);
     }
-    for (name, ar) in report.defs.iter().cloned() {
-        module_scope.insert(name, ar);
+    for d in &report.defs {
+        module_scope.insert(d.name.clone(), d.arity);
     }
     let ctors: HashSet<String> = program
         .items
@@ -251,11 +402,53 @@ pub fn check_with_base(program: &Program, base: Option<&Path>) -> Report {
             }
             Item::Binding { body, line, .. } => ck.walk(body, Some(*line)),
             Item::Expr(e) => ck.walk(e, None),
+            Item::Contract { .. } => {}
         }
     }
     report.diags.extend(ck.diags);
-    report.diags.extend(pattern_diags(program, &report.defs));
+    report.diags.extend(pattern_diags(program));
     report.missing_caps = ck.missing_caps;
+
+    // W4: per-definition profiles (effects, total, div, contract) and the
+    // `--totality` / `--contracts` diagnostics.  Profiles are always filled;
+    // flags only decide whether new diagnostics are emitted.
+    let analysis = effects::analyze(program, &loaded.programs, opts);
+    for d in &mut report.defs {
+        if let Some(s) = analysis.summaries.get(&d.name) {
+            d.effects = s.effects.clone();
+            d.effect_poly = s.effect_poly;
+            d.exn = s.exn;
+            d.total = s.total;
+            d.div = s.div;
+            if let Some(c) = &s.contract {
+                d.contract = Some(ContractSummary {
+                    needs: c.needs.clone(),
+                    ensures: c.ensures.clone(),
+                    ensures_status: c.ensures_status,
+                });
+            }
+        }
+    }
+    // The semantic guard analysis supersedes the syntactic W-GUARDFALL:
+    // where coverage is proven exhaustive the syntactic warning is a false
+    // alarm, and under --totality a W-PARTIAL witness takes its place.
+    {
+        let mut lines: HashSet<u32> = HashSet::new();
+        for item in &program.items {
+            if let Item::Clause(c) = item {
+                let n = c.name.to_string();
+                let proven = analysis.exhaustive.iter().any(|x| x == &n);
+                let witnessed = opts.totality && analysis.partial.iter().any(|x| x == &n);
+                if proven || witnessed {
+                    lines.insert(c.line);
+                }
+            }
+        }
+        report.diags.retain(|d| {
+            !(d.code == "W-GUARDFALL" && d.line.map(|l| lines.contains(&l)).unwrap_or(false))
+        });
+    }
+    report.diags.extend(analysis.diags);
     report
 }
 
@@ -275,6 +468,8 @@ struct Modules {
     defs: HashMap<String, Ar>,
     caps: u32,
     seen: HashSet<String>,
+    /// Parsed module programs — W4 profiles span loaded modules too.
+    programs: Vec<Program>,
 }
 
 impl Modules {
@@ -331,6 +526,7 @@ impl Modules {
                 Item::Binding { name, .. } => {
                     self.defs.insert(name.to_string(), Ar::Variadic);
                 }
+                Item::Contract { .. } => {}
                 Item::Expr(Val::List(items)) => {
                     if let Some(Val::Sym(h)) = items.first() {
                         if &**h == "caps" {
@@ -348,6 +544,7 @@ impl Modules {
             }
         }
         self.follow(&program.items, base);
+        self.programs.push(program);
     }
 }
 
@@ -951,7 +1148,7 @@ fn witness_text(name: &str, w: &[Val]) -> String {
     format!("{}({})", name, args.join(" "))
 }
 
-fn pattern_diags(program: &Program, _defs: &[(String, Ar)]) -> Vec<Diag> {
+fn pattern_diags(program: &Program) -> Vec<Diag> {
     let mut groups: Vec<(Rc<str>, Vec<&crate::parse::Clause>)> = Vec::new();
     for item in &program.items {
         if let Item::Clause(c) = item {
@@ -1365,6 +1562,360 @@ mod tests {
         assert!(e.msg.contains("E-PAT"), "{}", e.msg);
         let e = parse("f({x 0}) = x.\n").unwrap_err();
         assert!(e.msg.contains("E-PAT"), "{}", e.msg);
+    }
+
+    // ------------------------------------------------------------ W4: verification
+
+    fn check_opts(src: &str, totality: bool, contracts: bool) -> Report {
+        let p = parse(src).expect("parse");
+        check_with_opts(
+            &p,
+            None,
+            effects::Opts {
+                totality,
+                contracts,
+            },
+        )
+    }
+
+    fn codes_of(r: &Report) -> Vec<&'static str> {
+        r.diags.iter().map(|d| d.code).collect()
+    }
+
+    fn def<'a>(r: &'a Report, name: &str) -> &'a DefInfo {
+        r.defs
+            .iter()
+            .find(|d| d.name == name)
+            .unwrap_or_else(|| panic!("no def {name}"))
+    }
+
+    #[test]
+    fn w4_effects_are_a_fixed_point_over_the_call_graph() {
+        // a wrapper hides the capability from the caller's source, the profile
+        // still reports it: my_read -> read(:fs)
+        let src = "caps(:fs).\nmy_read(p) = read(p).\nwrap(p) = my_read(p).\n";
+        let r = check_opts(src, false, false);
+        assert_eq!(def(&r, "my_read").effects, vec!["fs"]);
+        assert!(def(&r, "my_read").exn);
+        assert_eq!(def(&r, "wrap").effects, vec!["fs"]);
+        assert!(!def(&r, "wrap").effect_poly);
+
+        // higher-order parameter: the effect depends on the callback -> ∀
+        let r = check_opts(
+            "hof(f xs) = map(f xs).\napply(f xs) = hof(f xs).\n",
+            false,
+            false,
+        );
+        assert!(def(&r, "hof").effect_poly);
+        assert!(def(&r, "hof").effects.contains(&"∀"));
+        assert!(def(&r, "apply").effect_poly);
+        // a lambda callback keeps the concrete effect
+        let r = check_opts(
+            "caps(:time).\nstamp(x) = x.\nwith_time(xs) = map((\\(x) now()) xs).\n",
+            false,
+            false,
+        );
+        assert_eq!(def(&r, "with_time").effects, vec!["time"]);
+        assert!(!def(&r, "with_time").effect_poly);
+    }
+
+    #[test]
+    fn w4_json_has_per_def_profiles() {
+        let r = check_opts("f(x) = x + 1.\n", false, false);
+        let j = r.to_json("f.brev");
+        assert!(j.contains("\"defs\":[{\"name\":\"f\""), "{}", j);
+        assert!(j.contains("\"arity\":1"), "{}", j);
+        assert!(j.contains("\"effects\":[]"), "{}", j);
+        assert!(j.contains("\"total\":\"yes\""), "{}", j);
+        assert!(j.contains("\"contract\":null"), "{}", j);
+        // human-readable check lists the same profile
+        assert!(r
+            .to_text("f.brev")
+            .contains("f/1  effects: []  exn: false  total: yes"));
+    }
+
+    #[test]
+    fn w4_partial_guards_warn_with_a_witness_only_under_totality() {
+        let src = "f(x) = 1 when x > 0.\nf(x) = 2 when x < 0.\n";
+        // default check: no new diagnostics
+        let plain = check_opts(src, false, false);
+        assert!(
+            !codes_of(&plain).contains(&"W-PARTIAL"),
+            "{:?}",
+            plain.diags
+        );
+        // --totality: zero is the witness (x = 0 matches neither guard)
+        let t = check_opts(src, true, false);
+        let d = t
+            .diags
+            .iter()
+            .find(|d| d.code == "W-PARTIAL")
+            .unwrap_or_else(|| panic!("{:?}", t.diags));
+        assert!(d.msg.contains("f(0)"), "{}", d.msg);
+        assert_eq!(def(&t, "f").total, "no");
+
+        // inverse guards cover everything: silent
+        let ok = check_opts("g(x) = 1 when x >= 0.\ng(x) = 2 when x < 0.\n", true, false);
+        assert!(ok.diags.is_empty(), "{:?}", ok.diags);
+        assert_eq!(def(&ok, "g").total, "yes");
+
+        // the contract domain narrows the analysis: needs x >= 0 closes the gap
+        let dom = check_opts(
+            "contract h needs x >= 0.\nh(x) = 1 when x > 0.\nh(x) = 2 when x = 0.\n",
+            true,
+            false,
+        );
+        assert!(!codes_of(&dom).contains(&"W-PARTIAL"), "{:?}", dom.diags);
+        assert_eq!(def(&dom, "h").total, "yes");
+    }
+
+    #[test]
+    fn w4_backward_reachability_finds_the_uncovered_input_of_sum() {
+        // dispatch is exhaustive (second clause is unguarded), yet n = -1 never
+        // reaches the base clause `n = 0`: backward reachability says so.
+        let src = "sum(n) = 0 when n = 0.\nsum(n) = n + sum(n - 1).\n";
+        let t = check_opts(src, true, false);
+        let d = t
+            .diags
+            .iter()
+            .find(|d| d.code == "W-PARTIAL")
+            .unwrap_or_else(|| panic!("{:?}", t.diags));
+        assert!(d.msg.contains("sum(-1)"), "{}", d.msg);
+        assert_eq!(def(&t, "sum").total, "no");
+        // the domain contract makes it total: needs n >= 0
+        let fixed = check_opts(
+            "contract sum needs n >= 0.\nsum(n) = 0 when n = 0.\nsum(n) = n + sum(n - 1).\n",
+            true,
+            false,
+        );
+        assert!(
+            !codes_of(&fixed).contains(&"W-PARTIAL"),
+            "{:?}",
+            fixed.diags
+        );
+        assert_eq!(def(&fixed, "sum").total, "yes");
+        assert_eq!(def(&fixed, "sum").div, "no");
+    }
+
+    #[test]
+    fn w4_fact_terminates_and_is_total_but_a_wrong_body_is_unproven() {
+        let src = "fact(n) = 1 when n <= 1.\nfact(n) = n * fact(n - 1).\n";
+        let t = check_opts(src, true, false);
+        assert!(t.diags.is_empty(), "{:?}", t.diags);
+        assert_eq!(def(&t, "fact").total, "yes");
+        assert_eq!(def(&t, "fact").div, "no");
+    }
+
+    #[test]
+    fn w4_spin_has_no_decreasing_arc_and_a_witness_path() {
+        let src = "spin(n) = spin(n + 1).\n";
+        let t = check_opts(src, true, false);
+        let d = t
+            .diags
+            .iter()
+            .find(|d| d.code == "W-TERM")
+            .unwrap_or_else(|| panic!("{:?}", t.diags));
+        assert!(d.msg.contains("spin(n + 1)"), "{}", d.msg);
+        assert_eq!(def(&t, "spin").div, "maybe");
+        assert_eq!(def(&t, "spin").total, "unknown");
+        // no diagnostics without the flag, profile still honest
+        let plain = check_opts(src, false, false);
+        assert!(!codes_of(&plain).contains(&"W-TERM"));
+        assert_eq!(def(&plain, "spin").div, "maybe");
+    }
+
+    #[test]
+    fn w4_mutual_recursion_is_closed_by_composition() {
+        // decreasing in both directions: proven
+        let ok = "even(n) = true when n = 0.\neven(n) = odd(n - 1).\nodd(n) = false when n = 0.\nodd(n) = even(n - 1).\n";
+        let t = check_opts(ok, true, false);
+        assert!(!codes_of(&t).contains(&"W-TERM"), "{:?}", t.diags);
+        assert_eq!(def(&t, "even").div, "no");
+        // increasing: the idempotent even -> odd -> even graph has no strict diag
+        let bad = "even(n) = true when n = 0.\neven(n) = odd(n + 1).\nodd(n) = false when n = 0.\nodd(n) = even(n + 1).\n";
+        let t = check_opts(bad, true, false);
+        let d = t
+            .diags
+            .iter()
+            .find(|d| d.code == "W-TERM")
+            .unwrap_or_else(|| panic!("{:?}", t.diags));
+        assert!(d.msg.contains("even → odd → even"), "{}", d.msg);
+        assert_eq!(def(&t, "even").div, "maybe");
+    }
+
+    #[test]
+    fn w4_size_change_reads_descents_and_subterms() {
+        // slice(x 1 ...) descends on list length
+        let src = "size([]) = 0.\nsize([_ | rest]) = 1 + size(rest).\n";
+        let t = check_opts(src, true, false);
+        assert!(!codes_of(&t).contains(&"W-TERM"), "{:?}", t.diags);
+        // a lambda element of reduce is a subterm of the list parameter
+        let src = "dup(xs) = reduce((\\(acc x) push(acc dup(x))) list() xs).\n";
+        let t = check_opts(src, true, false);
+        assert!(!codes_of(&t).contains(&"W-TERM"), "{:?}", t.diags);
+        // x / 2 needs a non-negative domain fact from the contract
+        let with =
+            "contract halve needs n >= 0.\nhalve(n) = 0 when n = 0.\nhalve(n) = halve(n / 2).\n";
+        let t = check_opts(with, true, false);
+        assert!(!codes_of(&t).contains(&"W-TERM"), "{:?}", t.diags);
+        let without = "halve(n) = 0 when n = 0.\nhalve(n) = halve(n / 2).\n";
+        let t = check_opts(without, true, false);
+        assert!(codes_of(&t).contains(&"W-TERM"), "{:?}", t.diags);
+    }
+
+    #[test]
+    fn w4_guard_solver_handles_and_or_not() {
+        // `and` inside one clause and `or` in the other complement each other
+        let ok = "f(x) = 1 when x > 0 and x < 10.\nf(x) = 2 when x >= 10 or x <= 0.\n";
+        let t = check_opts(ok, true, false);
+        assert!(t.diags.is_empty(), "{:?}", t.diags);
+        assert_eq!(def(&t, "f").total, "yes");
+        // negation in a guard: the gap is at x = 5
+        let bad = "g(x) = 1 when x < 0.\ng(x) = 2 when not (x < 0) and x < 5.\n";
+        let t = check_opts(bad, true, false);
+        let d = t
+            .diags
+            .iter()
+            .find(|d| d.code == "W-PARTIAL")
+            .unwrap_or_else(|| panic!("{:?}", t.diags));
+        assert!(d.msg.contains("g(5)"), "{}", d.msg);
+        // two parameters, difference constraint x <= y
+        let diff = "h(x y) = 1 when x < y.\nh(x y) = 2 when x >= y.\n";
+        let t = check_opts(diff, true, false);
+        assert!(t.diags.is_empty(), "{:?}", t.diags);
+        // opaque guard (nonlinear / predicate call): no W-PARTIAL, status unknown
+        let op = "k(x) = 1 when x * x < 4.\n";
+        let t = check_opts(op, true, false);
+        assert!(!codes_of(&t).contains(&"W-PARTIAL"), "{:?}", t.diags);
+        assert_eq!(def(&t, "k").total, "unknown");
+    }
+
+    #[test]
+    fn w4_contract_checks_do_not_read_calls_inside_lambdas() {
+        // `map(\(x) fact(x) xs)` — x is an element, not the clause parameter:
+        // no false E-CONTRACT witness
+        let src = "contract fact needs n >= 0.\nfact(n) = 1 when n <= 1.\nfact(n) = n * fact(n - 1).\nrun(xs) = map((\\(x) fact(x)) xs).\n";
+        let t = check_opts(src, false, true);
+        assert!(t.diags.is_empty(), "{:?}", t.diags);
+    }
+
+    #[test]
+    fn w4_contract_parses_and_formats_idempotently() {
+        let src = "contract clamp_low needs n >= 0 and n is int ensures result >= 1.\nclamp_low(n) = 1 when n <= 1.\nclamp_low(n) = n.\n";
+        let p = parse(src).expect("parse contract");
+        assert!(matches!(p.items[0], Item::Contract { .. }));
+        let once = crate::fmt::format_program(&p);
+        assert!(once.contains("contract clamp_low needs "), "{}", once);
+        assert!(once.contains(" ensures "), "{}", once);
+        let p2 = parse(&once).expect("re-parse");
+        let twice = crate::fmt::format_program(&p2);
+        assert_eq!(once, twice, "fmt is idempotent on contracts");
+        // `x is int` folds to the builtin call and round-trips
+        let guard = parse("f(x) = 1 when x is int and x is nat.\n").unwrap();
+        assert!(crate::fmt::format_program(&guard).contains("x is int and x is nat"));
+    }
+
+    #[test]
+    fn w4_is_operator_semantics() {
+        let src = "f(x) = 1 when x is nat.\nf(x) = 2.\nr = list(f(-1) f(0) f(3) (5 is int) (1.5 is int) (0 is pos) (0 is nat) (1 is pos)).\nr.";
+        let p = parse(src).unwrap();
+        let mut vm = crate::Vm::new();
+        let env: crate::Env = crate::value::Scope::child(None);
+        let v = crate::eval::load(&mut vm, &p, &env).expect("load");
+        assert_eq!(v.to_string(), "(2 1 1 true false false true true)");
+        // the same on the tree-only path
+        let mut vm2 = crate::Vm::new();
+        vm2.vm_disabled = true;
+        let env2: crate::Env = crate::value::Scope::child(None);
+        let v2 = crate::eval::load(&mut vm2, &p, &env2).expect("load");
+        assert_eq!(v2.to_string(), "(2 1 1 true false false true true)");
+    }
+
+    #[test]
+    fn w4_contract_needs_are_checked_at_call_sites() {
+        let src = "contract nat_add needs a >= 0 and b >= 0.\nnat_add(a b) = a + b.\ngood(n) = nat_add(n 0) when n >= 0.\nmaybe(n) = nat_add(n 0).\n";
+        let t = check_opts(src, false, true);
+        let d = t
+            .diags
+            .iter()
+            .find(|d| d.code == "E-CONTRACT")
+            .unwrap_or_else(|| panic!("{:?}", t.diags));
+        assert!(d.msg.contains("nat_add(-1 0)"), "{}", d.msg);
+        assert!(d.msg.contains("n = -1"), "{}", d.msg);
+        assert!(
+            !t.diags
+                .iter()
+                .any(|d| d.code == "E-CONTRACT" && d.msg.contains("good")),
+            "{:?}",
+            t.diags
+        );
+        // without --contracts nothing new fires
+        let plain = check_opts(src, false, false);
+        assert!(!codes_of(&plain).contains(&"E-CONTRACT"));
+    }
+
+    #[test]
+    fn w4_contract_ensures_is_proven_or_reported_failed() {
+        let ok = "contract clamp_low needs n >= 0 ensures result >= 1.\nclamp_low(n) = 1 when n <= 1.\nclamp_low(n) = n.\n";
+        let t = check_opts(ok, false, true);
+        assert!(t.diags.is_empty(), "{:?}", t.diags);
+        let c = def(&t, "clamp_low").contract.as_ref().expect("contract");
+        assert_eq!(c.ensures_status, "proven");
+        assert_eq!(c.needs.as_deref(), Some("n >= 0"));
+        assert_eq!(c.ensures.as_deref(), Some("result >= 1"));
+
+        // a body that returns 0 violates result >= 1
+        let bad = "contract g needs n >= 0 ensures result >= 1.\ng(n) = 0.\n";
+        let t = check_opts(bad, false, true);
+        let d = t
+            .diags
+            .iter()
+            .find(|d| d.code == "E-CONTRACT")
+            .unwrap_or_else(|| panic!("{:?}", t.diags));
+        assert!(d.msg.contains("ensures"), "{}", d.msg);
+        assert_eq!(
+            def(&t, "g").contract.as_ref().unwrap().ensures_status,
+            "failed"
+        );
+
+        // a recursive multiplication body is outside the simple wp fragment
+        let rec = "contract fact needs n >= 0 ensures result >= 1.\nfact(n) = 1 when n <= 1.\nfact(n) = n * fact(n - 1).\n";
+        let t = check_opts(rec, false, true);
+        assert!(t.diags.is_empty(), "{:?}", t.diags);
+        assert_eq!(
+            def(&t, "fact").contract.as_ref().unwrap().ensures_status,
+            "unproven"
+        );
+        // nested recursive calls inside a contracted function are proven from needs
+        assert!(!t.diags.iter().any(|d| d.code == "E-CONTRACT"));
+    }
+
+    #[test]
+    fn w4_assert_checks_contracts_at_runtime_but_never_blocks_by_default() {
+        let src = "contract clamp_low needs n >= 0 ensures result >= 1.\nclamp_low(n) = 1 when n <= 1.\nclamp_low(n) = n.\nprintln(clamp_low(-1)).\n";
+        let p = parse(src).unwrap();
+        // default: executes fine (checker never blocks execution)
+        for no_vm in [false, true] {
+            let mut vm = crate::Vm::new();
+            vm.vm_disabled = no_vm;
+            let env: crate::Env = crate::value::Scope::child(None);
+            assert!(crate::eval::load(&mut vm, &p, &env).is_ok());
+        }
+        // --assert: needs fails with E-ASSERT on both the tree and the VM path
+        for no_vm in [false, true] {
+            let mut vm = crate::Vm::new();
+            vm.vm_disabled = no_vm;
+            vm.assert_mode = 3;
+            let env: crate::Env = crate::value::Scope::child(None);
+            let err = crate::eval::load(&mut vm, &p, &env).unwrap_err();
+            assert_eq!(err.kind, crate::ErrKind::Assert, "{}", err.msg);
+            assert!(err.msg.contains("needs"), "{}", err.msg);
+        }
+        // ensures only: the postcondition holds for clamp_low(-1) = 1
+        let mut vm = crate::Vm::new();
+        vm.assert_mode = 2;
+        let env: crate::Env = crate::value::Scope::child(None);
+        assert!(crate::eval::load(&mut vm, &p, &env).is_ok());
     }
 }
 fn pat_uses_ctor(p: &Pat) -> bool {

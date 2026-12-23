@@ -1584,6 +1584,9 @@ fn infer_bodies(infer: &mut Infer, program: &Program, clauses_only: bool) {
             }
             Item::Binding { .. } | Item::Expr(_) => {}
             Item::Macro { .. } | Item::Record { .. } | Item::Variant { .. } => {}
+            // W4: contracts live outside the type lens (they are checked by
+            // `--contracts` / `--assert`); their formulas mention `result`.
+            Item::Contract { .. } => {}
         }
     }
 }

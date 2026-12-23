@@ -16,6 +16,8 @@ pub enum ErrKind {
     Capability,
     Runtime,
     Io,
+    /// Нарушение контракта при `--assert` (needs/ensures).
+    Assert,
 }
 
 impl ErrKind {
@@ -30,6 +32,7 @@ impl ErrKind {
             ErrKind::Capability => "E-CAP",
             ErrKind::Runtime => "E-RUNTIME",
             ErrKind::Io => "E-IO",
+            ErrKind::Assert => "E-ASSERT",
         }
     }
 }

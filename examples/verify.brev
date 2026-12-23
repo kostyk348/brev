@@ -1,0 +1,28 @@
+# verify.brev — W4: профиль эффектов, тотальность и контракты в одном файле.
+# brev check examples/verify.brev --totality --contracts
+# brev check examples/verify.brev --json   (per-def: effects, total, div, contract)
+caps(:fs).
+
+# эффект по фиксированной точке: read тянет :fs и может поднять исключение
+peek(p) = read(p).
+
+# контракт + wp по простым телам: ensures доказан для обеих клауз
+contract clamp_low needs n >= 0 ensures result >= 1.
+clamp_low(n) = 1 when n <= 1.
+clamp_low(n) = n.
+
+# needs сужает домен: назад-достижимость базы даёт тотальность при n >= 0
+contract sum needs n >= 0 and n is int.
+sum(n) = 0 when n = 0.
+sum(n) = n + sum(n - 1).
+
+# SCT: аргумент n - 1 строго убывает — завершение доказано
+fact(n) = 1 when n <= 1.
+fact(n) = n * fact(n - 1).
+
+# охранная диспетчеризация полна на целых: x < 0, x = 0, x > 0
+sign(x) = -1 when x < 0.
+sign(x) = 0 when x = 0.
+sign(x) = 1 when x > 0.
+
+main = println(clamp_low(3) sum(4) fact(5) sign(0 - 2)).

@@ -392,6 +392,10 @@ pub const BUILTINS: &[BuiltinDef] = &[
     b("eval", Some(1), Cap::Pure, || {
         Sig::simple(vec![dyn_()], dyn_())
     }),
+    // `is(x :int)` — домен-предикат (W4): `x is int` разворачивается в этот вызов.
+    b("is", Some(2), Cap::Pure, || {
+        Sig::simple(vec![dyn_(), dyn_()], b_())
+    }),
     b("int", Some(1), Cap::Pure, || Sig::simple(vec![dyn_()], i())),
     b("float", Some(1), Cap::Pure, || {
         Sig::simple(vec![dyn_()], f())

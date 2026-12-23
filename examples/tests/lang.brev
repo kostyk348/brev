@@ -13,3 +13,8 @@ test cond_picks_first_true() = grade(95) + grade(80) + grade(10) = "ABF".
 test cond_without_match_is_nil() = not (grade(0) = 0).
 test macro_expands() = twice(21) = 42.
 test pipe_filter_reduce() = (range(0 10)|filter(even?)|reduce(add 0)) = 20.
+sgn(x) = -1 when x < 0.
+sgn(x) = 0 when x = 0.
+sgn(x) = 1 when x > 0.
+test is_domain_predicates() = (0 is nat) and (not (-1 is nat)) and (1 is pos) and (5 is int) and (not (1.5 is int)).
+test guard_dispatch_sign() = sgn(-3) + sgn(0) * 10 + sgn(4) * 100 = 99.

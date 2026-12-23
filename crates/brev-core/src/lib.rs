@@ -17,6 +17,7 @@
 pub mod builtins;
 pub mod bytecode;
 pub mod check;
+pub mod effects;
 pub mod error;
 pub mod eval;
 pub mod fmt;
@@ -25,10 +26,12 @@ pub mod json;
 pub mod lsp;
 pub mod parse;
 pub mod rx;
+pub mod sct;
 pub mod serve;
 pub mod test;
 pub mod types;
 pub mod value;
+pub mod verify;
 
 pub use error::{ErrKind, Error};
 pub use eval::{eval, load, Vm};
