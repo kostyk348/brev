@@ -1,0 +1,239 @@
+# scripts_test.brev — сценарные тесты 7 скриптов из examples/scripts/.
+# Запуск из корня репозитория: brev test examples/tests/scripts_test.brev
+# Каждый скрипт загружается через load(); его main() при пустых args() — no-op,
+# поэтому load() безопасен. Данные — фикстуры в examples/scripts/fixtures/.
+caps(:fs :env :proc).
+
+# корень examples: из корня репозитория или из crates/* при cargo test
+root = cond exists?("examples/scripts/todo_scan.brev") then "examples"
+  else cond exists?("../examples/scripts/todo_scan.brev") then "../examples"
+  else "../../examples".
+fx = root + "/scripts/fixtures".
+
+load(root + "/scripts/todo_scan.brev").
+load(root + "/scripts/csv2json.brev").
+load(root + "/scripts/log_triage.brev").
+load(root + "/scripts/fs_sweep.brev").
+load(root + "/scripts/pkg_check.brev").
+load(root + "/scripts/diff_lines.brev").
+load(root + "/scripts/api_health.brev").
+
+# ————————————————— todo_scan —————————————————
+test_got("todo_scan: finds TODO and FIXME with line numbers",
+  map((\(h) list(get("line" h) get("tag" h))) ts_scan_text("x.rs" "a\n// TODO one\n// FIXME two\n")),
+  list(list(2 "TODO") list(3 "FIXME"))).
+test_got("todo_scan: TODOS is not a tag", len(ts_scan_text("x.rs" "// TODOS not a tag\n")), 0).
+test_got("todo_scan: two tags on one line give two hits", len(ts_scan_text("x.rs" "// TODO and FIXME\n")), 2).
+test_got("todo_scan: empty text has no hits", len(ts_scan_text("x.rs" "")), 0).
+test_got("todo_scan: HACK on line 3",
+  get("line" nth(ts_scan_text("x.rs" "a\nb\n// HACK: x\n") 0)), 3).
+test_got("todo_scan: missing file is an error value, not a crash",
+  has("error" ts_scan_path(fx + "/todo_tree/missing.rs")), true).
+test_got("todo_scan: binary fixture has zero hits",
+  len(get("hits" ts_scan_path(fx + "/todo_tree/bad.bin"))), 0).
+test_got("todo_scan: binary fixture error is recorded",
+  not(get("error" ts_scan_path(fx + "/todo_tree/bad.bin")) = nil), true).
+test_got("todo_scan: rs-only filter returns just a.rs",
+  ts_candidates(fx + "/todo_tree" list("rs")), list(fx + "/todo_tree/a.rs")).
+test_got("todo_scan: default rs+md skips c.txt",
+  len(ts_candidates(fx + "/todo_tree" list("rs" "md"))), 2).
+test_got("todo_scan: report totals on fixture tree",
+  get("total" ts_report(fx + "/todo_tree" list("rs" "md"))), 5).
+test_got("todo_scan: by_tag counts on fixture tree",
+  json_print(get("by_tag" ts_report(fx + "/todo_tree" list("rs" "md")))),
+  "{\"TODO\":2,\"FIXME\":2,\"HACK\":1}").
+test_got("todo_scan: bin extension picks bad.bin and records error",
+  len(get("errors" ts_report(fx + "/todo_tree" list("bin")))), 1).
+test_got("todo_scan: report survives JSON roundtrip",
+  get("total" json_parse(json_print(ts_report(fx + "/todo_tree" list("rs" "md"))))), 5).
+test_got("todo_scan: two runs are byte-identical",
+  json_print(ts_report(fx + "/todo_tree" list("rs" "md"))),
+  json_print(ts_report(fx + "/todo_tree" list("rs" "md")))).
+
+# ————————————————— csv2json —————————————————
+test_got("csv2json: basic file has 3 rows",
+  len(get("rows" cj_parse(read(fx + "/basic.csv")))), 3).
+test_got("csv2json: BOM and spaces stripped from header",
+  get("header" cj_parse(read(fx + "/basic.csv"))), list("id" "name" "city")).
+test_got("csv2json: empty cell becomes nil",
+  get("name" nth(get("rows" cj_parse(read(fx + "/basic.csv"))) 1)), nil).
+test_got("csv2json: quoted comma stays inside field",
+  get("name" nth(get("rows" cj_parse(read(fx + "/basic.csv"))) 2)), "Bob, Jr.").
+test_got("csv2json: messy file keeps good rows",
+  len(get("rows" cj_parse(read(fx + "/messy.csv")))), 1).
+test_got("csv2json: messy file records 3 broken rows",
+  len(get("errors" cj_parse(read(fx + "/messy.csv")))), 3).
+test_got("csv2json: messy file reports physical row numbers",
+  map((\(e) get("row" e)) get("errors" cj_parse(read(fx + "/messy.csv")))),
+  list(2 3 4)).
+test_got("csv2json: missing field message names counts",
+  get("error" nth(get("errors" cj_parse(read(fx + "/messy.csv"))) 0)),
+  "expected 3 fields, got 2").
+test_got("csv2json: unclosed quote is an error value",
+  get("ok" cj_parse_line("a,\"b")), false).
+test_got("csv2json: escaped quote inside quoted field",
+  get("fields" cj_parse_line("\"a\"\"b\",c")), list("a\"b" "c")).
+test_got("csv2json: empty input has no rows and no errors",
+  len(get("rows" cj_parse(""))), 0).
+test_got("csv2json: empty trailing cell becomes nil",
+  get("b" nth(get("rows" cj_parse("a,b\n1,\n")) 0)), nil).
+test_got("csv2json: column projection keeps requested order",
+  keys(nth(get("rows" cj_project(cj_parse(read(fx + "/basic.csv")) list("name" "id"))) 0)),
+  list("name" "id")).
+test_got("csv2json: output is valid JSON roundtrip",
+  json_print(json_parse(json_print(cj_parse(read(fx + "/basic.csv"))))),
+  json_print(cj_parse(read(fx + "/basic.csv")))).
+
+# ————————————————— log_triage —————————————————
+test_got("log_triage: line and level counts",
+  get("levels" lt_analyze_text(read(fx + "/sample.log"))),
+  dict("ERROR" 5 "WARN" 3 "INFO" 4)).
+test_got("log_triage: garbage lines counted as other",
+  get("other" lt_analyze_text(read(fx + "/sample.log"))), 1).
+test_got("log_triage: top module is db.pool with 4 mentions",
+  nth(get("top_modules" lt_analyze_text(read(fx + "/sample.log"))) 0),
+  dict("module" "db.pool" "count" 4)).
+test_got("log_triage: top-5 modules sorted by count desc, name asc",
+  map((\(m) get("module" m)) get("top_modules" lt_analyze_text(read(fx + "/sample.log")))),
+  list("db.pool" "net.http" "app.boot" "auth.tok" "api.gw")).
+test_got("log_triage: last timestamp",
+  get("last_ts" lt_analyze_text(read(fx + "/sample.log"))), "2026-12-20 10:00:12").
+test_got("log_triage: log without ERROR gives zero, not a crash",
+  get("ERROR" get("levels" lt_analyze_text(read(fx + "/quiet.log")))), 0).
+test_got("log_triage: WARNING normalised to WARN",
+  get("WARN" get("levels" lt_analyze_text("2026-01-01 00:00:00 WARNING [x] hmm\n"))), 1).
+test_got("log_triage: no timestamp leaves last_ts nil",
+  get("last_ts" lt_analyze_text("ERROR [x] boom\n")), nil).
+test_got("log_triage: report survives JSON roundtrip",
+  get("ERROR" get("levels" json_parse(json_print(lt_analyze_text(read(fx + "/sample.log")))))),
+  5).
+
+# ————————————————— fs_sweep —————————————————
+test_got("fs_sweep: candidates are sorted regular files",
+  sw_candidates(fx + "/sweep" "**/*.tmp"),
+  list(fx + "/sweep/a.tmp" fx + "/sweep/sub/b.tmp")).
+test_got("fs_sweep: rename plan skips existing target",
+  get("status" nth(sw_plan(sw_candidates(fx + "/sweep" "**/*.tmp") "rename") 0)), "skip").
+test_got("fs_sweep: rename plan computes target without extension",
+  get("dst" nth(sw_plan(sw_candidates(fx + "/sweep" "**/*.tmp") "rename") 1)),
+  fx + "/sweep/sub/b").
+test_got("fs_sweep: dry-run leaves fixture files untouched",
+  exists?(fx + "/sweep/sub/b.tmp") and not(exists?(fx + "/sweep/sub/b")), true).
+test_got("fs_sweep: delete plan has no target",
+  get("dst" nth(sw_plan(sw_candidates(fx + "/sweep" "**/*.tmp") "delete") 0)), nil).
+test_got("fs_sweep: write plan targets the same file",
+  get("dst" nth(sw_plan(sw_candidates(fx + "/sweep" "**/*.tmp") "write") 0)),
+  get("src" nth(sw_plan(sw_candidates(fx + "/sweep" "**/*.tmp") "write") 0))).
+test_got("fs_sweep: unknown action is marked failed",
+  get("status" sw_plan_one(fx + "/sweep/a.tmp" "explode")), "failed").
+test_got("fs_sweep: dry-run statuses equal plan statuses",
+  map((\(o) get("status" o)) sw_execute_plan(sw_plan(sw_candidates(fx + "/sweep" "**/*.tmp") "rename") false)),
+  list("skip" "planned")).
+
+# apply-тесты на временной копии в /tmp: setup сбрасывает состояние каждый прогон
+swt_dir = "/tmp/brev_scripts_sweep_test".
+swt_rm(path) = exec("rm" "-f" path).
+swt_setup_apply() = swt_setup_done(mkdir(swt_dir) swt_rm(swt_dir + "/x") write(swt_dir + "/x.tmp" "hello")).
+swt_setup_done(a b c) = true.
+swt_apply_test() = swt_check_apply(swt_setup_apply()).
+swt_check_apply(setup_ignored) = swt_assert_apply(sw_execute_plan(sw_plan(sw_candidates(swt_dir "**/*.tmp") "rename") true)).
+swt_assert_apply(rs) = (get("status" nth(rs 0)) = "ok") and exists?(swt_dir + "/x") and not(exists?(swt_dir + "/x.tmp")) and (read(swt_dir + "/x") = "hello").
+test_got("fs_sweep: apply renames matched file without loss",
+  swt_apply_test(), true).
+
+swt_setup_collision() = swt_setup_done(mkdir(swt_dir) swt_rm(swt_dir + "/y") swt_two_writes()).
+swt_two_writes() = swt_two_done(write(swt_dir + "/y" "old") write(swt_dir + "/y.tmp" "new")).
+swt_two_done(a b) = true.
+swt_collision_test() = swt_check_collision(swt_setup_collision()).
+swt_check_collision(setup_ignored) = swt_assert_collision(sw_execute_plan(sw_plan(sw_candidates(swt_dir "y.tmp") "rename") true)).
+swt_assert_collision(rs) = (get("status" nth(rs 0)) = "skip") and (read(swt_dir + "/y") = "old") and exists?(swt_dir + "/y.tmp").
+test_got("fs_sweep: collision is skipped and target not overwritten",
+  swt_collision_test(), true).
+
+swt_setup_write() = swt_setup_done(mkdir(swt_dir) swt_rm(swt_dir + "/z.txt") write(swt_dir + "/z.txt" "a\r\nb\r\n")).
+swt_write_test() = swt_check_write(swt_setup_write()).
+swt_check_write(setup_ignored) = swt_assert_write(sw_execute_plan(sw_plan(sw_candidates(swt_dir "z.txt") "write") true)).
+swt_assert_write(rs) = (get("status" nth(rs 0)) = "ok") and (read(swt_dir + "/z.txt") = "a\nb\n").
+test_got("fs_sweep: write action normalises CRLF to LF",
+  swt_write_test(), true).
+
+# ————————————————— pkg_check —————————————————
+test_got("pkg_check: existing LICENSE passes",
+  get("ok" pc_file_check("file:LICENSE" fx + "/pkg_ok/LICENSE")), true).
+test_got("pkg_check: missing file fails with code 1",
+  get("code" pc_file_check("file:LICENSE" fx + "/pkg_bad/LICENSE")), 1).
+test_got("pkg_check: pkg_ok passes all checks",
+  get("ok" pc_report(pc_checks(fx + "/pkg_ok" "brev" "5" false))), true).
+test_got("pkg_check: pkg_bad fails 3 of 4 checks",
+  get("failed" pc_report(pc_checks(fx + "/pkg_bad" "brev" "5" false))), 3).
+test_got("pkg_check: broken.brev is check code 3",
+  get("code" nth(filter((\(c) get("name" c) = "brev:" + fx + "/pkg_bad/broken.brev") pc_checks(fx + "/pkg_bad" "brev" "5" false)) 0)),
+  3).
+test_got("pkg_check: exit code 0 check succeeds",
+  get("ok" pc_check_cmd("ok" "echo hi" "2")), true).
+test_got("pkg_check: nonzero exit code is failure with code",
+  get("code" pc_check_cmd("bad" "exit 3" "2")), 3).
+test_got("pkg_check: timeout is marked timed_out",
+  get("timed_out" pc_check_cmd("slow" "sleep 2" "0.1")), true).
+test_got("pkg_check: shell arg is quoted",
+  pc_shell_arg("a b"), "'a b'").
+test_got("pkg_check: pc_exit(0) is nil",
+  pc_exit(0), nil).
+test_got("pkg_check: pc_exit(nonzero) raises error value",
+  has("err" attempt(\() pc_exit(2))), true).
+
+# ————————————————— diff_lines —————————————————
+dl_rep = dl_compare_texts(read(fx + "/diff_a.txt") read(fx + "/diff_b.txt") 20).
+test_got("diff_lines: counts for differing files",
+  list(get("same" dl_rep) get("changed" dl_rep) get("missing" dl_rep) get("extra" dl_rep)),
+  list(2 1 1 0)).
+test_got("diff_lines: first difference is line 2 changed",
+  nth(get("diffs" dl_rep) 0), dict("line" 2 "kind" "changed" "a" "beta" "b" "BETA")).
+test_got("diff_lines: shorter b yields missing line 4",
+  nth(get("diffs" dl_rep) 1), dict("line" 4 "kind" "missing" "a" "delta" "b" nil)).
+test_got("diff_lines: identical files report changed=0",
+  get("changed" dl_compare_texts(read(fx + "/diff_same_a.txt") read(fx + "/diff_same_b.txt") 20)), 0).
+test_got("diff_lines: identical files flagged identical",
+  get("identical" dl_compare_texts(read(fx + "/diff_same_a.txt") read(fx + "/diff_same_b.txt") 20)), true).
+test_got("diff_lines: both empty files are identical",
+  get("identical" dl_compare_texts(read(fx + "/diff_empty_a.txt") read(fx + "/diff_empty_b.txt") 20)), true).
+test_got("diff_lines: longer b yields extra line",
+  get("diffs" dl_compare_texts("" "one\n" 20)),
+  list(dict("line" 1 "kind" "extra" "a" nil "b" "one"))).
+test_got("diff_lines: max caps diffs list but counts stay full",
+  list(len(get("diffs" dl_compare_texts(read(fx + "/diff_a.txt") read(fx + "/diff_b.txt") 1))),
+       get("changed" dl_compare_texts(read(fx + "/diff_a.txt") read(fx + "/diff_b.txt") 1))),
+  list(1 1)).
+test_got("diff_lines: report survives JSON roundtrip",
+  get("missing" json_parse(json_print(dl_rep))), 1).
+
+# ————————————————— api_health —————————————————
+test_got("api_health: parses curl code and time",
+  get("http" ah_parse_out("200 0.012")), "200").
+test_got("api_health: 200 with curl exit 0 is ok",
+  ah_status("200" 0), "ok").
+test_got("api_health: 404 with curl exit 0 is fail",
+  ah_status("404" 0), "fail").
+test_got("api_health: curl exit 28 is timeout",
+  ah_status("000" 28), "timeout").
+test_got("api_health: other curl exit is error",
+  ah_status("000" 7), "error").
+test_got("api_health: report converts seconds to ms",
+  get("ms" ah_report("http://x/" 0 ah_parse_out("200 0.25") dict("code" 0 "out" "200 0.25" "err" ""))),
+  250.0).
+test_got("api_health: failed target keeps http code",
+  get("code" ah_report("http://x/" 0 ah_parse_out("500 0.03") dict("code" 0 "out" "500 0.03" "err" ""))),
+  "500").
+ahr_ok = ah_report("http://a/" 0 ah_parse_out("200 0.01") dict("code" 0 "out" "200 0.01" "err" "")).
+ahr_fail = ah_report("http://b/" 0 ah_parse_out("404 0.01") dict("code" 0 "out" "404 0.01" "err" "")).
+ahr_to = ah_report("http://c/" 28 ah_parse_out("") dict("code" 28 "out" "" "err" "timeout")).
+ahr_all = ah_report_all(list(ahr_ok ahr_fail ahr_to)).
+test_got("api_health: summary counts statuses",
+  list(get("ok" ahr_all) get("fail" ahr_all) get("timeout" ahr_all) get("total" ahr_all)),
+  list(1 1 1 3)).
+test_got("api_health: urls filter options out",
+  ah_urls(list("http://a" "--timeout" "3" "https://b")), list("http://a" "https://b")).
+test_got("api_health: timeout flag parsed",
+  ah_timeout(list("http://a" "--timeout" "3")), "3").
+test_got("api_health: timeout defaults to 5",
+  ah_timeout(list("http://a")), "5").

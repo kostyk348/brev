@@ -177,6 +177,43 @@ area({x y}) = x * y.                # {x y} — открытый словарь/
 файл с шапкой-комментарием проходит. `brev dump` печатает живой образ тем же
 принтером: списки — как `'(0 1 2)`, чтобы дамп читался обратно как программа.
 
+## Сеть и `caps(:net)` (W5)
+
+Минимальный TCP-клиент и HTTP GET. Все примитивы требуют `caps(:net)`; при отказе
+возможности — `E-CAP` (не ловится `attempt`), до вызова хоста.
+
+```brev
+caps(:net).
+r = http_get("http://example.com/").        # {status headers body}
+println(get("status" r) len(get("body" r))).
+cond get("status" r) = 0 then println(get("error" r)) else nil.
+
+fd = net_connect("127.0.0.1" 8080 2000).    # host port [timeout_ms] -> fd (int)
+tcp_send(fd "GET / HTTP/1.0\r\n\r\n").       # -> байт отправлено
+println(tcp_recv(fd 4096)).                  # до 4096 байт; "" на EOF
+tcp_close(fd).                               # закрыть (без утечек fd)
+```
+
+| Примитив | Сигнатура | Ошибки |
+|---|---|---|
+| `net_connect` | `net_connect(host port [timeout_ms]) -> int` (fd) | `E-IO` (ловится `attempt`), `E-CAP` — нет |
+| `tcp_send` | `tcp_send(fd data) -> int` (отправлено) | `E-IO` |
+| `tcp_recv` | `tcp_recv(fd max) -> str` (до `max` байт; `""` на EOF) | `E-IO` |
+| `tcp_close` | `tcp_close(fd) -> nil` | `E-IO` |
+| `http_get` | `http_get(url [timeout_ms]) -> dict` | транспорт/парсинг → значение `{status 0 headers {} body "" error "…"}`; `E-CAP` — отказ |
+
+- Таймаут по умолчанию 5000 мс; `timeout_ms` влияет на connect и на чтение/запись сокета.
+- `http_get` поддерживает только `http://` (без TLS/`https`), заголовки —
+  словарь с нижним регистром имён (`get("content-type" get("headers" r))`), тело
+  читается до закрытия соединения; `Transfer-Encoding: chunked` декодируется.
+- Ключи словаря — строки (как у `json_parse`): читайте `get("status" r)`, не `r:status`
+  (`p:x` — синтаксис записей с ключами-`:x`).
+- Низкоуровневые операции бросают `E-IO` (ловится `attempt`); `http_get` всегда
+  возвращает словарь, транспортная ошибка — `status = 0` и поле `"error"`.
+- Ядро (`brev-core`) не тянет `std::net`: сеть идёт через хост-vtable (`brev_eval_ctx`
+  / `Vm::host`). CLI ставит нативный хост; при встраивании хост свой (eikon), а без
+  хоста `:net` отказывает `E-CAP`. Контракт vtable — `docs/ARCHITECTURE.md`.
+
 ## Словари, JSON и ошибки (M2a)
 
 ```mova

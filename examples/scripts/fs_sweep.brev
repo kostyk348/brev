@@ -1,0 +1,101 @@
+# fs_sweep.brev — пакетная обработка файлов по glob, dry-run по умолчанию.
+# Замена find + цикл с mv/rm/sed — но с планом, коллизиями и логом.
+#
+# Запуск:
+#   brev run examples/scripts/fs_sweep.brev -- <root> <pattern> <action> [--apply] [--log path]
+#     root    — каталог (или каталог с шаблоном в pattern, например examples/sweep "**/*.tmp")
+#     pattern — glob относительно root, например "*.tmp" или "**/*.tmp"
+#     action  — rename (убрать последнее расширение: a.tmp → a; без расширения → .renamed)
+#             | delete (rm -f)
+#             | write  (нормализовать переводы строк CRLF → LF)
+#     --apply — применить план; без флага только показать (ничего не меняет)
+#     --log   — файл лога операций (по умолчанию fs_sweep.log), пишется при --apply
+# Коллизия rename (цель уже есть) — пропуск с записью в лог, без перезаписи.
+# Без аргументов — тихая библиотека для load() из тестов.
+caps(:fs :proc :env).
+
+# ——— кандидаты и план ———
+sw_strip_slash(s) = slice(s 0 len(s) - 1) when len(s) > 1 and ends?("/" s).
+sw_strip_slash(s) = s.
+sw_candidates(root pattern) = sort(filter((\(f) is_file?(f)) glob(sw_strip_slash(root) + "/" + pattern))).
+
+sw_rename_to(path :any) = slice(path 0 len(path) - len(ext(path)) - 1) when not(ext(path) = "").
+sw_rename_to(path :any) = path + ".renamed".
+
+sw_op(src dst action status detail) = dict("src" src "dst" dst "action" action "status" status "detail" detail).
+
+sw_plan_one(path "rename") = sw_plan_rename(path sw_rename_to(path)).
+sw_plan_one(path "delete") = sw_op(path nil "delete" "planned" "").
+sw_plan_one(path "write") = sw_op(path path "write" "planned" "").
+sw_plan_one(path action) = sw_op(path nil action "failed" "unknown action").
+
+sw_plan_rename(path dst) = sw_op(path dst "rename" "skip" "target exists") when exists?(dst).
+sw_plan_rename(path dst) = sw_op(path dst "rename" "planned" "").
+
+sw_plan(files action) = map((\(f) sw_plan_one(f action)) files).
+
+# ——— применение ———
+sw_execute_plan(plan apply) = map((\(op) sw_exec_op(op apply)) plan).
+sw_exec_op(op apply) = op when not(apply = true).
+sw_exec_op(op apply) = sw_act(op) when apply = true.
+
+sw_act(op) = op when get("status" op) = "skip".
+sw_act(op) = sw_act_result(op get("action" op) sw_do(op)).
+
+sw_do(op) = attempt(\() exec("mv" get("src" op) get("dst" op))) when get("action" op) = "rename".
+sw_do(op) = attempt(\() exec("rm" "-f" get("src" op))) when get("action" op) = "delete".
+sw_do(op) = attempt(\() sw_rewrite(get("src" op))).
+sw_rewrite(path) = write(path replace("\r\n" "\n" read(path))).
+
+sw_act_result(op action r) = sw_set_detail(op "failed" get("err" r)) when not(has("ok" r)).
+sw_act_result(op action r) = sw_ok_case(op action get("ok" r)).
+sw_ok_case(op action v) = sw_set_detail(op "ok" "written") when action = "write".
+sw_ok_case(op action v) = sw_set_detail(op "ok" "") when get("code" v) = 0.
+sw_ok_case(op action v) = sw_set_detail(op "failed" trim(get("err" v))).
+sw_set_detail(op status detail) = set("status" status set("detail" detail op)).
+
+# ——— вывод и лог ———
+sw_dst_text(op) = "-" when get("dst" op) = nil.
+sw_dst_text(op) = get("dst" op).
+sw_detail_suffix(op) = "" when get("detail" op) = "".
+sw_detail_suffix(op) = " (" + get("detail" op) + ")".
+sw_log_line(op) = get("src" op) + " -> " + sw_dst_text(op) + " [" + get("action" op) + ":" + get("status" op) + "]" + sw_detail_suffix(op).
+sw_log_lines(results) = map(sw_log_line results).
+
+sw_count(results status) = len(filter((\(op) get("status" op) = status) results)).
+sw_mode(apply) = "apply" when apply = true.
+sw_mode(apply) = "dry-run".
+sw_head_lines(results apply) = list(
+  "fs_sweep: mode=" + sw_mode(apply) + " total=" + str(len(results)),
+  "status: planned=" + str(sw_count(results "planned")) + " skip=" + str(sw_count(results "skip")) + " ok=" + str(sw_count(results "ok")) + " failed=" + str(sw_count(results "failed"))
+).
+
+sw_write_line(log w) = "log written: " + log when has("ok" w).
+sw_write_line(log w) = "log failed: " + str(get("err" w)).
+
+sw_all_lines(results apply) = concat(sw_head_lines(results apply) sw_log_lines(results)).
+sw_emit_lines(ls) = reduce((\(acc l) println(l)) nil ls).
+
+sw_finish(results apply log) = sw_emit_lines(sw_all_lines(results apply)) when not(apply = true).
+sw_finish(results apply log) = sw_outcome(results apply log attempt(\() write(log join("\n" sw_all_lines(results apply)) + "\n"))).
+sw_outcome(results apply log w) = sw_emit_lines(concat(sw_all_lines(results apply) list(sw_write_line(log w)))).
+
+sw_run(root pattern action apply log) = sw_finish(sw_execute_plan(sw_plan(sw_candidates(root pattern) action) apply) apply log).
+
+# ——— аргументы ———
+sw_after(flag argv) = nth(argv sw_flag_idx(flag argv) + 1) when sw_flag_idx(flag argv) + 1 < len(argv).
+sw_after(flag argv) = nil.
+sw_flag_idx(flag argv) = sw_idx(flag argv 0).
+sw_idx(flag argv i) = i when i >= len(argv).
+sw_idx(flag argv i) = i when nth(argv i) = flag.
+sw_idx(flag argv i) = sw_idx(flag argv i + 1).
+
+sw_opt_log(argv) = sw_after("--log" argv) when not(sw_after("--log" argv) = nil).
+sw_opt_log(argv) = "fs_sweep.log".
+sw_apply_flag(argv) = contains?("--apply" argv).
+
+sw_main(argv) = nil when len(argv) = 0.
+sw_main(argv) = sw_emit_lines(list("usage: fs_sweep.brev <root> <pattern> <rename|delete|write> [--apply] [--log path]")) when len(argv) < 3.
+sw_main(argv) = sw_run(nth(argv 0) nth(argv 1) nth(argv 2) sw_apply_flag(argv) sw_opt_log(argv)).
+
+sw_main(args()).

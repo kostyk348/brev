@@ -1,0 +1,86 @@
+# diff_lines.brev — построчное сравнение двух файлов вместо diff | awk.
+# Заменяет shell-разбор: номера строк, вид отличия, счётчики, JSON-отчёт.
+#
+# Запуск:
+#   brev run examples/scripts/diff_lines.brev -- <a> <b> [max]
+#     max — сколько отличий напечатать в diffs (по умолчанию 20)
+# Отчёт: {"lines_a","lines_b","same","changed","missing","extra",
+#         "identical","diffs":[{line,kind,a,b}]}
+#   changed — строка есть в обоих, но различается;
+#   missing — строка есть в a, а хвост b кончился;
+#   extra   — строка есть в b, а хвост a кончился.
+# Сравнение O(n) по времени и без копирования файлов: reduce по индексам.
+# Без аргументов — тихая библиотека для load() из тестов.
+caps(:fs :env).
+
+dl_norm(text) = replace("\r\n" "\n" text).
+dl_drop_nl(text) = slice(text 0 len(text) - 1) when ends?("\n" text).
+dl_drop_nl(text) = text.
+dl_lines(text) = list() when text = "".
+dl_lines(text) = split("\n" dl_drop_nl(dl_norm(text))).
+
+dl_max(a b) = a when a >= b.
+dl_max(a b) = b.
+
+dl_state(maxn) = dict("same" 0 "changed" 0 "missing" 0 "extra" 0 "diffs" list() "max" maxn).
+
+dl_inc(k acc) = set(k get(k acc) + 1 acc).
+
+dl_push(acc kind line av bv) = set("diffs" push(get("diffs" acc) dict("line" line "kind" kind "a" av "b" bv)) acc) when len(get("diffs" acc)) < get("max" acc).
+dl_push(acc kind line av bv) = acc.
+
+dl_add(acc kind line av bv) = dl_push(dl_inc(kind acc) kind line av bv).
+
+dl_step(i a b acc) = dl_step_both(i a b acc) when i < len(a) and i < len(b).
+dl_step(i a b acc) = dl_add(acc "missing" i + 1 nth(a i) nil) when i < len(a).
+dl_step(i a b acc) = dl_add(acc "extra" i + 1 nil nth(b i)).
+
+dl_step_both(i a b acc) = dl_inc("same" acc) when nth(a i) = nth(b i).
+dl_step_both(i a b acc) = dl_add(acc "changed" i + 1 nth(a i) nth(b i)).
+
+dl_identical(st) = (get("changed" st) + get("missing" st) + get("extra" st)) = 0.
+
+dl_report(a b st) = dict(
+  "lines_a" len(a)
+  "lines_b" len(b)
+  "same" get("same" st)
+  "changed" get("changed" st)
+  "missing" get("missing" st)
+  "extra" get("extra" st)
+  "identical" dl_identical(st)
+  "diffs" get("diffs" st)
+).
+
+dl_compare_lines(a b maxn) = dl_report(a b reduce((\(acc i) dl_step(i a b acc)) dl_state(maxn) range(0 dl_max(len(a) len(b))))).
+dl_compare_texts(ta tb maxn) = dl_compare_lines(dl_lines(ta) dl_lines(tb) maxn).
+
+# ——— вывод ———
+dl_show(v) = "-" when v = nil.
+dl_show(v) = v.
+dl_diff_text(d) = "line " + str(get("line" d)) + " " + get("kind" d) + ": " + dl_show(get("a" d)) + " | " + dl_show(get("b" d)).
+dl_diff_lines(rep) = map(dl_diff_text get("diffs" rep)).
+dl_summary_lines(rep) = list(
+  "diff_lines: same=" + str(get("same" rep)) + " changed=" + str(get("changed" rep)) + " missing=" + str(get("missing" rep)) + " extra=" + str(get("extra" rep)) + " identical=" + str(get("identical" rep))
+).
+dl_emit_lines(ls) = reduce((\(acc l) println(l)) nil ls).
+
+dl_emit_report(rep) = dl_emit_lines(concat(concat(dl_summary_lines(rep) dl_diff_lines(rep)) list(json_print(rep)))).
+
+# ——— чтение и CLI ———
+dl_read_a(pa pb maxn ra) = dl_read_b(pa pb maxn ra attempt(\() read(pb))) when has("ok" ra).
+dl_read_a(pa pb maxn ra) = dl_read_error(pa get("err" ra)).
+dl_read_b(pa pb maxn ra rb) = dl_read_error(pb get("err" rb)) when not(has("ok" rb)).
+dl_read_b(pa pb maxn ra rb) = dl_emit_report(dl_compare_texts(get("ok" ra) get("ok" rb) maxn)).
+
+dl_read_error(path err) = dl_emit_lines(list(json_print(dict("error" err "path" path "identical" false "same" 0 "changed" 0 "missing" 0 "extra" 0 "diffs" list())))).
+
+dl_load(argv) = dl_read_a(nth(argv 0) nth(argv 1) dl_maxn(argv) attempt(\() read(nth(argv 0)))).
+
+dl_maxn(argv) = int(nth(argv 2)) when len(argv) > 2.
+dl_maxn(argv) = 20.
+
+dl_main(argv) = nil when len(argv) = 0.
+dl_main(argv) = dl_emit_lines(list("usage: diff_lines.brev <a> <b> [max]")) when len(argv) < 2.
+dl_main(argv) = dl_load(argv).
+
+dl_main(args()).

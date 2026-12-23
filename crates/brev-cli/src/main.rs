@@ -12,6 +12,8 @@ use brev_core::parse::{self, count_lexemes, Item};
 use brev_core::value::{Scope, Val};
 use brev_core::{Env, ErrKind, Error, Vm};
 
+mod host;
+
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn usage() {
@@ -140,6 +142,7 @@ fn parse_opts(args: &[String]) -> Opts {
 
 fn make_vm(o: &Opts) -> Vm {
     let mut vm = Vm::new();
+    vm.host = Some(host::native_host());
     if let Some(f) = o.fuel {
         vm.fuel = f;
     }
@@ -808,6 +811,7 @@ fn cmd_test(args: &[String]) -> i32 {
             brev_core::test::RunOpts {
                 fuel: o.fuel,
                 max_depth: o.max_depth,
+                host: Some(host::native_host()),
             },
         ) {
             Ok(mut rs) => results.append(&mut rs),
@@ -1121,13 +1125,17 @@ fn cmd_install(args: &[String]) -> i32 {
 fn cmd_caps() -> i32 {
     println!("capability   grants");
     println!("------------ ------------------------------------");
-    println!(":fs          read(path) write(path data)");
+    println!(":fs          read(path) write(path data) ls glob exists? is_dir?");
+    println!("             is_file? mkdir size load (plus path helpers)");
     println!(":proc        exec(\"prog\" \"arg\" ...) -> {{code out err}}");
     println!(":time        now()");
     println!(":rand        rand()");
     println!(":env         env(\"KEY\") args()");
+    println!(":net         net_connect(host port [ms]) tcp_send(fd s)");
+    println!("             tcp_recv(fd n) tcp_close(fd) http_get(url [ms])");
     println!("declare:     caps(:fs :proc).");
     println!("note:        cap denials are NOT catchable by try/attempt");
+    println!("             (brev_eval_ctx host contexts can further restrict caps)");
     0
 }
 

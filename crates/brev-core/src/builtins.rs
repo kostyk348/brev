@@ -15,6 +15,7 @@ pub enum Cap {
     Rand,
     Env,
     Proc,
+    Net,
 }
 
 impl Cap {
@@ -26,6 +27,7 @@ impl Cap {
             Cap::Rand => 1 << 2,
             Cap::Env => 1 << 3,
             Cap::Proc => 1 << 4,
+            Cap::Net => 1 << 5,
         }
     }
     pub fn key(self) -> &'static str {
@@ -36,6 +38,7 @@ impl Cap {
             Cap::Rand => "rand",
             Cap::Env => "env",
             Cap::Proc => "proc",
+            Cap::Net => "net",
         }
     }
     pub fn from_key(k: &str) -> Option<Cap> {
@@ -45,12 +48,13 @@ impl Cap {
             "rand" => Cap::Rand,
             "env" => Cap::Env,
             "proc" => Cap::Proc,
+            "net" => Cap::Net,
             _ => return None,
         })
     }
     /// Every capability an agent could be granted, for `brev caps` / docs.
-    pub fn all() -> [Cap; 5] {
-        [Cap::Fs, Cap::Proc, Cap::Time, Cap::Rand, Cap::Env]
+    pub fn all() -> [Cap; 6] {
+        [Cap::Fs, Cap::Proc, Cap::Time, Cap::Rand, Cap::Env, Cap::Net]
     }
 }
 
@@ -438,6 +442,23 @@ pub const BUILTINS: &[BuiltinDef] = &[
         Sig::simple(vec![s()], Ty::Dyn(DynSrc::Env))
     }),
     b("args", Some(0), Cap::Env, || Sig::simple(vec![], list(s()))),
+    // W5: network — TCP client and HTTP GET, both under caps(:net). The core
+    // only talks to the host vtable; the CLI installs a std::net host.
+    b("net_connect", None, Cap::Net, || {
+        Sig::variadic(vec![s(), i()], i(), i(), &[])
+    }),
+    b("tcp_send", Some(2), Cap::Net, || {
+        Sig::simple(vec![i(), s()], i())
+    }),
+    b("tcp_recv", Some(2), Cap::Net, || {
+        Sig::simple(vec![i(), i()], s())
+    }),
+    b("tcp_close", Some(1), Cap::Net, || {
+        Sig::simple(vec![i()], Ty::Nil)
+    }),
+    b("http_get", None, Cap::Net, || {
+        Sig::variadic(vec![s()], i(), Ty::Dict, &[])
+    }),
 ];
 
 pub fn index_of(name: &str) -> Option<usize> {

@@ -1,0 +1,108 @@
+# log_triage.brev — разбор лога вместо grep + awk + sort | uniq -c.
+# Считает уровни ERROR/WARN/INFO, топ-5 модулей из [module], последний
+# таймстамп, пишет JSON-отчёт и человекочитаемую сводку.
+#
+# Запуск:
+#   brev run examples/scripts/log_triage.brev -- <file.log> [out.json]
+#     out.json — куда писать отчёт (по умолчанию log_triage.json)
+# Формат строки: "YYYY-MM-DD HH:MM:SS LEVEL [module] message".
+# Строки-мусор без уровня не падают: они считаются в "other".
+# Без аргументов — тихая библиотека для load() из тестов.
+caps(:fs :env).
+
+lt_levels = list("ERROR" "WARN" "INFO").
+lt_words(line) = find_all("[A-Za-z_][A-Za-z0-9_]*" line).
+lt_is_level(w) = contains?(w lt_levels) or w = "WARNING".
+lt_norm("WARNING") = "WARN".
+lt_norm(lv) = lv.
+
+# уровень — первое слово-уровень в строке (порядок появления, не приоритет)
+lt_first(xs) = nth(xs 0) when len(xs) > 0.
+lt_first(xs) = nil.
+lt_level(line) = lt_norm(lt_first(filter(lt_is_level lt_words(line)))).
+lt_level_key("ERROR") = "error".
+lt_level_key("WARN") = "warn".
+lt_level_key("INFO") = "info".
+lt_level_key(lv) = "other".
+
+# таймстамп в начале строки; nil, если его нет
+lt_ts_found(ts) = ts when not(ts = "").
+lt_ts_found(ts) = nil.
+lt_ts(line) = lt_ts_found(find("^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9]" line)).
+
+# модуль — содержимое первых квадратных скобок
+lt_mod_unwrap(m) = slice(m 1 len(m) - 1) when not(m = "").
+lt_mod_unwrap(m) = nil.
+lt_mod(line) = lt_mod_unwrap(find("\\[[A-Za-z0-9_.]+\\]" line)).
+
+lt_norm_nl(text) = replace("\r\n" "\n" text).
+lt_drop_nl(text) = slice(text 0 len(text) - 1) when ends?("\n" text).
+lt_drop_nl(text) = text.
+lt_lines(text) = filter((\(l) not(trim(l) = "")) split("\n" lt_drop_nl(lt_norm_nl(text)))).
+
+# ——— агрегация одним reduce (без глубокой рекурсии на 10k строк) ———
+lt_state() = dict("lines" 0 "error" 0 "warn" 0 "info" 0 "other" 0 "modules" dict() "last_ts" nil).
+
+lt_bump(k m) = set(k 1 m) when not(has(k m)).
+lt_bump(k m) = set(k get(k m) + 1 m).
+
+lt_set_ts(acc ts) = acc when ts = nil.
+lt_set_ts(acc ts) = set("last_ts" ts acc).
+
+lt_step(acc line) = lt_step_level(acc line lt_level(line) lt_ts(line)).
+lt_step_level(acc line lv ts) = lt_step_count(lt_set_ts(set("lines" get("lines" acc) + 1 acc) ts) lv lt_mod(line)).
+lt_step_count(acc lv mod) = lt_step_mod(lt_bump(lt_level_key(lv) acc) lv mod).
+# модули считаем только у строк с уровнем; "-" (без скобок) не считается
+lt_step_mod(acc lv mod) = set("modules" lt_bump(mod get("modules" acc)) acc) when not(lv = nil) and not(mod = nil).
+lt_step_mod(acc lv mod) = acc.
+
+lt_analyze_text(text) = lt_report(reduce(lt_step lt_state() lt_lines(text))).
+
+# ——— топ-5 модулей: сортировка по count desc, затем name asc ———
+# список пар [count name]; сортировка вставками, вход — порядок словаря
+lt_pairs(m) = map((\(k) list(get(k m) k)) keys(m)).
+lt_before(a b) = (nth(a 0) > nth(b 0)) or ((nth(a 0) = nth(b 0)) and (nth(a 1) < nth(b 1))).
+lt_ins(p acc) = cons(p acc) when len(acc) = 0.
+lt_ins(p acc) = cons(p acc) when lt_before(p nth(acc 0)).
+lt_ins(p acc) = cons(nth(acc 0) lt_ins(p slice(acc 1 len(acc)))).
+lt_sort(pairs) = reduce((\(acc p) lt_ins(p acc)) list() pairs).
+lt_mod_rows(st) = map((\(p) dict("module" nth(p 1) "count" nth(p 0))) slice(lt_sort(lt_pairs(get("modules" st))) 0 5)).
+
+lt_report(st) = dict(
+  "lines" get("lines" st)
+  "levels" dict("ERROR" get("error" st) "WARN" get("warn" st) "INFO" get("info" st))
+  "other" get("other" st)
+  "top_modules" lt_mod_rows(st)
+  "last_ts" get("last_ts" st)
+).
+
+# ——— сводка ———
+lt_mod_text(row) = get("module" row) + "=" + str(get("count" row)).
+lt_summary_lines(rep) = list(
+  "log_triage: lines=" + str(get("lines" rep)) + " ERROR=" + str(get("ERROR" get("levels" rep))) + " WARN=" + str(get("WARN" get("levels" rep))) + " INFO=" + str(get("INFO" get("levels" rep))) + " other=" + str(get("other" rep)),
+  "last_ts=" + str(get("last_ts" rep)) + " top_modules=" + join(", " map(lt_mod_text get("top_modules" rep)))
+).
+lt_emit_lines(ls) = reduce((\(acc l) println(l)) nil ls).
+
+lt_write_line(out w) = "report written: " + out when has("ok" w).
+lt_write_line(out w) = "report failed: " + str(get("err" w)).
+
+lt_finish(rep out) = lt_outcome(rep out attempt(\() write(out json_print(rep)))).
+lt_outcome(rep out w) = lt_emit_lines(concat(lt_summary_lines(rep) list(lt_write_line(out w)))).
+
+lt_run(argv) = lt_read(nth(argv 0) lt_out(argv)).
+lt_out(argv) = nth(argv 1) when len(argv) > 1.
+lt_out(argv) = "log_triage.json".
+
+lt_read(file out) = lt_read_done(out attempt(\() read(file))).
+lt_read_done(out r) = lt_error_report(out get("err" r)) when not(has("ok" r)).
+lt_read_done(out r) = lt_finish(lt_analyze_text(get("ok" r)) out).
+
+lt_error_report(out err) = lt_emit_json(dict("error" err "lines" 0 "levels" dict("ERROR" 0 "WARN" 0 "INFO" 0) "other" 0 "top_modules" list() "last_ts" nil) out).
+lt_emit_json(rep out) = lt_after_print(println(json_print(rep)) out rep).
+lt_after_print(ignored out rep) = lt_outcome(rep out attempt(\() write(out json_print(rep)))).
+
+lt_main(argv) = nil when len(argv) = 0.
+lt_main(argv) = lt_run(argv).
+
+lt_main(args()).

@@ -1,9 +1,10 @@
 //! Сетевой live-образ (M5): `brev serve` — HTTP без зависимостей.
 //!
 //! Правило безопасности одно и жёсткое: **в сервере эффекты запрещены**.
-//! Программа, объявившая `caps(:fs)`, `caps(:proc)` или `caps(:env)`, отклоняется
-//! до исполнения — иначе любой, кто дотянется до порта, получил бы доступ к
-//! файлам и процессам машины. Ограничение названо в README, а не спрятано.
+//! Программа, объявившая `caps(:fs)`, `caps(:proc)`, `caps(:env)` или
+//! `caps(:net)`, отклоняется до исполнения — иначе любой, кто дотянется до
+//! порта, получил бы доступ к файлам, процессам или сети машины. Ограничение
+//! названо в README, а не спрятано.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -80,7 +81,7 @@ fn respond(stream: &mut TcpStream, status: &str, content_type: &str, body: &str)
 const PAGE: &str = "<!doctype html><meta charset=\"utf-8\"><title>brev serve</title>\
 <style>body{font-family:system-ui;margin:2rem;max-width:46rem}textarea{width:100%;height:10rem;\
 font-family:ui-monospace,monospace}pre{background:#f4f4f4;padding:1rem;overflow:auto}</style>\
-<h1>brev serve</h1><p>Эффекты запрещены: <code>caps(:fs|:proc|:env)</code> отклоняются.</p>\
+<h1>brev serve</h1><p>Эффекты запрещены: <code>caps(:fs|:proc|:env|:net)</code> отклоняются.</p>\
 <form method=\"post\" action=\"/run\"><textarea name=\"src\">sum_to(n) = 0 when n = 0.\nsum_to(n) = n + sum_to(n - 1).\nsum_to(100).</textarea>\
 <p><button>выполнить</button></p></form><p>API: <code>POST /run</code> с телом-программой → JSON.</p>";
 
@@ -220,6 +221,17 @@ mod tests {
         let (_, _, body) =
             handle_request("POST", "/run", "caps(:proc). exec(\"sh\" \"-c\" \"id\").");
         assert!(body.contains("эффекты запрещены"), "тело: {body}");
+    }
+
+    #[test]
+    fn net_effects_are_refused_too() {
+        let (_, _, body) = handle_request(
+            "POST",
+            "/run",
+            "caps(:net). http_get(\"http://127.0.0.1:1/\").",
+        );
+        assert!(body.contains("эффекты запрещены"), "тело: {body}");
+        assert!(body.contains(":net"), "тело: {body}");
     }
 
     #[test]

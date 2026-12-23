@@ -1,0 +1,110 @@
+# todo_scan.brev — аудит техдолга дерева: TODO/FIXME/HACK с номерами строк.
+# Замена связки bash: grep -rn + awk-подсчёт + отчёт.
+#
+# Запуск:
+#   brev run examples/scripts/todo_scan.brev -- <root|file> [exts] [out.json]
+#     root|file — каталог или один файл для проверки
+#     exts      — расширения через запятую (по умолчанию rs,brev,md)
+#     out.json  — куда писать JSON-отчёт (по умолчанию todo_report.json)
+# Без аргументов скрипт — тихая библиотека: ничего не делает и не печатает
+# (так его можно load()-ить из тестов и вызывать функции напрямую).
+# Детерминизм: файлы и хиты сортируются, в отчёте нет времени/случайностей.
+caps(:fs :env).
+
+ts_tags = list("TODO" "FIXME" "HACK").
+
+ts_is_tag(w) = contains?(w ts_tags).
+
+# слова строки: find_all вместо \b (в rx нет границ слова)
+ts_words(line) = find_all("[A-Za-z_][A-Za-z0-9_]*" line).
+
+# теги, встреченные в одной строке, в порядке появления; "TODOS" не считается
+ts_line_tags(line) = filter(ts_is_tag ts_words(line)).
+
+ts_hit(path n tag text) = dict("file" path "line" n "tag" tag "text" text).
+
+# один хит на (файл, строка, тег) — подсчёт by_tag складывается тривиально
+ts_line_hits(path n line) = map((\(tag) ts_hit(path n tag trim(line))) ts_line_tags(line)).
+
+ts_lines(text) = list() when text = "".
+ts_lines(text) = split("\n" ts_drop_nl(text)).
+ts_drop_nl(text) = slice(text 0 len(text) - 1) when ends?("\n" text).
+ts_drop_nl(text) = text.
+
+ts_scan_indexed(path lines idxs) = reduce((\(acc i) concat(acc ts_line_hits(path i + 1 nth(lines i)))) list() idxs).
+ts_scan_text(path text) = ts_scan_indexed(path ts_lines(text) range(0 len(ts_lines(text)))).
+
+# чтение файла — ошибка как значение: нечитаемый/бинарный файл попадает в errors
+ts_scan_path(path) = ts_scan_done(path attempt(\() read(path))).
+ts_scan_done(path r) = ts_scan_fail(path get("err" r)) when not(has("ok" r)).
+ts_scan_done(path r) = ts_scan_ok(path get("ok" r)).
+ts_scan_fail(path err) = dict("path" path "hits" list() "error" err).
+ts_scan_ok(path text) = dict("path" path "hits" ts_scan_text(path text) "error" nil).
+
+# ——— обход дерева ———
+ts_strip_slash(s :any) = slice(s 0 len(s) - 1) when len(s) > 1 and ends?("/" s).
+ts_strip_slash(s :any) = s.
+ts_glob(root ext) = glob(ts_strip_slash(root) + "/**/*." + ext).
+ts_union(lists) = reduce(concat list() lists).
+ts_uniq(xs) = reduce((\(acc x) cond contains?(x acc) then acc else push(acc x)) list() xs).
+# один список файлов по всем расширениям; порядок — sort(), он стабилен
+ts_files(root exts) = sort(ts_uniq(ts_union(map((\(e) ts_glob(root e)) exts)))).
+
+ts_candidates(root exts) = list(root) when is_file?(root).
+ts_candidates(root exts) = ts_files(root exts).
+
+ts_scan_files(files) = map(ts_scan_path files).
+ts_hits_of(results) = reduce((\(acc r) concat(acc get("hits" r))) list() results).
+
+ts_bump(k m) = set(k 1 m) when not(has(k m)).
+ts_bump(k m) = set(k get(k m) + 1 m).
+ts_count_tags(hits) = reduce((\(acc h) ts_bump(get("tag" h) acc)) dict() hits).
+
+ts_error_rows(results) = map((\(r) dict("path" get("path" r) "error" get("error" r))) filter((\(r) not(get("error" r) = nil)) results)).
+
+ts_count_with(results) = len(filter((\(r) len(get("hits" r)) > 0) results)).
+
+ts_report_from(root exts results) = dict(
+  "root" root
+  "exts" exts
+  "files" len(results)
+  "files_with" ts_count_with(results)
+  "total" len(ts_hits_of(results))
+  "by_tag" ts_count_tags(ts_hits_of(results))
+  "hits" ts_hits_of(results)
+  "errors" ts_error_rows(results)
+).
+
+ts_report(root exts) = ts_report_from(root exts ts_scan_files(ts_candidates(root exts))).
+
+# ——— человекочитаемая сводка ———
+ts_hit_line(h) = get("file" h) + ":" + str(get("line" h)) + " [" + get("tag" h) + "] " + get("text" h).
+ts_hit_lines(hits) = map(ts_hit_line slice(hits 0 20)).
+ts_summary_lines(rep) = concat(concat(ts_head_lines(rep) ts_hit_lines(get("hits" rep))) ts_error_lines(get("errors" rep))).
+ts_head_lines(rep) = list(
+  "todo_scan: root=" + get("root" rep) + " files=" + str(get("files" rep)) + " files_with=" + str(get("files_with" rep)),
+  "total=" + str(get("total" rep)) + " by_tag=" + json_print(get("by_tag" rep)) + " errors=" + str(len(get("errors" rep)))
+).
+
+ts_error_lines(errs) = map((\(e) "ERROR " + get("path" e) + ": " + get("error" e)) errs).
+
+ts_emit_lines(ls) = reduce((\(acc l) println(l)) nil ls).
+
+# ——— CLI ———
+ts_arg_exts(argv) = split("," nth(argv 1)) when len(argv) > 1 and not(starts?("--" nth(argv 1))).
+ts_arg_exts(argv) = list("rs" "brev" "md").
+ts_arg_out(argv) = nth(argv 2) when len(argv) > 2.
+ts_arg_out(argv) = "todo_report.json".
+
+ts_write_line(out w) = "report written: " + out when has("ok" w).
+ts_write_line(out w) = "report failed: " + str(get("err" w)).
+
+ts_finish(rep out) = ts_outcome(rep out attempt(\() write(out json_print(rep)))).
+ts_outcome(rep out w) = ts_emit_lines(concat(ts_summary_lines(rep) list(ts_write_line(out w)))).
+
+ts_run(argv) = ts_finish(ts_report(nth(argv 0) ts_arg_exts(argv)) ts_arg_out(argv)).
+
+ts_main(argv) = nil when len(argv) = 0.
+ts_main(argv) = ts_run(argv).
+
+ts_main(args()).

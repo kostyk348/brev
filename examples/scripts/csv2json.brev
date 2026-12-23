@@ -1,0 +1,125 @@
+# csv2json.brev — CSV → JSON без Python: заголовок, кавычки, ошибки строк.
+#
+# Запуск:
+#   brev run examples/scripts/csv2json.brev -- <file.csv> [--cols a,b] [--out out.json]
+#     --cols a,b  — оставить только перечисленные колонки (порядок как в --cols)
+#     --out path  — дополнительно записать JSON в файл (stdout получает его всегда)
+# Без аргументов — тихая библиотека для load() из тестов.
+#
+# Что поддержано: BOM в начале файла, пробелы вокруг заголовков и полей,
+# кавычки вокруг поля ("Bob, Jr." → Bob, Jr.; "" внутри кавычек → ").
+# Битые строки (не то число полей, незакрытая кавычка) не валят файл:
+#   {"row": N, "error": "..."} уходит в "errors", остальные строки остаются.
+# Пустое значение → nil. Строки нумеруются с 1 среди непустых строк данных.
+caps(:fs :env).
+
+# ——— разбор одной строки (конечный автомат по символам) ———
+# состояние: cur — текущее поле, fields — уже закрытые, inq — внутри кавычек,
+# quoted — поле было в кавычках (его пробелы значимы и не обрезаются).
+cj_parse_line(s) = cj_scan(s "" list() false false).
+
+cj_scan(rest cur fields inq quoted) = cj_end(cur fields inq quoted) when len(rest) = 0.
+
+# "" внутри кавычек — экранированная кавычка
+cj_scan(rest cur fields inq quoted) = cj_scan(slice(rest 2 len(rest)) (cur + "\"") fields true quoted) when inq and len(rest) > 1 and slice(rest 0 1) = "\"" and slice(rest 1 2) = "\"".
+
+# закрывающая кавычка
+cj_scan(rest cur fields inq quoted) = cj_scan(slice(rest 1 len(rest)) cur fields false quoted) when inq and slice(rest 0 1) = "\"".
+
+# обычный символ внутри кавычек
+cj_scan(rest cur fields inq quoted) = cj_scan(slice(rest 1 len(rest)) (cur + slice(rest 0 1)) fields true quoted) when inq.
+
+# открывающая кавычка в начале поля (после необязательных пробелов)
+cj_scan(rest cur fields inq quoted) = cj_scan(slice(rest 1 len(rest)) "" fields true true) when not(inq) and slice(rest 0 1) = "\"" and trim(cur) = "".
+
+# разделитель полей
+cj_scan(rest cur fields inq quoted) = cj_scan(slice(rest 1 len(rest)) "" push(fields cj_field(cur quoted)) false false) when not(inq) and slice(rest 0 1) = ",".
+
+# обычный символ вне кавычек
+cj_scan(rest cur fields inq quoted) = cj_scan(slice(rest 1 len(rest)) (cur + slice(rest 0 1)) fields false quoted).
+
+cj_field(cur quoted) = trim(cur) when not(quoted).
+cj_field(cur quoted) = cur when quoted.
+
+cj_end(cur fields inq quoted) = dict("ok" false "error" "unclosed quote") when inq.
+cj_end(cur fields inq quoted) = dict("ok" true "fields" push(fields cj_field(cur quoted))).
+
+# ——— строки файла ———
+# Буква BOM (U+FEFF) в начале файла снимается с заголовка.
+cj_bom(s) = slice(s 1 len(s)) when starts?("﻿" s).
+cj_bom(s) = s.
+
+cj_norm(text) = replace("\r\n" "\n" text).
+cj_drop_nl(text) = slice(text 0 len(text) - 1) when ends?("\n" text).
+cj_drop_nl(text) = text.
+# пустые строки пропускаем: они не строки данных и не ошибки
+cj_lines(text) = filter((\(l) not(trim(l) = "")) split("\n" cj_drop_nl(cj_norm(text)))).
+
+# ——— таблица → отчёт {header, rows, errors} ———
+cj_parse(text) = cj_with_lines(cj_lines(text)).
+cj_with_lines(ls) = dict("header" list() "rows" list() "errors" list()) when len(ls) = 0.
+cj_with_lines(ls) = cj_header(cj_parse_line(cj_bom(nth(ls 0))) slice(ls 1 len(ls))).
+
+cj_header(h rest) = cj_bad_header(get("error" h)) when not(get("ok" h)).
+cj_header(h rest) = cj_build(cj_trim_all(get("fields" h)) rest).
+cj_bad_header(err) = dict("header" list() "rows" list() "errors" list(dict("row" 0 "error" err))).
+cj_trim_all(fields) = map((\(f) trim(f)) fields).
+
+cj_build(header rest) = cj_collect(header rest range(1 len(rest) + 1)).
+cj_collect(header rest idxs) = reduce((\(acc i) cj_add_row(header acc i nth(rest i - 1))) cj_empty_table(header) idxs).
+cj_empty_table(header) = dict("header" header "rows" list() "errors" list()).
+
+cj_add_row(header acc i line) = cj_add_parsed(header acc i cj_parse_line(line)).
+cj_add_parsed(header acc i p) = cj_add_error(acc i get("error" p)) when not(get("ok" p)).
+cj_add_parsed(header acc i p) = cj_add_fields(header acc i get("fields" p)).
+cj_add_fields(header acc i fs) = cj_add_mismatch(acc i cj_mismatch(header fs)) when not(cj_len_eq(header fs)).
+cj_add_fields(header acc i fs) = cj_add_row_ok(acc cj_make_row(header fs)).
+cj_add_mismatch(acc i msg) = cj_add_error(acc i msg).
+
+cj_len_eq(header fs) = len(header) = len(fs).
+cj_mismatch(header fs) = "expected " + str(len(header)) + " fields, got " + str(len(fs)).
+
+cj_add_row_ok(acc row) = set("rows" push(get("rows" acc) row) acc).
+cj_add_error(acc i msg) = set("errors" push(get("errors" acc) dict("row" i "error" msg)) acc).
+
+cj_val(v) = nil when trim(v) = "".
+cj_val(v) = v.
+cj_make_row(header fs) = reduce((\(acc i) set(nth(header i) cj_val(nth(fs i)) acc)) dict() range(0 len(header))).
+
+# ——— проекция колонок ———
+cj_project(parsed cols) = dict("header" cols "rows" map((\(r) cj_pick(r cols)) get("rows" parsed)) "errors" get("errors" parsed)).
+cj_pick(row cols) = reduce((\(acc c) set(c get(c row) acc)) dict() cols).
+
+cj_apply_cols(parsed cols) = parsed when cols = nil.
+cj_apply_cols(parsed cols) = cj_project(parsed cols).
+
+# ——— разбор аргументов ———
+cj_after(flag argv) = nth(argv cj_flag_idx(flag argv) + 1) when cj_flag_idx(flag argv) + 1 < len(argv).
+cj_after(flag argv) = nil.
+cj_flag_idx(flag argv) = cj_idx(flag argv 0).
+cj_idx(flag argv i) = i when i >= len(argv).
+cj_idx(flag argv i) = i when nth(argv i) = flag.
+cj_idx(flag argv i) = cj_idx(flag argv i + 1).
+
+cj_opt_cols(argv) = split("," cj_after("--cols" argv)) when not(cj_after("--cols" argv) = nil).
+cj_opt_cols(argv) = nil.
+
+# ——— запуск ———
+cj_emit(text out) = cj_after_print(println(text) out text).
+cj_after_print(ignored out text) = cj_after_write(attempt(\() write(out text))) when not(out = nil).
+cj_after_print(ignored out text) = nil.
+cj_after_write(w) = nil when has("ok" w).
+cj_after_write(w) = error("csv2json: write failed: " + str(get("err" w))).
+
+cj_run(argv) = cj_read(nth(argv 0) cj_opt_cols(argv) cj_after("--out" argv)).
+cj_read(file cols out) = cj_read_done(file cols out attempt(\() read(file))).
+
+cj_read_done(file cols out r) = cj_emit(json_print(cj_read_error(get("err" r))) out) when not(has("ok" r)).
+cj_read_done(file cols out r) = cj_emit(json_print(cj_apply_cols(cj_parse(get("ok" r)) cols)) out).
+
+cj_read_error(err) = dict("error" err "header" list() "rows" list() "errors" list(dict("row" 0 "error" err))).
+
+cj_main(argv) = nil when len(argv) = 0.
+cj_main(argv) = cj_run(argv).
+
+cj_main(args()).

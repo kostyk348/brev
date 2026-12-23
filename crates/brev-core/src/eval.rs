@@ -13,6 +13,7 @@ use std::rc::Rc;
 
 use crate::builtins::{self, Cap, BUILTINS};
 use crate::error::{ErrKind, Error};
+use crate::host::{HookError, HostHandle, Stat};
 use crate::parse::{Item, Pat, Program};
 use crate::value::{self, Closure, Env, FnClause, Val};
 
@@ -42,6 +43,10 @@ pub struct Vm {
     pub vm_disabled: bool,
     pub trace: bool,
     pub caps: u32,
+    /// W5: host effect vtable. `None` = the historical native path for
+    /// `:fs :proc :time :rand :env`; `Some` routes every effect through the
+    /// host's hooks and a NULL hook is a capability refusal (`E-CAP`).
+    pub host: Option<HostHandle>,
     pub args: Vec<String>,
     pub rng: u64,
     /// Уже загруженные модули (абсолютные пути): повторный `load` — без эффекта,
@@ -92,6 +97,7 @@ impl Vm {
             vm_disabled: std::env::var("BREV_NO_VM").is_ok(),
             trace: false,
             caps: 0,
+            host: None,
             args: Vec::new(),
             loaded: Vec::new(),
             macros: Vec::new(),
@@ -111,7 +117,58 @@ impl Vm {
     }
 
     pub fn permits(&self, c: Cap) -> bool {
-        c == Cap::Pure || (self.caps & c.bit()) != 0
+        if c == Cap::Pure {
+            return true;
+        }
+        if self.caps & c.bit() == 0 {
+            return false;
+        }
+        // A host context can withhold capabilities even from a program that
+        // declared them: effective cap = declared ∩ host-granted.
+        match &self.host {
+            Some(host) => host.caps & c.bit() != 0,
+            None => true,
+        }
+    }
+
+    /// Cap refusal with the right explanation: undeclared by the program vs
+    /// withheld by the host context. `None` = the call is allowed.
+    fn cap_denial(&self, def: &builtins::BuiltinDef) -> Option<Error> {
+        let cap = def.cap;
+        if cap == Cap::Pure {
+            return None;
+        }
+        if self.caps & cap.bit() == 0 {
+            return Some(
+                Error::new(
+                    ErrKind::Capability,
+                    format!("`{}` requires capability :{}", def.name, cap.key()),
+                )
+                .hint(format!(
+                    "declare it at the top of the module: caps(:{}).",
+                    cap.key()
+                )),
+            );
+        }
+        if let Some(host) = &self.host {
+            if host.caps & cap.bit() == 0 {
+                return Some(
+                    Error::new(
+                        ErrKind::Capability,
+                        format!(
+                            "capability :{} is not granted by the host context (`{}`)",
+                            cap.key(),
+                            def.name
+                        ),
+                    )
+                    .hint(format!(
+                        "the host's BrevCtx.caps mask must include CAP_{}",
+                        cap.key().to_uppercase()
+                    )),
+                );
+            }
+        }
+        None
     }
 
     pub fn declared_caps(&self) -> Vec<&'static str> {
@@ -768,7 +825,7 @@ fn caps_form(vm: &mut Vm, args: &[Val]) -> Result<Val, Error> {
                         ErrKind::Capability,
                         format!("unknown capability `:{}`", k),
                     )
-                    .hint("known: :fs :time :rand :env"))
+                    .hint("known: :fs :proc :time :rand :env :net"))
                 }
             },
             other => return Err(type_err("caps", "capability keywords like :fs", other)),
@@ -1657,15 +1714,8 @@ pub fn apply(vm: &mut Vm, f: Val, args: Vec<Val>, env: &Env) -> Result<Val, Erro
                     return Err(arity_err(def.name, want as usize, args.len()));
                 }
             }
-            if !vm.permits(def.cap) {
-                return Err(Error::new(
-                    ErrKind::Capability,
-                    format!("`{}` requires capability :{}", def.name, def.cap.key()),
-                )
-                .hint(format!(
-                    "declare it at the top of the module: caps(:{}).",
-                    def.cap.key()
-                )));
+            if let Some(err) = vm.cap_denial(def) {
+                return Err(err);
             }
             call_builtin(vm, def.name, &args, env)
         }
@@ -1833,15 +1883,8 @@ pub(crate) fn call_builtin_public(
     // Гейт capability обязателен на пути байткода: `Instr::Builtin` шёл мимо
     // проверки в `apply`, и `f(x) = now().` исполнялся без `caps(:time)`.
     // Замер (7 пар, вперемешку): проверка не стоит ничего (~1 мс на 200k вызовов).
-    if !vm.permits(def.cap) {
-        return Err(Error::new(
-            ErrKind::Capability,
-            format!("`{}` requires capability :{}", def.name, def.cap.key()),
-        )
-        .hint(format!(
-            "declare it at the top of the module: caps(:{}).",
-            def.cap.key()
-        )));
+    if let Some(err) = vm.cap_denial(def) {
+        return Err(err);
     }
     let name = def.name;
     call_builtin(vm, name, &args, env)
@@ -1867,15 +1910,8 @@ pub(crate) fn call_builtin_pair(
             return Err(arity_err(def.name, want as usize, 2));
         }
     }
-    if !vm.permits(def.cap) {
-        return Err(Error::new(
-            ErrKind::Capability,
-            format!("`{}` requires capability :{}", def.name, def.cap.key()),
-        )
-        .hint(format!(
-            "declare it at the top of the module: caps(:{}).",
-            def.cap.key()
-        )));
+    if let Some(err) = vm.cap_denial(def) {
+        return Err(err);
     }
     call_builtin(vm, def.name, &[a, b], env)
 }
@@ -2252,9 +2288,43 @@ fn call_builtin(vm: &mut Vm, name: &str, args: &[Val], env: &Env) -> Result<Val,
                 return Err(arity_err("exec", 1, 0).hint("exec(\"prog\" \"arg\" ...)"));
             }
             let prog = need_str("exec", &args[0])?.to_string();
-            let mut cmd = std::process::Command::new(&prog);
+            let mut extra: Vec<String> = Vec::new();
             for a in &args[1..] {
-                cmd.arg(need_str("exec", a)?);
+                extra.push(need_str("exec", a)?.to_string());
+            }
+            if let Some(host) = vm.host {
+                return match host.proc_exec(&prog, &extra) {
+                    Ok(o) => Ok(Val::map(vec![
+                        (Val::string("code"), Val::Int(o.code)),
+                        (
+                            Val::string("out"),
+                            Val::string(String::from_utf8_lossy(&o.out).into_owned()),
+                        ),
+                        (
+                            Val::string("err"),
+                            Val::string(String::from_utf8_lossy(&o.err).into_owned()),
+                        ),
+                    ])),
+                    Err(HookError::Missing(hook)) => Err(effect_error(
+                        Cap::Proc,
+                        "exec",
+                        &prog,
+                        HookError::Missing(hook),
+                    )),
+                    // Spawn failure is a value, exactly like the native path.
+                    Err(e) => Ok(Val::map(vec![
+                        (Val::string("code"), Val::Int(-1)),
+                        (Val::string("out"), Val::string("")),
+                        (
+                            Val::string("err"),
+                            Val::string(format!("exec {:?} failed: {}", prog, e.message())),
+                        ),
+                    ])),
+                };
+            }
+            let mut cmd = std::process::Command::new(&prog);
+            for a in &extra {
+                cmd.arg(a);
             }
             match cmd.output() {
                 Ok(o) => {
@@ -2384,18 +2454,22 @@ fn call_builtin(vm: &mut Vm, name: &str, args: &[Val], env: &Env) -> Result<Val,
             .hint("raised by the program with `error(...)`")),
         "read" => {
             let path = need_str("read", &args[0])?;
-            std::fs::read_to_string(path)
-                .map(Val::string)
-                .map_err(|e| Error::new(ErrKind::Io, format!("read {:?}: {}", path, e)))
+            let text = fs_read_text(vm.host, path)?;
+            Ok(Val::string(text))
         }
         "write" => {
             let path = need_str("write", &args[0])?;
             let data = args[1].render();
-            std::fs::write(path, &data)
-                .map(|_| Val::Int(data.len() as i64))
-                .map_err(|e| Error::new(ErrKind::Io, format!("write {:?}: {}", path, e)))
+            let written = fs_write_bytes(vm.host, path, &data)?;
+            Ok(Val::Int(written))
         }
         "now" => {
+            if let Some(host) = vm.host {
+                let secs = host
+                    .time_now()
+                    .map_err(|e| effect_error(Cap::Time, "now", "clock", e))?;
+                return Ok(Val::Int(secs));
+            }
             let secs = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
@@ -2403,6 +2477,12 @@ fn call_builtin(vm: &mut Vm, name: &str, args: &[Val], env: &Env) -> Result<Val,
             Ok(Val::Int(secs))
         }
         "rand" => {
+            if let Some(host) = vm.host {
+                let v = host
+                    .rand_next(&mut vm.rng)
+                    .map_err(|e| effect_error(Cap::Rand, "rand", "rng", e))?;
+                return Ok(Val::Flt(v));
+            }
             let mut x = vm.rng | 1;
             x ^= x >> 12;
             x ^= x << 25;
@@ -2414,43 +2494,46 @@ fn call_builtin(vm: &mut Vm, name: &str, args: &[Val], env: &Env) -> Result<Val,
         // ——— M2c: пути и каталоги ———
         "ls" => {
             let dir = need_str("ls", &args[0])?;
-            let mut names: Vec<String> = std::fs::read_dir(dir)
-                .map_err(|e| Error::new(ErrKind::Io, format!("ls {:?}: {}", dir, e)))?
-                .filter_map(|entry| entry.ok())
-                .map(|entry| entry.file_name().to_string_lossy().to_string())
-                .collect();
+            let mut names = fs_ls_names(vm.host, dir)?;
             names.sort();
             Ok(Val::list(names.into_iter().map(Val::string).collect()))
         }
         "glob" => {
             let pattern = need_str("glob", &args[0])?;
             Ok(Val::list(
-                glob_paths(pattern).into_iter().map(Val::string).collect(),
+                glob_paths(pattern, vm.host)
+                    .into_iter()
+                    .map(Val::string)
+                    .collect(),
             ))
         }
         "exists?" => {
             let path = need_str("exists?", &args[0])?;
-            Ok(Val::Bool(std::path::Path::new(path).exists()))
+            Ok(Val::Bool(fs_stat_path(vm.host, path)?.exists))
         }
         "is_dir?" => {
             let path = need_str("is_dir?", &args[0])?;
-            Ok(Val::Bool(std::path::Path::new(path).is_dir()))
+            Ok(Val::Bool(fs_stat_path(vm.host, path)?.is_dir))
         }
         "is_file?" => {
             let path = need_str("is_file?", &args[0])?;
-            Ok(Val::Bool(std::path::Path::new(path).is_file()))
+            Ok(Val::Bool(fs_stat_path(vm.host, path)?.is_file))
         }
         "mkdir" => {
             let path = need_str("mkdir", &args[0])?;
-            std::fs::create_dir_all(path)
-                .map_err(|e| Error::new(ErrKind::Io, format!("mkdir {:?}: {}", path, e)))?;
+            fs_mkdir_path(vm.host, path)?;
             Ok(Val::Nil)
         }
         "size" => {
             let path = need_str("size", &args[0])?;
-            let meta = std::fs::metadata(path)
-                .map_err(|e| Error::new(ErrKind::Io, format!("size {:?}: {}", path, e)))?;
-            Ok(Val::Int(meta.len() as i64))
+            let stat = fs_stat_path(vm.host, path)?;
+            if !stat.exists {
+                return Err(Error::new(
+                    ErrKind::Io,
+                    format!("size {:?}: no such file or directory", path),
+                ));
+            }
+            Ok(Val::Int(stat.size))
         }
         "basename" => {
             let path = need_str("basename", &args[0])?;
@@ -2661,14 +2744,12 @@ fn call_builtin(vm: &mut Vm, name: &str, args: &[Val], env: &Env) -> Result<Val,
         // ——— модули и форматирование (M3) ———
         "load" => {
             let path = need_str("load", &args[0])?;
-            let absolute = std::fs::canonicalize(path)
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_else(|_| path.to_string());
+            let absolute = fs_canonicalize_path(vm.host, path);
             if vm.loaded.iter().any(|loaded| loaded == &absolute) {
                 return Ok(Val::Nil); // уже загружен: повторный load бесшумен и безвреден
             }
-            let source = std::fs::read_to_string(path)
-                .map_err(|e| Error::new(ErrKind::Io, format!("load {:?}: {}", path, e)))?;
+            let source = fs_read_text(vm.host, path)
+                .map_err(|e| Error::new(ErrKind::Io, format!("load {:?}: {}", path, e.msg)))?;
             let program = crate::parse::parse(&source)
                 .map_err(|e| Error::new(ErrKind::Read, format!("load {:?}: {}", path, e.msg)))?;
             vm.loaded.push(absolute);
@@ -2694,6 +2775,15 @@ fn call_builtin(vm: &mut Vm, name: &str, args: &[Val], env: &Env) -> Result<Val,
         }
         "env" => {
             let key = need_str("env", &args[0])?;
+            if let Some(host) = vm.host {
+                let value = host
+                    .env_get(key)
+                    .map_err(|e| effect_error(Cap::Env, "env", key, e))?;
+                return Ok(match value {
+                    Some(bytes) => Val::string(String::from_utf8_lossy(&bytes).into_owned()),
+                    None => Val::Nil,
+                });
+            }
             match std::env::var(key) {
                 Ok(v) => Ok(Val::string(v)),
                 Err(_) => Ok(Val::Nil),
@@ -2702,6 +2792,68 @@ fn call_builtin(vm: &mut Vm, name: &str, args: &[Val], env: &Env) -> Result<Val,
         "args" => Ok(Val::list(
             vm.args.iter().map(|a| Val::string(a.clone())).collect(),
         )),
+        // ——— W5: сеть (TCP-клиент + HTTP GET) через host vtable ———
+        "net_connect" => {
+            if args.len() < 2 || args.len() > 3 {
+                return Err(Error::new(
+                    ErrKind::Arity,
+                    format!("`net_connect` expects 2 or 3 arguments, got {}", args.len()),
+                )
+                .hint("net_connect(host port [timeout_ms]) -> fd"));
+            }
+            let name = need_str("net_connect", &args[0])?.to_string();
+            let port = need_int("net_connect", &args[1])?;
+            if !(1..=65535).contains(&port) {
+                return Err(Error::new(
+                    ErrKind::Type,
+                    format!("`net_connect`: port {} is outside 1..65535", port),
+                ));
+            }
+            let timeout = net_timeout_arg("net_connect", args.get(2))?;
+            let Some(host) = vm.host else {
+                return Err(net_host_missing("net_connect"));
+            };
+            let fd = host
+                .net_connect(&name, port as i32, timeout)
+                .map_err(|e| effect_error(Cap::Net, "net_connect", &name, e))?;
+            Ok(Val::Int(fd))
+        }
+        "tcp_send" => {
+            let fd = need_int("tcp_send", &args[0])?;
+            let data = need_str("tcp_send", &args[1])?;
+            let Some(host) = vm.host else {
+                return Err(net_host_missing("tcp_send"));
+            };
+            let sent = host
+                .net_send(fd, data.as_bytes())
+                .map_err(|e| effect_error(Cap::Net, "tcp_send", &format!("fd {}", fd), e))?;
+            Ok(Val::Int(sent))
+        }
+        "tcp_recv" => {
+            let fd = need_int("tcp_recv", &args[0])?;
+            let max = need_int("tcp_recv", &args[1])?;
+            if max <= 0 {
+                return Ok(Val::string(""));
+            }
+            let Some(host) = vm.host else {
+                return Err(net_host_missing("tcp_recv"));
+            };
+            let max = (max as usize).min(MAX_NET_CHUNK);
+            let (bytes, _closed) = host
+                .net_recv(fd, max)
+                .map_err(|e| effect_error(Cap::Net, "tcp_recv", &format!("fd {}", fd), e))?;
+            Ok(Val::string(String::from_utf8_lossy(&bytes).into_owned()))
+        }
+        "tcp_close" => {
+            let fd = need_int("tcp_close", &args[0])?;
+            let Some(host) = vm.host else {
+                return Err(net_host_missing("tcp_close"));
+            };
+            host.net_close(fd)
+                .map_err(|e| effect_error(Cap::Net, "tcp_close", &format!("fd {}", fd), e))?;
+            Ok(Val::Nil)
+        }
+        "http_get" => http_get_builtin(vm.host, args),
         other => Err(Error::new(
             ErrKind::Runtime,
             format!("builtin `{}` has no implementation", other),
@@ -3480,6 +3632,416 @@ len(glob("src\\*.rs"))."#;
     }
 }
 
+/// W5 helpers: every effect either goes through the host vtable (when
+/// `vm.host` is `Some`) or through the historical native OS path.
+fn effect_error(cap: Cap, op: &str, subject: &str, e: HookError) -> Error {
+    match e {
+        HookError::Missing(hook) => Error::new(
+            ErrKind::Capability,
+            format!(
+                "`{}` is not provided by this host (missing `{}` hook for :{})",
+                op,
+                hook,
+                cap.key()
+            ),
+        )
+        .hint(
+            "install a host vtable that implements this hook (brev_eval_ctx / Vm::host); \
+             the native fallback exists only for :fs :proc :time :rand :env",
+        ),
+        HookError::Failed(msg) => Error::new(ErrKind::Io, format!("{} {:?}: {}", op, subject, msg)),
+    }
+}
+
+fn net_host_missing(op: &str) -> Error {
+    Error::new(
+        ErrKind::Capability,
+        format!("`{}` needs a host vtable for :net (none installed)", op),
+    )
+    .hint("run through brev_eval_ctx / the CLI (which provide a std::net host), or install a net host")
+}
+
+fn fs_read_text(host: Option<HostHandle>, path: &str) -> Result<String, Error> {
+    let bytes = match host {
+        Some(h) => h
+            .fs_read(path)
+            .map_err(|e| effect_error(Cap::Fs, "read", path, e))?,
+        None => std::fs::read(path)
+            .map_err(|e| Error::new(ErrKind::Io, format!("read {:?}: {}", path, e)))?,
+    };
+    String::from_utf8(bytes).map_err(|_| {
+        Error::new(
+            ErrKind::Io,
+            format!("read {:?}: stream did not contain valid UTF-8", path),
+        )
+    })
+}
+
+fn fs_write_bytes(host: Option<HostHandle>, path: &str, data: &str) -> Result<i64, Error> {
+    match host {
+        Some(h) => h
+            .fs_write(path, data.as_bytes())
+            .map_err(|e| effect_error(Cap::Fs, "write", path, e)),
+        None => std::fs::write(path, data)
+            .map(|_| data.len() as i64)
+            .map_err(|e| Error::new(ErrKind::Io, format!("write {:?}: {}", path, e))),
+    }
+}
+
+fn fs_ls_names(host: Option<HostHandle>, dir: &str) -> Result<Vec<String>, Error> {
+    match host {
+        Some(h) => h
+            .fs_ls(dir)
+            .map_err(|e| effect_error(Cap::Fs, "ls", dir, e)),
+        None => {
+            let read = std::fs::read_dir(dir)
+                .map_err(|e| Error::new(ErrKind::Io, format!("ls {:?}: {}", dir, e)))?;
+            Ok(read
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().to_string())
+                .collect())
+        }
+    }
+}
+
+fn fs_stat_path(host: Option<HostHandle>, path: &str) -> Result<Stat, Error> {
+    match host {
+        Some(h) => h
+            .fs_stat(path)
+            .map_err(|e| effect_error(Cap::Fs, "stat", path, e)),
+        None => match std::fs::metadata(path) {
+            Ok(meta) => Ok(Stat {
+                exists: true,
+                is_dir: meta.is_dir(),
+                is_file: meta.is_file(),
+                size: meta.len() as i64,
+            }),
+            Err(_) => Ok(Stat::default()),
+        },
+    }
+}
+
+fn fs_mkdir_path(host: Option<HostHandle>, path: &str) -> Result<(), Error> {
+    match host {
+        Some(h) => h
+            .fs_mkdir(path)
+            .map_err(|e| effect_error(Cap::Fs, "mkdir", path, e)),
+        None => std::fs::create_dir_all(path)
+            .map_err(|e| Error::new(ErrKind::Io, format!("mkdir {:?}: {}", path, e))),
+    }
+}
+
+/// Canonicalization is an identity detail of `load`; a host that only exposes
+/// `fs_read` is allowed to omit it (the raw path is used as the module key).
+fn fs_canonicalize_path(host: Option<HostHandle>, path: &str) -> String {
+    match host {
+        Some(h) => match h.fs_canonicalize(path) {
+            Ok(p) => p,
+            Err(_) => path.to_string(),
+        },
+        None => std::fs::canonicalize(path)
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| path.to_string()),
+    }
+}
+
+const DEFAULT_NET_TIMEOUT_MS: i32 = 5000;
+const MAX_NET_CHUNK: usize = 1 << 20;
+const MAX_HTTP_BYTES: usize = 8 << 20;
+
+fn net_timeout_arg(op: &str, arg: Option<&Val>) -> Result<i32, Error> {
+    match arg {
+        None => Ok(DEFAULT_NET_TIMEOUT_MS),
+        Some(v) => {
+            let t = need_int(op, v)?;
+            if t <= 0 {
+                return Err(Error::new(
+                    ErrKind::Type,
+                    format!("`{}`: timeout_ms must be a positive integer", op),
+                ));
+            }
+            Ok(t.min(i32::MAX as i64) as i32)
+        }
+    }
+}
+
+fn http_error_dict(message: impl Into<String>) -> Val {
+    Val::map(vec![
+        (Val::string("status"), Val::Int(0)),
+        (Val::string("headers"), Val::map(Vec::new())),
+        (Val::string("body"), Val::string("")),
+        (Val::string("error"), Val::string(message.into())),
+    ])
+}
+
+/// Parse `http://host[:port][/path]` without dependencies.
+fn parse_http_url(url: &str) -> Result<(String, u16, String, String), String> {
+    let rest = if let Some(rest) = url.strip_prefix("http://") {
+        rest
+    } else if url.starts_with("https://") {
+        return Err(format!(
+            "https is not supported by http_get (no TLS in the 0-dependency core): {}",
+            url
+        ));
+    } else {
+        return Err(format!("http_get expects an http:// URL, got {:?}", url));
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(pos) => (&rest[..pos], &rest[pos..]),
+        None => (rest, "/"),
+    };
+    if authority.is_empty() {
+        return Err("http_get: URL has no host".to_string());
+    }
+    let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
+        let Some(end) = inner.find(']') else {
+            return Err("http_get: unterminated IPv6 host".to_string());
+        };
+        let host = &inner[..end];
+        let tail = &inner[end + 1..];
+        let port = if let Some(p) = tail.strip_prefix(':') {
+            p.parse::<u16>()
+                .map_err(|_| format!("http_get: bad port {:?}", p))?
+        } else if tail.is_empty() {
+            80
+        } else {
+            return Err("http_get: garbage after IPv6 host".to_string());
+        };
+        (host.to_string(), port)
+    } else if let Some(pos) = authority.rfind(':') {
+        let port_text = &authority[pos + 1..];
+        let port = port_text
+            .parse::<u16>()
+            .map_err(|_| format!("http_get: bad port {:?}", port_text))?;
+        (authority[..pos].to_string(), port)
+    } else {
+        (authority.to_string(), 80)
+    };
+    if port == 0 {
+        return Err("http_get: port 0 is invalid".to_string());
+    }
+    Ok((host, port, path.to_string(), authority.to_string()))
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    loop {
+        let Some(pos) = find_subslice(data, b"\r\n") else {
+            return Err("truncated chunked body (no chunk-size line)".to_string());
+        };
+        let line = std::str::from_utf8(&data[..pos])
+            .map_err(|_| "chunked body: non-UTF-8 chunk size".to_string())?;
+        let size_text = line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_text, 16)
+            .map_err(|_| format!("chunked body: bad chunk size {:?}", size_text))?;
+        data = &data[pos + 2..];
+        if size == 0 {
+            break;
+        }
+        if data.len() < size {
+            return Err("truncated chunked body (short chunk)".to_string());
+        }
+        out.extend_from_slice(&data[..size]);
+        data = &data[size..];
+        if data.starts_with(b"\r\n") {
+            data = &data[2..];
+        }
+    }
+    Ok(out)
+}
+
+/// Turn a raw HTTP/1.1 response into `{status headers body}`; headers use
+/// lower-case names, repeated headers are joined with ", " in wire order.
+fn parse_http_response(data: &[u8]) -> Result<Val, String> {
+    let sep = find_subslice(data, b"\r\n\r\n")
+        .map(|p| (p, 4usize))
+        .or_else(|| find_subslice(data, b"\n\n").map(|p| (p, 2usize)))
+        .ok_or_else(|| "malformed HTTP response: no header terminator".to_string())?;
+    let head = String::from_utf8_lossy(&data[..sep.0]).into_owned();
+    let mut body = data[sep.0 + sep.1..].to_vec();
+    let mut lines = head.split('\n').map(|l| l.trim_end_matches('\r'));
+    let status_line = lines.next().unwrap_or("");
+    let mut parts = status_line.split_whitespace();
+    let _version = parts
+        .next()
+        .ok_or_else(|| "malformed status line".to_string())?;
+    let code_text = parts
+        .next()
+        .ok_or_else(|| "malformed status line".to_string())?;
+    let status = code_text
+        .parse::<i64>()
+        .map_err(|_| format!("malformed HTTP status {:?}", code_text))?;
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let key = name.trim().to_ascii_lowercase();
+        let value = value.trim().to_string();
+        if let Some(existing) = headers.iter_mut().find(|(k, _)| *k == key) {
+            existing.1.push_str(", ");
+            existing.1.push_str(&value);
+        } else {
+            headers.push((key, value));
+        }
+    }
+    let chunked = headers
+        .iter()
+        .any(|(k, v)| k == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked"));
+    if chunked {
+        body = decode_chunked(&body)?;
+    } else if let Some((_, value)) = headers.iter().find(|(k, _)| k == "content-length") {
+        if let Ok(expected) = value.trim().parse::<usize>() {
+            if body.len() > expected {
+                body.truncate(expected);
+            }
+        }
+    }
+    let header_map: Vec<(Val, Val)> = headers
+        .into_iter()
+        .map(|(k, v)| (Val::string(k), Val::string(v)))
+        .collect();
+    Ok(Val::map(vec![
+        (Val::string("status"), Val::Int(status)),
+        (Val::string("headers"), Val::map(header_map)),
+        (
+            Val::string("body"),
+            Val::string(String::from_utf8_lossy(&body).into_owned()),
+        ),
+    ]))
+}
+
+fn http_get_builtin(host: Option<HostHandle>, args: &[Val]) -> Result<Val, Error> {
+    if args.is_empty() || args.len() > 2 {
+        return Err(Error::new(
+            ErrKind::Arity,
+            format!("`http_get` expects 1 or 2 arguments, got {}", args.len()),
+        )
+        .hint("http_get(url [timeout_ms]) -> {status headers body}"));
+    }
+    let url = need_str("http_get", &args[0])?.to_string();
+    let timeout = net_timeout_arg("http_get", args.get(1))?;
+    // Capability refusal (no host at all) happens before touching anything.
+    let Some(host) = host else {
+        return Err(net_host_missing("http_get"));
+    };
+    let (hostname, port, path, authority) = match parse_http_url(&url) {
+        Ok(parts) => parts,
+        Err(msg) => return Ok(http_error_dict(msg)),
+    };
+    let fd = match host.net_connect(&hostname, port as i32, timeout) {
+        Ok(fd) => fd,
+        Err(e @ HookError::Missing(_)) => {
+            return Err(effect_error(Cap::Net, "http_get", &url, e));
+        }
+        Err(e) => return Ok(http_error_dict(e.message())),
+    };
+    let exchange = http_exchange(host, fd, &authority, &path);
+    // Always close the socket, including send/recv/parse failures and oversize.
+    let _ = host.net_close(fd);
+    match exchange {
+        Ok(bytes) => match parse_http_response(&bytes) {
+            Ok(value) => Ok(value),
+            Err(msg) => Ok(http_error_dict(msg)),
+        },
+        Err(HookError::Missing(hook)) => Err(effect_error(
+            Cap::Net,
+            "http_get",
+            &url,
+            HookError::Missing(hook),
+        )),
+        Err(e) => Ok(http_error_dict(e.message())),
+    }
+}
+
+/// True once a complete HTTP/1.1 response is buffered: headers plus either the
+/// declared `Content-Length` bytes or a decodable chunked body. Lets `http_get`
+/// finish even if a server ignores `Connection: close` and keeps the socket open.
+fn http_response_complete(data: &[u8]) -> bool {
+    let Some((pos, sep)) = find_subslice(data, b"\r\n\r\n")
+        .map(|p| (p, 4usize))
+        .or_else(|| find_subslice(data, b"\n\n").map(|p| (p, 2usize)))
+    else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&data[..pos]);
+    let mut chunked = false;
+    let mut content_length: Option<usize> = None;
+    for line in head.split('\n').skip(1) {
+        let line = line.trim_end_matches('\r');
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim().to_ascii_lowercase();
+        let value = value.trim();
+        if name == "transfer-encoding" && value.to_ascii_lowercase().contains("chunked") {
+            chunked = true;
+        } else if name == "content-length" {
+            content_length = value.parse::<usize>().ok();
+        }
+    }
+    let body = &data[pos + sep..];
+    if chunked {
+        return decode_chunked(body).is_ok();
+    }
+    if let Some(expected) = content_length {
+        return body.len() >= expected;
+    }
+    false
+}
+
+fn http_exchange(
+    host: HostHandle,
+    fd: i64,
+    authority: &str,
+    path: &str,
+) -> Result<Vec<u8>, HookError> {
+    let request = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: brev/{}\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+        path,
+        authority,
+        env!("CARGO_PKG_VERSION")
+    );
+    let sent = host.net_send(fd, request.as_bytes())?;
+    if sent != request.len() as i64 {
+        return Err(HookError::Failed(format!(
+            "short write: sent {} of {} bytes",
+            sent,
+            request.len()
+        )));
+    }
+    let mut data = Vec::new();
+    loop {
+        let (chunk, closed) = host.net_recv(fd, 65536)?;
+        if !chunk.is_empty() {
+            data.extend_from_slice(&chunk);
+            if data.len() > MAX_HTTP_BYTES {
+                return Err(HookError::Failed(format!(
+                    "HTTP response exceeds {} bytes",
+                    MAX_HTTP_BYTES
+                )));
+            }
+            if http_response_complete(&data) {
+                break;
+            }
+        }
+        if closed || chunk.is_empty() {
+            break;
+        }
+    }
+    Ok(data)
+}
+
 /// glob без зависимостей: `*`, `?`, `**` — сегментный матчер поверх обхода каталога.
 /// Канонический разделитель BREV — прямой слэш: скрипт должен одинаково
 /// работать и на Linux, и на Windows (там `\` иначе ломает glob и сравнения).
@@ -3487,7 +4049,7 @@ fn unix_path(path: &str) -> String {
     path.replace('\\', "/")
 }
 
-fn glob_paths(pattern: &str) -> Vec<String> {
+fn glob_paths(pattern: &str, host: Option<HostHandle>) -> Vec<String> {
     // Обход в СТРОКОВОМ пространстве с единым разделителем `/`: PathBuf на Windows
     // подмешивает `\\`, и тогда сравнение с шаблоном и `**` перестают работать.
     fn name_matches(name: &str, pattern: &str) -> bool {
@@ -3505,26 +4067,38 @@ fn glob_paths(pattern: &str) -> Vec<String> {
         walk(&name, &spec)
     }
 
-    fn entries(dir: &str) -> Vec<(String, String, bool)> {
+    fn entries(host: Option<HostHandle>, dir: &str) -> Vec<(String, String, bool)> {
         let probe = if dir.is_empty() { "." } else { dir };
-        let Ok(read) = std::fs::read_dir(probe) else {
-            return Vec::new();
+        let names: Vec<String> = match host {
+            Some(h) => match h.fs_ls(probe) {
+                Ok(names) => names,
+                Err(_) => return Vec::new(),
+            },
+            None => match std::fs::read_dir(probe) {
+                Ok(read) => read
+                    .flatten()
+                    .map(|entry| entry.file_name().to_string_lossy().to_string())
+                    .collect(),
+                Err(_) => return Vec::new(),
+            },
         };
         let mut out = Vec::new();
-        for entry in read.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
+        for name in names {
             let full = if dir.is_empty() || dir == "/" {
                 format!("{}{}", if dir == "/" { "/" } else { "" }, name)
             } else {
                 format!("{dir}/{name}")
             };
-            let is_dir = entry.path().is_dir();
+            let is_dir = match host {
+                Some(h) => h.fs_stat(&full).map(|s| s.is_dir).unwrap_or(false),
+                None => std::path::Path::new(&full).is_dir(),
+            };
             out.push((name, full, is_dir));
         }
         out
     }
 
-    fn walk(dir: &str, components: &[&str], results: &mut Vec<String>) {
+    fn walk(host: Option<HostHandle>, dir: &str, components: &[&str], results: &mut Vec<String>) {
         let Some((head, rest)) = components.split_first() else {
             if !dir.is_empty() {
                 results.push(dir.to_string());
@@ -3536,22 +4110,22 @@ fn glob_paths(pattern: &str) -> Vec<String> {
             if !dir.is_empty() && rest.is_empty() {
                 results.push(dir.to_string());
             }
-            walk(dir, rest, results);
-            for (_, full, is_dir) in entries(dir) {
+            walk(host, dir, rest, results);
+            for (_, full, is_dir) in entries(host, dir) {
                 if is_dir {
-                    walk(&full, components, results);
+                    walk(host, &full, components, results);
                 }
             }
             return;
         }
-        for (name, full, is_dir) in entries(dir) {
+        for (name, full, is_dir) in entries(host, dir) {
             if !name_matches(&name, head) {
                 continue;
             }
             if rest.is_empty() {
                 results.push(full);
             } else if is_dir {
-                walk(&full, rest, results);
+                walk(host, &full, rest, results);
             }
         }
     }
@@ -3584,7 +4158,7 @@ fn glob_paths(pattern: &str) -> Vec<String> {
         };
         index += 1;
     }
-    walk(&base, &components[index..], &mut out);
+    walk(host, &base, &components[index..], &mut out);
     out.sort();
     out.dedup();
     out

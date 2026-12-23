@@ -615,6 +615,8 @@ pub struct RunOpts {
     /// Per-case recursion depth override (library callers on small native
     /// stacks, e.g. cargo test threads, should cap it).
     pub max_depth: Option<u32>,
+    /// W5: host effect vtable for tests that exercise effects (`:net` etc.).
+    pub host: Option<crate::host::HostHandle>,
 }
 
 /// Run every test case of one source: fresh VM + child environment per case,
@@ -629,6 +631,7 @@ pub fn run_source(file: &str, src: &str, opts: RunOpts) -> Result<Vec<CaseResult
         }
     }
     let mut template_vm = Vm::new();
+    template_vm.host = opts.host;
     let template_env: Env = Scope::child(None);
     if let Err(e) = load(&mut template_vm, &Program { items: defs }, &template_env) {
         // A file that cannot be loaded gets one aggregated failed case; the
@@ -649,6 +652,7 @@ pub fn run_source(file: &str, src: &str, opts: RunOpts) -> Result<Vec<CaseResult
     for spec in &prepared.cases {
         let t0 = Instant::now();
         let mut vm = Vm::new();
+        vm.host = opts.host;
         if let Some(f) = opts.fuel {
             vm.fuel = f;
         }
@@ -896,6 +900,7 @@ mod tests {
             RunOpts {
                 fuel: Some(10_000_000),
                 max_depth: Some(64),
+                ..RunOpts::default()
             },
         )
         .unwrap();

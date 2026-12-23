@@ -1,0 +1,76 @@
+# api_health.brev — проверка HTTP-эндпоинтов; отчёт {url, code, ms, status}.
+#
+# ВАЖНО: нативного :net в языке BREV пока нет (см. docs/RESEARCH-ecosystem.md §1).
+# Это ЧЕСТНЫЙ МОСТ через внешний curl под caps(:proc): когда в ядре появится
+# :net, достаточно заменить ah_probe() на http-get и убрать :proc из caps.
+#
+# Запуск:
+#   brev run examples/scripts/api_health.brev -- <url> [url...] [--timeout S]
+#     --timeout — --max-time для curl в секундах (по умолчанию 5)
+# Одна упавшая цель не валит остальные: ошибка exec/сети — значение в отчёте.
+# status: ok (HTTP 200) | fail (другой код) | timeout (curl 28) | error (exec).
+# Без аргументов — тихая библиотека для load() из тестов.
+caps(:proc :env).
+
+# ——— разбор вывода curl: -w "%{http_code} %{time_total}" ———
+ah_parse_out(out) = ah_from_parts(split(" " trim(out))).
+ah_from_parts(ps) = dict("http" nth(ps 0) "seconds" float(nth(ps 1))) when len(ps) >= 2.
+ah_from_parts(ps) = dict("http" "000" "seconds" 0.0).
+
+# ——— классификация (чистая функция, тестируется без сети) ———
+ah_status(http curl_code) = "timeout" when curl_code = 28.
+ah_status(http curl_code) = "ok" when curl_code = 0 and http = "200".
+ah_status(http curl_code) = "fail" when curl_code = 0.
+ah_status(http curl_code) = "error".
+
+ah_report_status(url curl_code parsed r st) = dict(
+  "url" url
+  "code" get("http" parsed)
+  "ms" get("seconds" parsed) * 1000.0
+  "status" st
+  "ok" st = "ok"
+  "detail" trim(get("err" r))
+).
+ah_report(url curl_code parsed r) = ah_report_status(url curl_code parsed r ah_status(get("http" parsed) curl_code)).
+
+ah_probe(url timeout) = ah_done(url attempt(\() exec("curl" "-sS" "-o" "/dev/null" "-w" "%{http_code} %{time_total}" "--max-time" timeout url))).
+ah_done(url th) = ah_failed(url get("err" th)) when not(has("ok" th)).
+ah_done(url th) = ah_classify(url get("ok" th)).
+ah_classify(url r) = ah_report(url get("code" r) ah_parse_out(get("out" r)) r).
+ah_failed(url err) = dict("url" url "code" "000" "ms" 0 "status" "error" "ok" false "detail" err).
+
+ah_probe_all(urls timeout) = map((\(u) ah_probe(u timeout)) urls).
+
+# ——— сводка ———
+ah_count(rs st) = len(filter((\(r) get("status" r) = st) rs)).
+ah_report_all(rs) = dict(
+  "total" len(rs)
+  "ok" ah_count(rs "ok")
+  "fail" ah_count(rs "fail")
+  "timeout" ah_count(rs "timeout")
+  "error" ah_count(rs "error")
+  "targets" rs
+).
+
+ah_target_line(t) = get("status" t) + " " + get("url" t) + " code=" + get("code" t) + " ms=" + str(round(get("ms" t))).
+ah_summary_line(rep) = "api_health: total=" + str(get("total" rep)) + " ok=" + str(get("ok" rep)) + " fail=" + str(get("fail" rep)) + " timeout=" + str(get("timeout" rep)) + " error=" + str(get("error" rep)).
+ah_lines(rep) = concat(concat(list(ah_summary_line(rep)) map(ah_target_line get("targets" rep))) list(json_print(rep))).
+ah_emit_lines(ls) = reduce((\(acc l) println(l)) nil ls).
+
+# ——— аргументы ———
+ah_urls(argv) = filter((\(a) starts?("http" a)) argv).
+ah_after(flag argv) = nth(argv ah_flag_idx(flag argv) + 1) when ah_flag_idx(flag argv) + 1 < len(argv).
+ah_after(flag argv) = nil.
+ah_flag_idx(flag argv) = ah_idx(flag argv 0).
+ah_idx(flag argv i) = i when i >= len(argv).
+ah_idx(flag argv i) = i when nth(argv i) = flag.
+ah_idx(flag argv i) = ah_idx(flag argv i + 1).
+
+ah_timeout(argv) = ah_after("--timeout" argv) when not(ah_after("--timeout" argv) = nil).
+ah_timeout(argv) = "5".
+
+ah_run(urls timeout) = ah_emit_lines(ah_lines(ah_report_all(ah_probe_all(urls timeout)))).
+ah_main(argv) = nil when len(argv) = 0.
+ah_main(argv) = ah_run(ah_urls(argv) ah_timeout(argv)).
+
+ah_main(args()).

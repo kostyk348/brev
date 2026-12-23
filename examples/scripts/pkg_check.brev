@@ -1,0 +1,105 @@
+# pkg_check.brev — CI-аудит проекта: файлы, brev check, cargo check; exit-код.
+#
+# Запуск:
+#   brev run examples/scripts/pkg_check.brev -- <root> [--json] [--no-cargo]
+#                                             [--timeout S] [--brev PATH]
+#     root       — корень проекта (обязателен)
+#     --json     — печатать только JSON-отчёт (для CI без парсинга таблицы)
+#     --no-cargo — не запускать cargo check (быстрый режим)
+#     --timeout  — лимит на одну команду в секундах (по умолчанию 10;
+#                  таймаут — код 124 от timeout, помечается "timed_out": true)
+#     --brev     — путь к бинарю brev (по умолчанию "brev" из PATH)
+# Проверки: LICENSE, README(.md), `brev check` по всем *.brev дерева,
+# `cargo check --quiet` при наличии Cargo.toml (если не --no-cargo).
+# Успех — только code == 0 (stdout не парсится: ложный «ok» исключён).
+# Если хоть одна проверка упала — после отчёта error(...) → exit 1.
+# Без аргументов — тихая библиотека для load() из тестов.
+caps(:proc :fs :env).
+
+# ——— запуск внешней команды с таймаутом ———
+# timeout(1) убивает команду и возвращает 124 — это и есть отметка таймаута.
+pc_shell_arg(s) = "'" + replace("'" "'\\''" s) + "'".
+
+pc_exec_timeout(timeout_s cmdline :any) = exec("timeout" timeout_s "sh" "-c" cmdline).
+
+pc_run(name th) = pc_from(name th).
+pc_from(name th) = pc_err_result(name get("err" th)) when not(has("ok" th)).
+pc_from(name th) = pc_exec_result(name get("ok" th)).
+
+pc_exec_result(name r) = dict(
+  "name" name
+  "code" get("code" r)
+  "ok" get("code" r) = 0
+  "timed_out" get("code" r) = 124
+  "out" trim(get("out" r))
+  "err" trim(get("err" r))
+).
+pc_err_result(name e) = dict("name" name "code" (0 - 1) "ok" false "timed_out" false "out" "" "err" e).
+
+pc_check_cmd(name cmdline timeout_s) = pc_run(name attempt(\() pc_exec_timeout(timeout_s cmdline))).
+
+# ——— проверки ———
+pc_trim_slash(s) = slice(s 0 len(s) - 1) when len(s) > 1 and ends?("/" s).
+pc_trim_slash(s) = s.
+
+pc_file_check(name path) = dict("name" name "code" 0 "ok" true "timed_out" false "out" "" "err" "") when is_file?(path).
+pc_file_check(name path) = dict("name" name "code" 1 "ok" false "timed_out" false "out" "" "err" "missing: " + path).
+
+pc_readme_path(root) = path_join(root "README.md") when exists?(path_join(root "README.md")).
+pc_readme_path(root) = path_join(root "README").
+
+pc_base_checks(root) = list(
+  pc_file_check("file:LICENSE" path_join(root "LICENSE"))
+  pc_file_check("file:README" pc_readme_path(root))
+).
+
+pc_brev_files(root) = sort(glob(pc_trim_slash(root) + "/**/*.brev")).
+pc_brev_name(file) = "brev:" + file.
+pc_brev_cmd(file brev_bin) = brev_bin + " check " + pc_shell_arg(file).
+pc_brev_check(file brev_bin timeout_s) = pc_check_cmd(pc_brev_name(file) pc_brev_cmd(file brev_bin) timeout_s).
+pc_brev_checks(root brev_bin timeout_s) = map((\(f) pc_brev_check(f brev_bin timeout_s)) pc_brev_files(root)).
+
+pc_cargo_checks(root timeout_s use_cargo) = list() when not(use_cargo = true).
+pc_cargo_checks(root timeout_s use_cargo) = list() when not(is_file?(path_join(root "Cargo.toml"))).
+pc_cargo_checks(root timeout_s use_cargo) = list(pc_check_cmd("cargo:check" ("cd " + pc_shell_arg(root) + " && cargo check --quiet") timeout_s)).
+
+pc_checks(root brev_bin timeout_s use_cargo) = concat(concat(pc_base_checks(root) pc_brev_checks(root brev_bin timeout_s)) pc_cargo_checks(root timeout_s use_cargo)).
+
+# ——— отчёт ———
+pc_failed(checks) = len(filter((\(c) not(get("ok" c))) checks)).
+pc_all_ok(checks) = pc_failed(checks) = 0.
+pc_report(checks) = dict("ok" pc_all_ok(checks) "total" len(checks) "failed" pc_failed(checks) "checks" checks).
+
+pc_mark(ok) = "ok  " when ok.
+pc_mark(ok) = "FAIL".
+pc_row(c) = pc_mark(get("ok" c)) + " " + get("name" c) + " (code " + str(get("code" c)) + ")" + (cond get("timed_out" c) then " TIMEOUT" else "").
+pc_table_lines(checks) = concat(list("pkg_check: total=" + str(len(checks)) + " failed=" + str(pc_failed(checks))) map(pc_row checks)).
+pc_lines(checks json) = list(json_print(pc_report(checks))) when json = true.
+pc_lines(checks json) = pc_table_lines(checks).
+
+pc_emit_lines(ls) = reduce((\(acc l) println(l)) nil ls).
+
+# печать отчёта и возврат числа упавших проверок; exit делает pc_exit на верхнем уровне
+pc_report_exit(checks json) = pc_after_emit(pc_emit_lines(pc_lines(checks json)) checks).
+pc_after_emit(ignored checks) = pc_failed(checks).
+pc_exit(n) = nil when n = 0.
+pc_exit(n) = error("pkg_check: " + str(n) + " check(s) failed").
+
+# ——— аргументы ———
+pc_after(flag argv) = nth(argv pc_flag_idx(flag argv) + 1) when pc_flag_idx(flag argv) + 1 < len(argv).
+pc_after(flag argv) = nil.
+pc_flag_idx(flag argv) = pc_idx(flag argv 0).
+pc_idx(flag argv i) = i when i >= len(argv).
+pc_idx(flag argv i) = i when nth(argv i) = flag.
+pc_idx(flag argv i) = pc_idx(flag argv i + 1).
+
+pc_opt(flag argv def) = pc_after(flag argv) when not(pc_after(flag argv) = nil).
+pc_opt(flag argv def) = def.
+pc_use_cargo(argv) = not(contains?("--no-cargo" argv)).
+pc_json(argv) = contains?("--json" argv).
+
+pc_main(argv) = cond len(argv) = 0 then 0 else pc_report_exit(pc_checks(nth(argv 0) pc_opt("--brev" argv "brev") pc_opt("--timeout" argv "10") pc_use_cargo(argv)) pc_json(argv)).
+
+# два верхнеуровневых шага: печать/подсчёт, затем error() при провалах (exit 1)
+pc_failures = pc_main(args()).
+pc_exit(pc_failures).

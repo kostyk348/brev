@@ -130,9 +130,9 @@ curl -s -X POST --data-binary 'sum_to(n) = 0 when n = 0. sum_to(n) = n + sum_to(
 # {"ok":true,"value":"5050"}
 ```
 
-**В сервере эффекты запрещены.** Программа, объявившая `caps(:fs)`, `caps(:proc)` или `caps(:env)`,
-отклоняется до исполнения — иначе любой, кто дотянется до порта, получил бы файлы и процессы
-машины:
+**В сервере эффекты запрещены.** Программа, объявившая `caps(:fs)`, `caps(:proc)`, `caps(:env)`
+или `caps(:net)`, отклоняется до запуска — иначе любой, кто дотянется до порта, получил бы доступ
+к файлам, процессам или сети машины:
 
 ```
 caps(:fs). read("/etc/passwd").   → {"ok":false,"error":"в сервере эффекты запрещены: объявлено :fs"}
@@ -148,18 +148,33 @@ caps(:fs). read("/etc/passwd").   → {"ok":false,"error":"в сервере э�
 ```c
 extern const char *brev_version(void);
 extern char       *brev_eval(const char *source);   /* JSON: {"ok":true,"value":"5050"} */
+extern char       *brev_eval_ctx(const BrevCtx *ctx, const char *source,
+                                 const char *const *argv, int argc);
 extern void        brev_free(char *text);
 ```
+
+`brev_eval` оставляет исторический нативный путь (`:fs/:proc/:time/:rand/:env` бьют по ОС хоста,
+`:net` недоступен). `brev_eval_ctx` принимает `BrevVtable` хуков эффектов (`fs_read/write/ls/stat/mkdir/canonicalize`,
+`proc_exec`, `time_now`, `rand_next`, `env_get`, `net_connect/send/recv/close`), указатель `user` и
+маску `caps`: **все** эффекты идут через хост, NULL-хук — `E-CAP` (не ловится `attempt`), гейт caps
+проверяется до вызова хука. Заголовок — `crates/brev-embed/include/brev.h`, контракт —
+`docs/ARCHITECTURE.md`. CLI сам ставит `std::net`-хост за той же vtable, поэтому VM и дерево делят
+один хук.
 
 Реальный прогон из C (`examples/embed.c`, сборка `cc … -lbrev`):
 
 ```
-brev version: 0.18.0
+brev version: 0.20.0
 program 0: {"ok":true,"value":"5050"}
 program 1: {"ok":true,"value":"7"}                       ← записи работают через ABI
 program 2: {"ok":false,"error":"clause is not terminated","kind":"parse","line":1}
-program 3: {"ok":false,"error":"recursion depth 512 exceeded","kind":"runtime"}
+program 3: {"ok":false,"error":"recursion depth 512 exceeded","kind":"runtime","code":"E-DEPTH"}
 null source: {"ok":false,"error":"источник не читается как UTF-8 или равен NULL"}
+virtual read: {"ok":true,"value":"\"virtual hello\""} (hook calls=1)
+without caps: {"ok":false,"error":"`read` requires capability :fs","kind":"runtime","code":"E-CAP"} (hook calls delta=0)
+no fs hook: {"ok":false,"error":"`read` is not provided by this host (missing `fs_read` hook for :fs)","kind":"runtime","code":"E-CAP"}
+host mask denies: {"ok":false,"error":"capability :fs is not granted by the host context (`read`)","kind":"runtime","code":"E-CAP"}
+argv: {"ok":true,"value":"(\"alpha\" \"beta\")"}
 ```
 
 Ошибки — это **значения**, а не сюрпризы: хост получает JSON и сам решает. `println` пишет в
@@ -287,6 +302,7 @@ checks|map(line).
 | модули | `load("path")` под `:fs`, без циклов, идемпотентно |
 | макросы | `macro имя(параметры…) = `шаблон` с подстановкой `,параметр`; аргументы — формы, вычисляются только если до них дошло раскрытие |
 | процессы (`:proc`) | `exec(cmd args…)` → `{code out err}`; `args()` под `:env` |
+| сеть (`:net`, W5) | `net_connect(host port [timeout_ms])`, `tcp_send(fd s)`, `tcp_recv(fd n)`, `tcp_close(fd)`, `http_get(url [timeout_ms])` → `{status headers body}` (только http, без TLS) |
 
 Канонический разделитель пути — `/`: `glob`, `dirname`, `basename` и `path_join` принимают и `\`,
 но возвращают `/`, поэтому один скрипт работает и на Linux, и на Windows.
@@ -362,8 +378,13 @@ rustc 1.99.0, release. CI гоняет тот же набор на `ubuntu-lates
 - **`build` — это бандлинг, не AOT**: на выходе один файл, но всё ещё исходник. Генерация кода через
   cranelift добавила бы крупную зависимость и сознательно не берётся; embedding ABI — это C-библиотека,
   а не машинный код.
-- **Embedding ABI — одноразовый вызов**: `brev_eval` разбирает и исполняет программу в свежем образе;
-  нет инкрементального образа, колбэков и способа вернуть не текст.
+- **Embedding ABI — одноразовый вызов**: `brev_eval` / `brev_eval_ctx` разбирают и исполняют программу в свежем образе;
+  нет инкрементального образа, колбэков и способа вернуть не текст. `brev_eval_ctx` добавляет хуки
+  эффектов (`BrevVtable`) и маску caps — хост без десктопной ОС (eikon) подставляет свои FS/время/rand/TCP;
+  ядро не линкует сеть.
+- **Сеть — минимальный клиент**: только `http://` (без TLS/`https`, редиректов, прокси, chunked trailers),
+  только TCP-клиент (без `listen/accept`, поэтому `brev serve` всё ещё на Rust), и `:net` требует хост-vtable —
+  CLI её ставит, голый `brev_eval` — нет.
 - **Пока нет**: полного вывода типов (`--strict`), records, байткод-VM, экосистемы пакетов.
 - Python не заменяется целиком: нет стандартной библиотеки и экосистемы. Заменяется клей для
   файлов, текста и JSON — то, где раньше был shell-скрипт или однострочник на Python.

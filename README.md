@@ -130,9 +130,9 @@ curl -s -X POST --data-binary 'sum_to(n) = 0 when n = 0. sum_to(n) = n + sum_to(
 # {"ok":true,"value":"5050"}
 ```
 
-**Effects are refused in the server.** A program that declares `caps(:fs)`, `caps(:proc)` or
-`caps(:env)` is rejected before it runs — otherwise anyone who reaches the port would get the
-host's files and processes:
+**Effects are refused in the server.** A program that declares `caps(:fs)`, `caps(:proc)`,
+`caps(:env)` or `caps(:net)` is rejected before it runs — otherwise anyone who reaches the port
+would get the host's files, processes or network:
 
 ```
 caps(:fs). read("/etc/passwd").   → {"ok":false,"error":"в сервере эффекты запрещены: объявлено :fs"}
@@ -148,18 +148,33 @@ a `TcpListener` and HTTP/1.1.
 ```c
 extern const char *brev_version(void);
 extern char       *brev_eval(const char *source);   /* JSON: {"ok":true,"value":"5050"} */
+extern char       *brev_eval_ctx(const BrevCtx *ctx, const char *source,
+                                 const char *const *argv, int argc);
 extern void        brev_free(char *text);
 ```
+
+`brev_eval` keeps the historical native path (`:fs/:proc/:time/:rand/:env` hit the host OS,
+`:net` is unavailable). `brev_eval_ctx` takes a `BrevVtable` of effect hooks (`fs_read/write/ls/stat/mkdir/canonicalize`,
+`proc_exec`, `time_now`, `rand_next`, `env_get`, `net_connect/send/recv/close`), a `user` pointer
+and a `caps` mask: **every** effect goes through the host, a NULL hook is `E-CAP` (not catchable by
+`attempt`), and the capability gate runs before the hook. The header is
+`crates/brev-embed/include/brev.h`; the full contract is in `docs/ARCHITECTURE.md`. The CLI itself
+installs a `std::net` host behind the same vtable, so VM and tree walker share one hook.
 
 Real run from C (`examples/embed.c`, compiled with `cc … -lbrev`):
 
 ```
-brev version: 0.18.0
+brev version: 0.20.0
 program 0: {"ok":true,"value":"5050"}
 program 1: {"ok":true,"value":"7"}                       ← records work through the ABI
 program 2: {"ok":false,"error":"clause is not terminated","kind":"parse","line":1}
-program 3: {"ok":false,"error":"recursion depth 512 exceeded","kind":"runtime"}
+program 3: {"ok":false,"error":"recursion depth 512 exceeded","kind":"runtime","code":"E-DEPTH"}
 null source: {"ok":false,"error":"источник не читается как UTF-8 или равен NULL"}
+virtual read: {"ok":true,"value":"\"virtual hello\""} (hook calls=1)
+without caps: {"ok":false,"error":"`read` requires capability :fs","kind":"runtime","code":"E-CAP"} (hook calls delta=0)
+no fs hook: {"ok":false,"error":"`read` is not provided by this host (missing `fs_read` hook for :fs)","kind":"runtime","code":"E-CAP"}
+host mask denies: {"ok":false,"error":"capability :fs is not granted by the host context (`read`)","kind":"runtime","code":"E-CAP"}
+argv: {"ok":true,"value":"(\"alpha\" \"beta\")"}
 ```
 
 Errors are **values**, never surprises: the host gets JSON and decides. `println` writes to the
@@ -284,6 +299,7 @@ checks|map(line).
 | modules | `load("path")` under `:fs`, cycle-safe, idempotent |
 | macros | `macro name(params…) = `template` with `,param` substitution; arguments are forms, evaluated only when the expansion reaches them |
 | processes (`:proc`) | `exec(cmd args…)` → `{code out err}`; `args()` under `:env` |
+| network (`:net`, W5) | `net_connect(host port [timeout_ms])`, `tcp_send(fd s)`, `tcp_recv(fd n)`, `tcp_close(fd)`, `http_get(url [timeout_ms])` → `{status headers body}` (plain HTTP, no TLS) |
 
 Paths always use `/` as the canonical separator: `glob`, `dirname`, `basename` and `path_join`
 accept `\` as well and return `/`, so one script runs unchanged on Linux and Windows.
@@ -358,8 +374,13 @@ Named, measured, not hidden:
   a builtin-bound pipeline).
 - **`build` is bundling, not AOT**: one file out, still source. Cranelift codegen would add a large
   dependency and is deliberately not taken; the embedding ABI is a C library, not machine code.
-- **The embedding ABI is one-shot**: `brev_eval` parses and runs a program in a fresh image — there
-  is no incremental image handle, no callback API and no way to return a value that is not text.
+- **The embedding ABI is one-shot**: `brev_eval` / `brev_eval_ctx` parse and run a program in a
+  fresh image — there is no incremental image handle, no callback API and no way to return a value
+  that is not text. `brev_eval_ctx` adds effect hooks (`BrevVtable`) and a caps mask, so a host
+  without a desktop OS (eikon) can supply its own FS/time/random/TCP; the core links no networking.
+- **Network is a minimal client**: plain `http://` only (no TLS/`https`, redirects, proxy,
+  chunked trailers), TCP client only (no `listen/accept`, so `brev serve` is still Rust), and
+  `:net` needs a host vtable — the CLI installs one, bare `brev_eval` does not.
 - **Not yet**: full type inference (`--strict`), records, a bytecode VM, a package ecosystem.
 - Python is not replaced wholesale: no standard library, no ecosystem. What is replaced is the
   file/text/JSON glue where a shell script or a Python one-liner used to be.

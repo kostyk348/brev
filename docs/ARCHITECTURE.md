@@ -29,6 +29,7 @@
 | `parse` | лексемы, арности голов, клаузы, приоритеты | про значения, эффекты, среду |
 | `value` | `Val`, `Scope`, `Closure`, список клауз | про текст и грамматику |
 | `builtins` | таблицу примитивов и их эффект (`Cap`) | как их вызывают и сколько осталось fuel |
+| `host` (W5) | C-ABI `HostVtable` / `HostHandle`: список хуков эффектов, вызов, владение буферами, `E-CAP` при NULL-хуке | ОС, `std::net`, конкретный хост |
 | `eval` | порядок вычисления, диспетчеризацию по охранам, fuel, глубину, caps, hot reload | как выглядел исходник (кроме `dbg`) |
 | `fmt` | печать программы в каноническом виде и дамп образа в исходник | про вычисления: работает только с данными |
 | `check` | статику по программе: имена, арность, декларации эффектов | рантайм-значения |
@@ -93,17 +94,96 @@ struct Closure  { name: Rc<str>, clauses: Vec<FnClause>, env: Env }
 ## Эффекты (caps)
 
 `caps(:fs :net)` в начале модуля. Примитивы с эффектом вызываются только при объявленной
-возможности, иначе — `E-CAP` в рантайме **и** `E-EFFECT` в `check`.
+возможности, иначе — `E-CAP` в рантайме **и** `E-EFFECT` в `check`. Гейт проверяется
+**до** вызова хук-эффекта; отказ `E-CAP` не ловится `attempt`/`try`.
 
 | Cap | Примитивы |
 |---|---|
 | (чистые) | арифметика, списки, строки, `prn/println/print`, `str`, `type`, `eval` |
-| `:fs` | `read`, `write` |
+| `:fs` | `read`, `write`, `ls`, `glob`, `exists?`, `is_dir?`, `is_file?`, `mkdir`, `size`, `load` (+ `basename/dirname/path_join/ext`) |
 | `:time` | `now` |
 | `:rand` | `rand` |
 | `:env` | `env`, `args` |
+| `:proc` | `exec` |
+| `:net` | `net_connect`, `tcp_send`, `tcp_recv`, `tcp_close`, `http_get` |
 
 stdout не под cap: он не даёт агенту доступа к системе, только канал вывода. Файлы, сеть, время — дают.
+
+## Хост-эффекты: vtable и мост в eikon (W5)
+
+С `Vm::host = Some(HostHandle)` (и в C-API `brev_eval_ctx`) **все** эффекты идут через
+таблицу хуков; без хоста (`brev_eval`, `Vm::new()`) для `:fs :proc :time :rand :env`
+работает исторический нативный путь, а `:net` отказывает `E-CAP` (ядро не тянет
+`std::net`; CLI и eikon подставляют свой хост).
+
+C-ABI (канон — `crates/brev-core/src/host.rs`, заголовок —
+`crates/brev-embed/include/brev.h`, `#[repr(C)]`):
+
+```c
+typedef void (*brev_release_fn)(void *user, void *ptr, size_t len);
+typedef struct BrevVtable {
+    brev_release_fn release;
+    int (*fs_read)(void *user, const char *path, char **out, size_t *out_len, char **err);
+    int (*fs_write)(void *user, const char *path, const char *data, size_t len,
+                    int64_t *written, char **err);
+    int (*fs_ls)(void *user, const char *dir, char **out, size_t *out_len, char **err);
+    int (*fs_stat)(void *user, const char *path, int *exists, int *is_dir,
+                   int *is_file, int64_t *size, char **err);
+    int (*fs_mkdir)(void *user, const char *path, char **err);
+    int (*fs_canonicalize)(void *user, const char *path, char **out, size_t *len, char **err);
+    int (*proc_exec)(void *user, const char *prog, const char *const *argv, size_t argc,
+                     int64_t *code, char **out, size_t *out_len,
+                     char **err_out, size_t *err_len, char **err);
+    int (*time_now)(void *user, int64_t *secs);
+    int (*rand_next)(void *user, uint64_t *state, double *value);
+    int (*env_get)(void *user, const char *key, char **out, size_t *len,
+                   int *found, char **err);
+    int (*net_connect)(void *user, const char *host, int32_t port,
+                       int32_t timeout_ms, int64_t *fd, char **err);
+    int (*net_send)(void *user, int64_t fd, const char *data, size_t len,
+                    int64_t *sent, char **err);
+    int (*net_recv)(void *user, int64_t fd, size_t max, int *closed,
+                    char **out, size_t *out_len, char **err);
+    int (*net_close)(void *user, int64_t fd, char **err);
+} BrevVtable;
+
+typedef struct BrevCtx {
+    const BrevVtable *vtable; void *user; uint32_t caps;
+    int64_t fuel; int32_t max_depth;
+} BrevCtx;
+
+char *brev_eval_ctx(const BrevCtx *ctx, const char *source,
+                    const char *const *argv, int argc);
+```
+
+Правила контракта:
+
+1. **Возврат хука** — `0` успех, ненулевое ошибка. Ошибка: `*err` — NUL-строка,
+   освобождается `release(user, err, 0)`. Данные: `(ptr, out_len)`, освобождаются
+   `release(user, ptr, out_len)`; `ptr == NULL, len == 0` — пусто. Списки (`fs_ls`) —
+   NUL-разделённые имена одним буфером. `release` обязателен, если хук выделяет память.
+2. **NULL-хук = `E-CAP`** («host vtable has no `fs_read` hook for :fs»), не ловится
+   `attempt`/`try`: это отказ песочницы, а не ошибка данных. `ctx == NULL` в
+   `brev_eval_ctx` — старый нативный путь (`brev_eval`).
+3. **Двойной гейт caps**: эффективный набор = `caps(:x)` программы ∩ `ctx.caps` (маска
+   `BREV_CAP_*`; `0` — ничего, `BREV_CAP_ALL = 0x3f` — все). Проверяется до вызова хука,
+   поэтому «программа без `caps(:fs)`» не вызывает `fs_read` ни разу.
+4. **`release`** может быть NULL, только если ни один хук не возвращает выделенных
+   указателей. Буферы `err` всегда освобождаются с `len = 0`.
+5. **`http_get` строится в ядре поверх `net_connect/net_send/net_recv/net_close`**:
+   eikon-хосту достаточно TCP, HTTP-парсер (заголовки, chunked, Content-Length через
+   `Connection: close`) не обязан повторяться в хосте. Сокет закрывается на всех путях.
+6. **Один и тот же хук для VM и дерева**: и дерево, и `Instr::Builtin` зовут
+   `call_builtin` → `HostHandle`; быстрый путь не переписывает семантику.
+7. **CLI** ставит `Vm::host = Some(host::native_host())` в `make_vm` и `brev test`
+   (реализация на `std::fs/std::process/std::net` в `crates/brev-cli/src/host.rs`);
+   `xorshift64*` для `rand_next` совпадает с историческим нативным путём (детерминизм
+   при том же seed). `brev serve` по-прежнему исполняет только чистое (любой `caps(...)`
+   отклоняется до запуска, включая `:net`).
+
+Честные границы: `:net` — только TCP-клиент и `http_get` (без TLS/`https`, редиректов,
+прокси, `listen/accept`); вывод `print/println` по-прежнему идёт в stdout хоста (не хук);
+`fs_glob` отдельного хука не имеет — `glob` в ядре обходит `fs_ls` + `fs_stat`.
 
 ## Сложности (горячие операции)
 

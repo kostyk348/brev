@@ -21,6 +21,7 @@ pub mod effects;
 pub mod error;
 pub mod eval;
 pub mod fmt;
+pub mod host;
 pub mod infer;
 pub mod json;
 pub mod lsp;

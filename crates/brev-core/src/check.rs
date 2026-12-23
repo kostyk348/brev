@@ -326,7 +326,7 @@ pub fn check_with_opts(program: &Program, base: Option<&Path>, opts: effects::Op
                                         code: "E-CAP",
                                         line: None,
                                         msg: format!("unknown capability `:{}`", k),
-                                        hint: "known: :fs :time :rand :env".to_string(),
+                                        hint: "known: :fs :proc :time :rand :env :net".to_string(),
                                     }),
                                 },
                                 other => report.diags.push(Diag {
