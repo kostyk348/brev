@@ -9,6 +9,8 @@ use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
 
+use crate::parse::Pat;
+
 pub type Env = Rc<RefCell<Scope>>;
 
 #[derive(Default)]
@@ -55,7 +57,10 @@ pub fn define_rc(env: &Env, name: Rc<str>, v: Val) {
 /// top-down; the first whose guard is true wins. That replaces the
 /// `if / else if / else` ladder — each branch is its own patchable line.
 pub struct FnClause {
+    /// Slot names (one per pattern), kept for arity and legacy consumers.
     pub params: Vec<Rc<str>>,
+    /// Head patterns; same length as `params`.
+    pub pats: Vec<Pat>,
     pub variadic: bool,
     pub guard: Option<Val>,
     pub body: Val,
@@ -68,11 +73,13 @@ pub struct Closure {
     pub name: Rc<str>,
     pub clauses: Vec<FnClause>,
     pub env: Env,
+    /// Решающее дерево клауз (Маранже, docs/RESEARCH-patterns.md §3).
+    pub tree: Option<Rc<crate::eval::Tree>>,
 }
 
 impl Closure {
     pub fn arity(&self) -> usize {
-        self.clauses.first().map(|c| c.params.len()).unwrap_or(0)
+        self.clauses.first().map(|c| c.pats.len()).unwrap_or(0)
     }
     pub fn variadic(&self) -> bool {
         self.clauses.first().map(|c| c.variadic).unwrap_or(false)

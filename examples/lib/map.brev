@@ -1,0 +1,21 @@
+# map.brev — утилиты над словарями поверх встроенных примитивов
+# (dict/get/set/del/keys/vals/has). Капов не требует: подключается через load().
+# Ключи в entries/merge-путях идут в порядке вставки встроенного keys().
+
+# список пар [ключ значение] — мост между dict и list-обработкой
+entries(m) = map((\(k) list(k get(k m))) keys(m)).
+
+# обратная операция: список пар -> dict (позже в списке перезаписывает раньше)
+from_entries(es) = reduce((\(acc e) set(nth(e 0) nth(e 1) acc)) dict() es).
+
+# значения из b перезаписывают значения из a по одинаковым ключам
+merge(a b) = reduce((\(acc k) set(k get(k b) acc)) a keys(b)).
+
+# применить функцию к каждому значению, ключи не трогать
+map_values(m f) = reduce((\(acc k) set(k f(get(k m)) acc)) dict() keys(m)).
+
+# оставить только пары, чей ключ проходит предикат p (функция от ключа)
+filter_keys(m p) = reduce((\(acc k) set(k get(k m) acc)) dict() filter(p keys(m))).
+
+# убрать перечисленные ключи (несуществующие — не ошибка)
+without(m ks) = reduce((\(acc k) del(k acc)) m ks).

@@ -1,0 +1,27 @@
+# str_test.brev — тесты examples/lib/str.brev через load().
+# Запуск из корня репозитория: brev test examples/tests/str_test.brev
+# Путь к lib/ разрешается и из корня, и из crates/brev-core (cargo test).
+caps(:fs).
+lib_dir = cond exists?("examples/lib/str.brev") then "examples/lib"
+  else cond exists?("../examples/lib/str.brev") then "../examples/lib"
+  else "../../examples/lib".
+load(lib_dir + "/str.brev").
+
+test_got("pad_left", pad_left("7" 3 "0"), "007").
+test_got("pad_right", pad_right("ab" 4 "."), "ab..").
+test_got("pad_center", pad("hi" 6 "*"), "**hi**").
+test_got("pad_too_long_untouched", pad("hello" 3 "*"), "hello").
+test_got("trim_left", trim_left("  x"), "x").
+test_got("trim_right", trim_right("x  "), "x").
+test_got("trim_both_sides", trim_left(trim_right("  x  ")), "x").
+test_got("substr", substr("abcdef" 2 3), "cde").
+test_got("strip_prefix_hit", strip_prefix("file.rs" "file."), "rs").
+test_got("strip_prefix_miss", strip_prefix("x.rs" "file."), "x.rs").
+test_got("strip_suffix_hit", strip_suffix("file.rs" ".rs"), "file").
+test_got("split_lines", split_lines("a\nb"), list("a" "b")).
+test_got("words_skips_blanks", words("  a  b c "), list("a" "b" "c")).
+test_got("chars", chars("abc"), list("a" "b" "c")).
+
+# встроенные примитивы, на которых стоит модуль, остаются доступны
+test builtins_behind_the_module() = (join("-" split("," "a,b,c")) = "a-b-c") and (upper("ab") = "AB") and (lower("AB") = "ab") and (index_of("b" "abc") = 1).
+test replace_builtin() = replace("," ";" "a,b") = "a;b".

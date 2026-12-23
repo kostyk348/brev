@@ -1,0 +1,22 @@
+# map_test.brev — тесты examples/lib/map.brev через load().
+# Запуск из корня репозитория: brev test examples/tests/map_test.brev
+caps(:fs).
+lib_dir = cond exists?("examples/lib/map.brev") then "examples/lib"
+  else cond exists?("../examples/lib/map.brev") then "../examples/lib"
+  else "../../examples/lib".
+load(lib_dir + "/map.brev").
+
+test_got("entries", entries(dict("a" 1 "b" 2)), list(list("a" 1) list("b" 2))).
+test_got("from_entries", from_entries(list(list("a" 1) list("b" 2))), dict("a" 1 "b" 2)).
+test_got("from_entries_last_wins", from_entries(list(list("a" 1) list("a" 9))), dict("a" 9)).
+test_got("merge_disjoint", merge(dict("a" 1) dict("b" 2)), dict("a" 1 "b" 2)).
+test_got("merge_b_wins", merge(dict("a" 1) dict("b" 2 "a" 9)), dict("a" 9 "b" 2)).
+test_got("map_values", map_values(dict("a" 1 "b" 2) (\(x) x * 10)), dict("a" 10 "b" 20)).
+test_got("map_values_keeps_keys", get("a" map_values(dict("a" 1 "b" 2) (\(x) x + 1))), 2).
+test_got("filter_keys_one", filter_keys(dict("a" 1 "b" 2) (\(k) k = "a")), dict("a" 1)).
+test_got("filter_keys_none", filter_keys(dict("a" 1) (\(k) k = "z")), dict()).
+test_got("without", without(dict("a" 1 "b" 2) list("a")), dict("b" 2)).
+test_got("without_missing_key_ok", without(dict("a" 1) list("z")), dict("a" 1)).
+
+# круговая связь dict <-> список пар
+test entries_roundtrip() = from_entries(entries(dict("a" 1 "b" 2))) = dict("a" 1 "b" 2).

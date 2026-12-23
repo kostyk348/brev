@@ -1,0 +1,38 @@
+# list.brev — утилиты над списками поверх встроенных примитивов.
+# len/list/nth/push/cons/concat/rev/sort/slice/range/map/filter/reduce/contains?
+# уже встроены; модуль добавляет связки, которых нет в таблице примитивов.
+# Капов не требует: подключается через load().
+
+take(xs n) = slice(xs 0 n).
+drop(xs n) = slice(xs n len(xs)).
+reverse(xs) = rev(xs).
+
+# uniq сохраняет порядок первого вхождения; contains? ждёт (элемент список)
+uniq(xs) = reduce((\(acc x) cond contains?(x acc) then acc else push(acc x)) list() xs).
+
+# один уровень вложенности: элементы-списки разворачиваются, прочие остаются
+flatten(xs) = reduce((\(acc x) cond type(x) = "list" then concat(acc flatten(x)) else push(acc x)) list() xs).
+
+# zip обрезает по более короткому списку
+zip(xs ys) = list() when len(xs) = 0 or len(ys) = 0.
+zip(xs ys) = cons(list(nth(xs 0) nth(ys 0)) zip(slice(xs 1 len(xs)) slice(ys 1 len(ys)))).
+
+# последний кусок может быть короче n; n <= 0 даёт пустой список, а не вечный цикл
+chunk(xs n) = list() when n <= 0.
+chunk(xs n) = list() when len(xs) = 0.
+chunk(xs n) = cons(slice(xs 0 n) chunk(slice(xs n len(xs)) n)).
+
+# sort_by(xs k) — устойчивая сортировка по ключу k (функция от элемента):
+# decorate-sort-undecorate, вставками — сортировка кортежей встроенным sort
+# не работает, поэтому своя. O(n^2) по построению — для glue-размеров.
+# dsort/insert работают уже над парами [ключ элемент], поэтому k им не нужен.
+sort_by(xs k) = unwrap(dsort(list() decorate(xs k))).
+decorate(xs k) = map((\(x) list(k(x) x)) xs).
+unwrap(ps) = map((\(p) nth(p 1)) ps).
+dsort(acc rest) = dsort(insert(nth(rest 0) acc) slice(rest 1 len(rest))) when len(rest) > 0.
+dsort(acc rest) = acc.
+# вставка перед первым элементом с БОЛЬШИМ ключом: элементы с равным ключом
+# остаются в исходном порядке (устойчивость)
+insert(p acc) = cons(p acc) when len(acc) = 0.
+insert(p acc) = cons(nth(acc 0) insert(p slice(acc 1 len(acc)))) when nth(nth(acc 0) 0) <= nth(p 0).
+insert(p acc) = cons(p acc).

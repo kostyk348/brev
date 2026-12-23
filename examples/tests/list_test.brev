@@ -1,0 +1,27 @@
+# list_test.brev — тесты examples/lib/list.brev через load().
+# Запуск из корня репозитория: brev test examples/tests/list_test.brev
+caps(:fs).
+lib_dir = cond exists?("examples/lib/list.brev") then "examples/lib"
+  else cond exists?("../examples/lib/list.brev") then "../examples/lib"
+  else "../../examples/lib".
+load(lib_dir + "/list.brev").
+
+test_got("take", take(list(1 2 3 4) 2), list(1 2)).
+test_got("drop", drop(list(1 2 3 4) 2), list(3 4)).
+test_got("take_beyond_end", take(list(1 2) 5), list(1 2)).
+test_got("drop_beyond_end", drop(list(1 2) 5), list()).
+test_got("reverse", reverse(list(1 2 3)), list(3 2 1)).
+test_got("uniq_keeps_first_order", uniq(list(1 2 1 3 2)), list(1 2 3)).
+test_got("flatten_one_level", flatten(list(list(1 2) 3 list(4))), list(1 2 3 4)).
+test_got("flatten_empty", flatten(list(list() list())), list()).
+test_got("zip_trims_to_shorter", zip(list(1 2 3) list("a" "b")), list(list(1 "a") list(2 "b"))).
+test_got("zip_empty", zip(list() list(1)), list()).
+test_got("chunk_even", chunk(list(1 2 3 4) 2), list(list(1 2) list(3 4))).
+test_got("chunk_short_tail", chunk(list(1 2 3 4 5) 2), list(list(1 2) list(3 4) list(5))).
+test_got("chunk_empty", chunk(list() 3), list()).
+test_got("chunk_zero_is_empty", chunk(list(1 2) 0), list()).
+
+# sort_by: по числовому ключу (убывание) и по строковому (длина)
+test_got("sort_by_desc", sort_by(list(3 1 2) (\(x) 0 - x)), list(3 2 1)).
+test_got("sort_by_key_len", sort_by(list("pear" "apple" "fig") (\(x) len(x))), list("fig" "pear" "apple")).
+test sort_by_is_stable() = sort_by(list(2 "b") (\(x) 1)) = list(2 "b").

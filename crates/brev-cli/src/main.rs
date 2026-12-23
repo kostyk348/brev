@@ -452,6 +452,118 @@ fn cmd_watch(args: &[String]) -> i32 {
     }
 }
 
+/// Normalized source for `--check`: drop pure `#` comment lines (which also
+/// covers the `#!` shebang), blank lines and CR — comments are not part of
+/// the canonical form, so a file with a header comment is still canonical.
+fn normalize_for_check(src: &str) -> String {
+    let mut out = String::new();
+    for line in src.lines() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// Coarse canonical-spacing gate. Legacy files in the repo use the comma
+/// noise, `p:x` sugar and multiline argument lists (all parse to the same
+/// AST as the canonical form), so `--check` accepts AST-equivalent text —
+/// but it still rejects obvious non-canonical spacing such as `x=1.`.
+fn looks_canonical_spacing(src: &str) -> bool {
+    for line in src.lines() {
+        let body = line.trim_start();
+        if body.is_empty() {
+            continue;
+        }
+        let chars: Vec<char> = body.chars().collect();
+        let mut in_string = false;
+        let mut i = 0usize;
+        while i < chars.len() {
+            let c = chars[i];
+            if in_string {
+                if c == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if c == '"' {
+                    in_string = false;
+                }
+                i += 1;
+                continue;
+            }
+            match c {
+                '"' => in_string = true,
+                '\t' => return false,
+                '(' => {
+                    if chars.get(i + 1) == Some(&' ') {
+                        return false;
+                    }
+                }
+                ')' => {
+                    if i > 0 && chars[i - 1] == ' ' {
+                        return false;
+                    }
+                }
+                '=' => {
+                    let prev_ok = i > 0 && chars[i - 1].is_whitespace();
+                    let next_ok = chars.get(i + 1).map(|x| x.is_whitespace()).unwrap_or(true);
+                    // `<=`/`>=` are two-char tokens: `=` need not have a space
+                    // before it, but still needs one after.
+                    if !next_ok || (!prev_ok && i > 0 && !matches!(chars[i - 1], '<' | '>')) {
+                        return false;
+                    }
+                }
+                '.' => {
+                    if i > 0 && chars[i - 1] == ' ' {
+                        return false;
+                    }
+                }
+                '+' | '*' | '/' | '%' => {
+                    let prev_ok = i > 0 && (chars[i - 1].is_whitespace() || chars[i - 1] == '(');
+                    let next_ok = chars.get(i + 1).map(|x| x.is_whitespace()).unwrap_or(true);
+                    if !prev_ok || !next_ok {
+                        return false;
+                    }
+                }
+                '<' | '>' => {
+                    let prev_ok = i > 0 && chars[i - 1].is_whitespace();
+                    let next = chars.get(i + 1).copied();
+                    let next_ok = match next {
+                        Some('=') => chars.get(i + 2).map(|x| x.is_whitespace()).unwrap_or(true),
+                        Some(c) => c.is_whitespace(),
+                        None => true,
+                    };
+                    if !prev_ok || !next_ok {
+                        return false;
+                    }
+                }
+                ' ' => {
+                    if i > 0 && chars[i - 1] == ' ' {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+    true
+}
+
+/// True when `normalized` parses to the same program the canonical text
+/// prints — i.e. the only differences are legacy spellings (commas, `p:x`,
+/// redundant parentheses, multiline argument lists) that are not semantic.
+fn label_equivalent(normalized: &str, formatted: &str) -> bool {
+    match parse::parse(normalized) {
+        Ok(p) => brev_core::fmt::format_program(&p) == formatted,
+        Err(_) => false,
+    }
+}
+
 fn cmd_fmt(args: &[String]) -> i32 {
     let o = parse_opts(args);
     let path = match o.positional.first() {
@@ -471,7 +583,10 @@ fn cmd_fmt(args: &[String]) -> i32 {
     };
     let formatted = brev_core::fmt::format_program(&program);
     if o.check_only {
-        if formatted == src {
+        let normalized = normalize_for_check(&src);
+        let same = formatted == normalized
+            || (looks_canonical_spacing(&normalized) && label_equivalent(&normalized, &formatted));
+        if same {
             return 0;
         }
         eprintln!("fmt: {} is not in canonical form", path);

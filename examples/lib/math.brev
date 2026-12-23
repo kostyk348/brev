@@ -1,0 +1,51 @@
+# math.brev — счёт и статистика поверх встроенных примитивов
+# (+ - * / % abs round floor ceil sort min max). sqrt и pow_int реализованы
+# на самом Brev, потому что примитив добавлять нельзя без eval.rs.
+# Капов не требует: подключается через load().
+
+sum(xs) = reduce(add 0 xs).
+# * 1.0 — чтобы целые списки не обрезались целочисленным делением
+mean(xs) = sum(xs) * 1.0 / len(xs).
+
+# медиана: средний элемент для нечётной длины, среднее двух средних для чётной;
+# индексы вынесены в хелперы, чтобы вызовы не заканчивались скобочной группой
+median(xs) = med(sort(xs)).
+med(s) = nth(s med_odd(s)) when len(s) % 2 = 1.
+med(s) = (nth(s med_left(s)) + nth(s med_right(s))) * 0.5.
+med_odd(s) = (len(s) - 1) / 2.
+med_left(s) = len(s) / 2 - 1.
+med_right(s) = len(s) / 2.
+
+# дисперсия по генеральной совокупности, деление на len(xs).
+# Среднее считается ДО лямбды и передаётся параметром: тело лямбды не зовёт
+# пользовательских функций, поэтому свежий образ не выделяет ей место вызова
+# (иначе inline-кеш места 0 делится с местами вызовов скомпилированных функций).
+variance(xs) = variance_m(xs mean(xs)).
+variance_m(xs m) = reduce((\(acc x) acc + (x - m) * (x - m)) 0 xs) / len(xs).
+stddev(xs) = sqrt(variance(xs)).
+
+# сравнение с допуском — для тестов над float-результатами
+approx(a b) = abs(a - b) <= 0.000001 * (abs(a) + abs(b) + 1).
+
+# ограничение значения отрезком [lo hi]
+clamp(x lo hi) = lo when x < lo.
+clamp(x lo hi) = hi when x > hi.
+clamp(x lo hi) = x.
+
+# целая степень: e < 0 даёт честный float (1.0 / ...), иначе деление обрежется;
+# отрицательный показатель вынесен в flipped(), иначе жадный аргумент съест `b - e`
+pow_int(b e) = 1 when e = 0.
+pow_int(b e) = b * pow_int(b e - 1) when e > 0.
+pow_int(b e) = 1.0 / pow_int(b flipped(e)) when e < 0.
+flipped(e) = 0 - e.
+
+# sqrt без примитива: 50 итераций Ньютона сходятся для glue-размеров;
+# стартовое приближение и шаг держим float-числами (x * 1.0, * 0.5), иначе
+# целые делятся нацело и итерация застревает; x <= 0 даёт 0 (нуля не ищем,
+# ошибку не кидаем — считаем значением)
+sqrt(x) = 0 when x <= 0.
+sqrt(x) = sqrt_iter(x x * 1.0 50) when x > 1.
+sqrt(x) = sqrt_iter(x 1.0 50).
+sqrt_iter(x g n) = g when n = 0.
+sqrt_iter(x g n) = sqrt_iter(x half(g x / g) n - 1).
+half(a b) = (a + b) * 0.5.

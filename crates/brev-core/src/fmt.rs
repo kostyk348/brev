@@ -34,7 +34,7 @@ pub fn format_program(p: &Program) -> String {
             }
             Item::Clause(c) => {
                 out.push_str(&c.name);
-                params_text(&c.params, c.variadic, &mut out);
+                pats_text(&c.pats, c.variadic, &mut out);
                 out.push_str(" = ");
                 expr(&c.body, 0, &mut out);
                 if let Some(g) = &c.guard {
@@ -81,7 +81,7 @@ pub fn dump_image(env: &Env) -> (String, Vec<String>) {
                 }
                 for cl in &c.clauses {
                     out.push_str(&c.name);
-                    params_text(&cl.params, cl.variadic, &mut out);
+                    pats_text(&cl.pats, cl.variadic, &mut out);
                     out.push_str(" = ");
                     expr(&cl.body, 0, &mut out);
                     if let Some(g) = &cl.guard {
@@ -102,16 +102,16 @@ pub fn dump_image(env: &Env) -> (String, Vec<String>) {
     (out, skipped)
 }
 
-fn params_text(params: &[Rc<str>], variadic: bool, out: &mut String) {
+fn pats_text(pats: &[crate::parse::Pat], variadic: bool, out: &mut String) {
     out.push('(');
-    for (i, p) in params.iter().enumerate() {
+    for (i, p) in pats.iter().enumerate() {
         if i > 0 {
             out.push(' ');
         }
-        out.push_str(p);
+        out.push_str(&p.to_string());
     }
     if variadic {
-        if !params.is_empty() {
+        if !pats.is_empty() {
             out.push(' ');
         }
         out.push_str("...");
@@ -501,6 +501,47 @@ mod tests {
         let once = fmt("sum(...) = reduce(add 0 args).\n");
         assert_eq!(once, "sum(...) = args|reduce(add 0).\n");
         assert_eq!(fmt(&once), once);
+    }
+
+    #[test]
+    fn patterns_round_trip_and_are_idempotent() {
+        let src = "fact(0) = 1.\n\
+                   fact(n) = n * fact(n - 1).\n\
+                   len2([]) = 0.\n\
+                   len2([_ | rest]) = 1 + len2(rest).\n\
+                   kind(0|1) = \"reset\".\n\
+                   kind(_) = \"other\".\n\
+                   pair(x x) = true.\n\
+                   pair(_ _) = false.\n\
+                   area({x y}) = x * y.\n\
+                   nested([[a | as] | rest]) = a.\n";
+        let once = fmt(src);
+        let want = "fact(0) = 1.\n\
+                    fact(n) = n * fact(n - 1).\n\
+                    len2([]) = 0.\n\
+                    len2([_ | rest]) = 1 + len2(rest).\n\
+                    kind(0 | 1) = \"reset\".\n\
+                    kind(_) = \"other\".\n\
+                    pair(x x) = true.\n\
+                    pair(_ _) = false.\n\
+                    area({x y}) = x * y.\n\
+                    nested([[a | as] | rest]) = a.\n";
+        assert_eq!(once, want);
+        assert_eq!(fmt(&once), once);
+    }
+
+    #[test]
+    fn dump_image_prints_patterns_back() {
+        use crate::eval::{load, Vm};
+        use crate::value::Scope;
+        let mut vm = Vm::new();
+        let env = Scope::child(None);
+        let p = parse("fact(0) = 1.\nfact(n) = n * fact(n - 1).\n").unwrap();
+        load(&mut vm, &p, &env).unwrap();
+        let (text, skipped) = dump_image(&env);
+        assert!(skipped.is_empty());
+        assert_eq!(text, "fact(0) = 1.\nfact(n) = n * fact(n - 1).\n");
+        assert!(parse(&text).is_ok());
     }
 
     #[test]

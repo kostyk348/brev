@@ -33,5 +33,5 @@ println("примеры:", nth(all_lines 0), "||", nth(all_lines 1)).
 
 # 6) сломанный шаблон — ошибка как значение
 broken = attempt(\() find("[" meminfo)).
-println("сломанный шаблон поймали?", not (has("ok" broken))).
-println("сообщение:", get("error" broken)).
+println("сломанный шаблон поймали?", has("err" broken)).
+println("сообщение:", get("err" broken)).

@@ -1,0 +1,36 @@
+# str.brev — строковые утилиты поверх встроенных примитивов.
+# Базовые split/join/trim/upper/lower/replace/repeat/index_of/slice/starts?/ends?
+# уже встроены (см. crates/brev-core/src/builtins.rs); модуль добавляет то, что
+# glue-скрипт пишет руками. Капов не требует: подключается через load().
+
+# ——— паддинг ———
+pad_left(s n ch) = s when len(s) >= n.
+pad_left(s n ch) = repeat(ch n - len(s)) + s.
+
+pad_right(s n ch) = s when len(s) >= n.
+pad_right(s n ch) = s + repeat(ch n - len(s)).
+
+# центр: свободное место делится поровну (лишний символ — справа);
+# deficit() вынесен, чтобы вызов не заканчивался скобочной группой
+pad(s n ch) = s when len(s) >= n.
+pad(s n ch) = pad_mid(s n ch deficit(s n)).
+deficit(s n) = (n - len(s)) / 2.
+pad_mid(s n ch l) = repeat(ch l) + s + repeat(ch n - len(s) - l).
+
+# ——— обрезка краёв (встроенный trim работает с обоих краёв сразу) ———
+trim_left(s) = trim_left(slice(s 1 len(s))) when len(s) > 0 and (slice(s 0 1) = " " or slice(s 0 1) = "\t").
+trim_left(s) = s.
+trim_right(s) = rev(trim_left(rev(s))).
+
+# ——— подстроки (starts?/ends? ждут (образец строка) — строка вторым) ———
+substr(s i n) = slice(s i i + n).
+strip_prefix(s p) = slice(s len(p) len(s)) when starts?(p s).
+strip_prefix(s p) = s.
+strip_suffix(s q) = slice(s 0 len(s) - len(q)) when ends?(q s) and len(s) >= len(q).
+strip_suffix(s q) = s.
+
+# ——— разбор текста ———
+split_lines(s) = split("\n" s).
+words(s) = filter((\(w) not(w = "")) split(" " s)).
+chars(s) = list() when len(s) = 0.
+chars(s) = cons(slice(s 0 1) chars(slice(s 1 len(s)))).

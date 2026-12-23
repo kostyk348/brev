@@ -13,7 +13,7 @@ use std::rc::Rc;
 
 use crate::builtins::{self, Cap, BUILTINS};
 use crate::error::{ErrKind, Error};
-use crate::parse::{Item, Program};
+use crate::parse::{Item, Pat, Program};
 use crate::value::{self, Closure, Env, FnClause, Val};
 
 /// Монофонический inline-кеш одного места вызова (docs/PERF.md §3): резолв
@@ -187,10 +187,12 @@ pub fn load(vm: &mut Vm, program: &Program, env: &Env) -> Result<Val, Error> {
     for item in &program.items {
         if let Item::Clause(c) = item {
             // BREV_NO_VM=1 отключает байткод: нужен для дифтеста «VM = дерево».
-            let compiled = if vm.vm_disabled {
+            // Паттерн-голова (не простые имена) тоже идёт по дереву: локальные
+            // индексы байткода — это позиции аргументов, а не связанные имена.
+            let compiled = if vm.vm_disabled || !pats_simple(&c.pats) {
                 None
             } else {
-                let names: Vec<String> = c.params.iter().map(|p| p.to_string()).collect();
+                let names: Vec<String> = pat_binding_names(&c.pats);
                 let macros: Vec<String> =
                     vm.macros.iter().map(|(name, _, _)| name.clone()).collect();
                 crate::bytecode::compile(&c.body, &names, &macros, vm)
@@ -200,6 +202,7 @@ pub fn load(vm: &mut Vm, program: &Program, env: &Env) -> Result<Val, Error> {
             let fc = FnClause {
                 code: compiled,
                 params: c.params.clone(),
+                pats: c.pats.clone(),
                 variadic: c.variadic,
                 guard: c.guard.clone(),
                 body: c.body.clone(),
@@ -211,6 +214,7 @@ pub fn load(vm: &mut Vm, program: &Program, env: &Env) -> Result<Val, Error> {
         }
     }
     for (name, clauses) in groups {
+        let tree = Rc::new(build_tree(&clauses));
         value::define_rc(
             env,
             name.clone(),
@@ -218,6 +222,7 @@ pub fn load(vm: &mut Vm, program: &Program, env: &Env) -> Result<Val, Error> {
                 name,
                 clauses,
                 env: env.clone(),
+                tree: Some(tree),
             })),
         );
     }
@@ -435,27 +440,31 @@ fn lambda_form(vm: &mut Vm, args: &[Val], env: &Env) -> Result<Val, Error> {
         }
     }
     let names: Vec<String> = params.iter().map(|p| p.to_string()).collect();
+    let pats: Vec<Pat> = params.iter().cloned().map(Pat::Var).collect();
+    let clauses = vec![FnClause {
+        params,
+        pats,
+        variadic: false,
+        guard: None,
+        body: args[1].clone(),
+        // Тело лямбды компилируется тем же компилятором, что и клауза:
+        // это делает пайплайн `xs|map(\(x) ...)` быстрым путём VM.
+        // Формы типа вложенной лямбды/quote дают Err — откат на дерево.
+        code: if vm.vm_disabled {
+            None
+        } else {
+            let macros: Vec<String> = vm.macros.iter().map(|(name, _, _)| name.clone()).collect();
+            crate::bytecode::compile(&args[1], &names, &macros, vm)
+                .ok()
+                .map(std::rc::Rc::new)
+        },
+    }];
+    let tree = Rc::new(build_tree(&clauses));
     Ok(Val::Fn(Rc::new(Closure {
         name: Rc::from("<lambda>"),
-        clauses: vec![FnClause {
-            params,
-            variadic: false,
-            guard: None,
-            body: args[1].clone(),
-            // Тело лямбды компилируется тем же компилятором, что и клауза:
-            // это делает пайплайн `xs|map(\(x) ...)` быстрым путём VM.
-            // Формы типа вложенной лямбды/quote дают Err — откат на дерево.
-            code: if vm.vm_disabled {
-                None
-            } else {
-                let macros: Vec<String> =
-                    vm.macros.iter().map(|(name, _, _)| name.clone()).collect();
-                crate::bytecode::compile(&args[1], &names, &macros, vm)
-                    .ok()
-                    .map(std::rc::Rc::new)
-            },
-        }],
+        clauses,
         env: env.clone(),
+        tree: Some(tree),
     })))
 }
 
@@ -510,32 +519,586 @@ fn dbg_form(vm: &mut Vm, args: &[Val], env: &Env) -> Result<Val, Error> {
 
 fn arity_matches(c: &FnClause, n: usize) -> bool {
     if c.variadic {
-        n + 1 >= c.params.len()
+        n + 1 >= c.pats.len()
     } else {
-        n == c.params.len()
+        n == c.pats.len()
     }
 }
 
-fn bind_params(env: &Env, c: &FnClause, args: &[Val]) {
-    if c.variadic {
-        let k = c.params.len();
-        if k == 0 {
-            value::define(env, "args", Val::list(args.to_vec()));
-            return;
+/// Flattened bound names in appearance order, duplicates removed — the local
+/// layout bytecode expects for a simple head.
+fn pat_binding_names(pats: &[Pat]) -> Vec<String> {
+    let mut names: Vec<Rc<str>> = Vec::new();
+    for p in pats {
+        p.bindings(&mut names);
+    }
+    let mut out: Vec<String> = Vec::new();
+    for n in names {
+        if !out.iter().any(|s| s == &*n) {
+            out.push(n.to_string());
         }
-        let fixed = k - 1;
-        for i in 0..fixed {
-            if let (Some(p), Some(a)) = (c.params.get(i), args.get(i)) {
-                value::define_rc(env, p.clone(), a.clone());
+    }
+    out
+}
+
+/// A head whose slots are distinct plain names can keep the bytecode fast path.
+fn pats_simple(pats: &[Pat]) -> bool {
+    let mut seen: Vec<&str> = Vec::new();
+    for p in pats {
+        match p {
+            Pat::Var(n) => {
+                if seen.iter().any(|s| *s == &**n) {
+                    return false;
+                }
+                seen.push(n);
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn pat_has_repeat(pats: &[Pat]) -> bool {
+    fn walk(p: &Pat, seen: &mut Vec<Rc<str>>) -> bool {
+        match p {
+            Pat::Wild | Pat::Lit(_) => false,
+            Pat::Var(n) => {
+                if seen.iter().any(|s| s == n) {
+                    true
+                } else {
+                    seen.push(n.clone());
+                    false
+                }
+            }
+            Pat::List(ps, tail) => {
+                ps.iter().any(|q| walk(q, seen))
+                    || tail.as_ref().map(|t| walk(t, seen)).unwrap_or(false)
+            }
+            Pat::Map(fields) => {
+                let mut rep = false;
+                for f in fields {
+                    if seen.iter().any(|s| s == f) {
+                        rep = true;
+                    } else {
+                        seen.push(f.clone());
+                    }
+                }
+                rep
+            }
+            Pat::Or(bs) => bs.iter().any(|b| walk(b, seen)),
+        }
+    }
+    let mut seen = Vec::new();
+    pats.iter().any(|p| walk(p, &mut seen))
+}
+
+/// Bind one pattern against one value. `false` means "this clause does not
+/// match" — normal control flow, never an error.
+fn bind_pat(env: &Env, pat: &Pat, val: &Val) -> bool {
+    match pat {
+        Pat::Wild => true,
+        Pat::Var(n) => {
+            let prev = {
+                let b = env.borrow();
+                b.vars.get(n).cloned()
+            };
+            match prev {
+                Some(p) => value::val_eq(&p, val),
+                None => {
+                    value::define_rc(env, n.clone(), val.clone());
+                    true
+                }
             }
         }
-        let rest: Vec<Val> = args[fixed.min(args.len())..].to_vec();
-        if let Some(last) = c.params.last() {
-            value::define_rc(env, last.clone(), Val::list(rest));
+        Pat::Lit(l) => value::val_eq(l, val),
+        Pat::List(ps, tail) => {
+            let Val::List(items) = val else {
+                return false;
+            };
+            match tail {
+                Some(t) => {
+                    if items.len() < ps.len() {
+                        return false;
+                    }
+                    for (p, v) in ps.iter().zip(items.iter()) {
+                        if !bind_pat(env, p, v) {
+                            return false;
+                        }
+                    }
+                    let rest = Val::list(items[ps.len()..].to_vec());
+                    bind_pat(env, t, &rest)
+                }
+                None => {
+                    if items.len() != ps.len() {
+                        return false;
+                    }
+                    for (p, v) in ps.iter().zip(items.iter()) {
+                        if !bind_pat(env, p, v) {
+                            return false;
+                        }
+                    }
+                    true
+                }
+            }
         }
+        Pat::Map(fields) => {
+            let Val::Map(pairs) = val else {
+                return false;
+            };
+            for f in fields {
+                let key = Val::Key(f.clone());
+                let Some((_, v)) = pairs.iter().find(|(k, _)| value::val_eq(k, &key)) else {
+                    return false;
+                };
+                if !bind_pat(env, &Pat::Var(f.clone()), v) {
+                    return false;
+                }
+            }
+            true
+        }
+        Pat::Or(branches) => branches.iter().any(|b| bind_pat(env, b, val)),
+    }
+}
+
+/// Bind a whole clause head (including variadic tails) into a fresh scope.
+fn bind_clause(env: &Env, cl: &FnClause, args: &[Val]) -> bool {
+    if cl.variadic {
+        let k = cl.pats.len();
+        if k == 0 {
+            value::define(env, "args", Val::list(args.to_vec()));
+            return true;
+        }
+        let fixed = k - 1;
+        if args.len() < fixed {
+            return false;
+        }
+        for i in 0..fixed {
+            if !bind_pat(env, &cl.pats[i], &args[i]) {
+                return false;
+            }
+        }
+        let rest = Val::list(args[fixed..].to_vec());
+        bind_pat(env, &cl.pats[k - 1], &rest)
     } else {
-        for (p, a) in c.params.iter().zip(args.iter()) {
-            value::define_rc(env, p.clone(), a.clone());
+        if args.len() != cl.pats.len() {
+            return false;
+        }
+        for (p, a) in cl.pats.iter().zip(args.iter()) {
+            if !bind_pat(env, p, a) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+// ------------------------------------------------------------------ decision tree
+//
+// Maranget (2007/2008) matrix → decision tree (docs/RESEARCH-patterns.md §3).
+// Dispatch stays in the interpreter; bytecode compiles clause bodies only.
+
+#[derive(Debug, Clone)]
+pub enum Ctor {
+    Lit(Val),
+    /// Empty list `[]` (not `nil`).
+    NilList,
+    /// Non-empty list: head, tail.
+    Cons,
+}
+
+#[derive(Debug)]
+pub enum Tree {
+    Switch {
+        col: usize,
+        cases: Vec<(Ctor, Box<Tree>)>,
+        default: Box<Tree>,
+    },
+    TestMap {
+        col: usize,
+        fields: Vec<Rc<str>>,
+        then: Box<Tree>,
+        else_: Box<Tree>,
+    },
+    /// Guard / repeated-variable fall-through: if the clause does not apply
+    /// (bind fails or guard is false), continue with `else_`.
+    Guard {
+        clause: usize,
+        then: Box<Tree>,
+        else_: Box<Tree>,
+    },
+    Accept(usize),
+    Fail,
+}
+
+#[derive(Clone)]
+enum NPat {
+    Wild,
+    Lit(Val),
+    /// Empty list `[]`.
+    Nil,
+    Cons(Box<NPat>, Box<NPat>),
+    Map(Vec<Rc<str>>),
+}
+
+fn npat_alts(p: &Pat) -> Vec<NPat> {
+    match p {
+        Pat::Wild | Pat::Var(_) => vec![NPat::Wild],
+        Pat::Lit(v) => vec![NPat::Lit(v.clone())],
+        Pat::List(ps, tail) => {
+            let mut tail_alts = match tail {
+                Some(t) => npat_alts(t),
+                None => vec![NPat::Nil],
+            };
+            for p in ps.iter().rev() {
+                let heads = npat_alts(p);
+                let mut next = Vec::with_capacity(heads.len() * tail_alts.len());
+                for h in &heads {
+                    for t in &tail_alts {
+                        next.push(NPat::Cons(Box::new(h.clone()), Box::new(t.clone())));
+                    }
+                }
+                tail_alts = next;
+            }
+            tail_alts
+        }
+        Pat::Map(fields) => vec![NPat::Map(fields.clone())],
+        Pat::Or(bs) => bs.iter().flat_map(npat_alts).collect(),
+    }
+}
+
+fn clause_rows(pats: &[Pat]) -> Vec<Vec<NPat>> {
+    let mut acc = vec![Vec::new()];
+    for p in pats {
+        let alts = npat_alts(p);
+        let mut next = Vec::new();
+        for pre in &acc {
+            for a in &alts {
+                let mut r = pre.clone();
+                r.push(a.clone());
+                next.push(r);
+            }
+        }
+        acc = next;
+    }
+    acc
+}
+
+#[derive(Clone)]
+struct Row {
+    pats: Vec<NPat>,
+    clause: usize,
+    needs_check: bool,
+}
+
+fn build_tree(clauses: &[FnClause]) -> Tree {
+    let mut rows = Vec::new();
+    for (ci, cl) in clauses.iter().enumerate() {
+        let needs_check = cl.guard.is_some() || pat_has_repeat(&cl.pats);
+        for combo in clause_rows(&cl.pats) {
+            rows.push(Row {
+                pats: combo,
+                clause: ci,
+                needs_check,
+            });
+        }
+    }
+    let cols = clauses.first().map(|c| c.pats.len()).unwrap_or(0);
+    build_rows(&rows, cols)
+}
+
+fn npat_head_eq(a: &NPat, b: &NPat) -> bool {
+    match (a, b) {
+        (NPat::Lit(x), NPat::Lit(y)) => value::val_eq(x, y),
+        (NPat::Nil, NPat::Nil) => true,
+        (NPat::Cons(_, _), NPat::Cons(_, _)) => true,
+        (NPat::Map(x), NPat::Map(y)) => x == y,
+        _ => false,
+    }
+}
+
+fn build_rows(rows: &[Row], cols: usize) -> Tree {
+    if rows.is_empty() {
+        return Tree::Fail;
+    }
+    // 2. the first row of all wildcards decides; guards/repeated vars fall
+    // through to the remaining matrix.
+    if rows[0].pats.iter().all(|p| matches!(p, NPat::Wild)) {
+        let row = &rows[0];
+        if row.needs_check {
+            return Tree::Guard {
+                clause: row.clause,
+                then: Box::new(Tree::Accept(row.clause)),
+                else_: Box::new(build_rows(&rows[1..], cols)),
+            };
+        }
+        return Tree::Accept(row.clause);
+    }
+    // 3. Maranget n1: most distinct constructors, fewest wildcards, leftmost.
+    let mut best: Option<(usize, usize, usize)> = None;
+    for j in 0..cols {
+        let mut heads: Vec<&NPat> = Vec::new();
+        let mut wilds = 0usize;
+        for r in rows {
+            match &r.pats[j] {
+                NPat::Wild => wilds += 1,
+                p => {
+                    if !heads.iter().any(|h| npat_head_eq(h, p)) {
+                        heads.push(p);
+                    }
+                }
+            }
+        }
+        if heads.is_empty() {
+            continue;
+        }
+        let score = (heads.len(), usize::MAX - wilds, usize::MAX - j);
+        if best.map(|b| score > b).unwrap_or(true) {
+            best = Some(score);
+        }
+    }
+    let Some((_, _, inv_j)) = best else {
+        return Tree::Fail;
+    };
+    let j = usize::MAX - inv_j;
+
+    // 5. map patterns in the chosen column → TestMap (one field at a time).
+    let has_map = rows.iter().any(|r| matches!(&r.pats[j], NPat::Map(_)));
+    if has_map {
+        let nonempty = rows.iter().find_map(|r| match &r.pats[j] {
+            NPat::Map(f) if !f.is_empty() => Some(f.clone()),
+            _ => None,
+        });
+        let field = nonempty.as_ref().map(|f| f[0].clone());
+        let test_fields: Vec<Rc<str>> = field.iter().cloned().collect();
+        let mut then_rows = Vec::new();
+        let mut else_rows = Vec::new();
+        for r in rows {
+            match &r.pats[j] {
+                NPat::Wild => {
+                    then_rows.push(r.clone());
+                    else_rows.push(r.clone());
+                }
+                NPat::Map(g) => match &field {
+                    Some(f) => {
+                        if g.iter().any(|x| x == f) {
+                            let ng: Vec<Rc<str>> = g.iter().filter(|x| *x != f).cloned().collect();
+                            let mut nr = r.clone();
+                            nr.pats[j] = if ng.is_empty() {
+                                NPat::Wild
+                            } else {
+                                NPat::Map(ng)
+                            };
+                            then_rows.push(nr);
+                        } else {
+                            then_rows.push(r.clone());
+                            else_rows.push(r.clone());
+                        }
+                    }
+                    None => {
+                        // test is "is a Map": Map({}) reduces to Wild
+                        let mut nr = r.clone();
+                        nr.pats[j] = NPat::Wild;
+                        then_rows.push(nr);
+                    }
+                },
+                _ => {
+                    // scalars/lists cannot match a map test
+                    else_rows.push(r.clone());
+                }
+            }
+        }
+        let then_t = build_rows(&then_rows, cols);
+        let else_t = build_rows(&else_rows, cols);
+        return Tree::TestMap {
+            col: j,
+            fields: test_fields,
+            then: Box::new(then_t),
+            else_: Box::new(else_t),
+        };
+    }
+
+    // 4. Switch over list/literal constructors in column j.
+    let mut ctors: Vec<Ctor> = Vec::new();
+    for r in rows {
+        match &r.pats[j] {
+            NPat::Lit(v) => {
+                if !ctors
+                    .iter()
+                    .any(|c| matches!(c, Ctor::Lit(w) if value::val_eq(w, v)))
+                {
+                    ctors.push(Ctor::Lit(v.clone()));
+                }
+            }
+            NPat::Nil => {
+                if !ctors.iter().any(|c| matches!(c, Ctor::NilList)) {
+                    ctors.push(Ctor::NilList);
+                }
+            }
+            NPat::Cons(_, _) => {
+                if !ctors.iter().any(|c| matches!(c, Ctor::Cons)) {
+                    ctors.push(Ctor::Cons);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut cases = Vec::new();
+    for c in &ctors {
+        let arity = match c {
+            Ctor::Cons => 2,
+            _ => 0,
+        };
+        let mut spec = Vec::new();
+        for r in rows {
+            let p = &r.pats[j];
+            let mut nr = r.clone();
+            match (p, c) {
+                (NPat::Wild, Ctor::Lit(_)) | (NPat::Wild, Ctor::NilList) => {
+                    nr.pats.remove(j);
+                    spec.push(nr);
+                }
+                (NPat::Wild, Ctor::Cons) => {
+                    nr.pats[j] = NPat::Wild;
+                    nr.pats.insert(j + 1, NPat::Wild);
+                    spec.push(nr);
+                }
+                (NPat::Lit(v), Ctor::Lit(w)) if value::val_eq(v, w) => {
+                    nr.pats.remove(j);
+                    spec.push(nr);
+                }
+                (NPat::Nil, Ctor::NilList) => {
+                    nr.pats.remove(j);
+                    spec.push(nr);
+                }
+                (NPat::Cons(h, t), Ctor::Cons) => {
+                    nr.pats[j] = (**h).clone();
+                    nr.pats.insert(j + 1, (**t).clone());
+                    spec.push(nr);
+                }
+                _ => {}
+            }
+        }
+        let sub = build_rows(&spec, cols - 1 + arity);
+        cases.push((c.clone(), Box::new(sub)));
+    }
+    let mut def_rows = Vec::new();
+    for r in rows {
+        if matches!(&r.pats[j], NPat::Wild) {
+            let mut nr = r.clone();
+            nr.pats.remove(j);
+            def_rows.push(nr);
+        }
+    }
+    let default = build_rows(&def_rows, cols.saturating_sub(1));
+    Tree::Switch {
+        col: j,
+        cases,
+        default: Box::new(default),
+    }
+}
+
+fn run_clause(vm: &mut Vm, cl: &FnClause, args: &[Val], call_env: &Env) -> Result<Val, Error> {
+    match &cl.code {
+        Some(code) => match crate::bytecode::run(vm, code, args, call_env) {
+            // Макрос или имя, появившееся позже: безопасный откат на дерево.
+            Err(error) if matches!(error.kind, ErrKind::Unbound | ErrKind::Runtime) => {
+                eval(vm, &cl.body, call_env)
+            }
+            other => other,
+        },
+        None => eval(vm, &cl.body, call_env),
+    }
+}
+
+fn eval_tree(
+    vm: &mut Vm,
+    c: &Rc<Closure>,
+    node: &Tree,
+    subjects: &[Val],
+    args: &[Val],
+) -> Option<Result<Val, Error>> {
+    match node {
+        Tree::Fail => None,
+        Tree::Accept(idx) => {
+            let cl = &c.clauses[*idx];
+            let call_env = value::Scope::child(Some(c.env.clone()));
+            if !bind_clause(&call_env, cl, args) {
+                return None;
+            }
+            Some(run_clause(vm, cl, args, &call_env))
+        }
+        Tree::Guard {
+            clause,
+            then,
+            else_,
+        } => {
+            let cl = &c.clauses[*clause];
+            let call_env = value::Scope::child(Some(c.env.clone()));
+            if !bind_clause(&call_env, cl, args) {
+                return eval_tree(vm, c, else_, subjects, args);
+            }
+            if let Some(g) = &cl.guard {
+                match eval(vm, g, &call_env) {
+                    Ok(v) if !v.truthy() => return eval_tree(vm, c, else_, subjects, args),
+                    Ok(_) => {}
+                    Err(e) => return Some(Err(e)),
+                }
+            }
+            eval_tree(vm, c, then, subjects, args)
+        }
+        Tree::TestMap {
+            col,
+            fields,
+            then,
+            else_,
+        } => {
+            let ok = match subjects.get(*col) {
+                Some(Val::Map(pairs)) => fields.iter().all(|f| {
+                    let key = Val::Key(f.clone());
+                    pairs.iter().any(|(k, _)| value::val_eq(k, &key))
+                }),
+                _ => false,
+            };
+            if ok {
+                eval_tree(vm, c, then, subjects, args)
+            } else {
+                eval_tree(vm, c, else_, subjects, args)
+            }
+        }
+        Tree::Switch {
+            col,
+            cases,
+            default,
+        } => {
+            let Some(v) = subjects.get(*col) else {
+                return eval_tree(vm, c, default, subjects, args);
+            };
+            for (ctor, sub) in cases {
+                let mut next: Vec<Val>;
+                match (ctor, v) {
+                    (Ctor::Lit(l), _) if value::val_eq(l, v) => {
+                        next = subjects.to_vec();
+                        next.remove(*col);
+                    }
+                    (Ctor::NilList, Val::List(items)) if items.is_empty() => {
+                        next = subjects.to_vec();
+                        next.remove(*col);
+                    }
+                    (Ctor::Cons, Val::List(items)) if !items.is_empty() => {
+                        next = subjects.to_vec();
+                        next.remove(*col);
+                        next.insert(*col, items[0].clone());
+                        next.insert(*col + 1, Val::list(items[1..].to_vec()));
+                    }
+                    _ => continue,
+                }
+                return eval_tree(vm, c, sub, &next, args);
+            }
+            let mut next = subjects.to_vec();
+            if *col < next.len() {
+                next.remove(*col);
+            }
+            eval_tree(vm, c, default, &next, args)
         }
     }
 }
@@ -587,7 +1150,11 @@ fn fast_clause(c: &Closure, argc: usize) -> Option<&FnClause> {
         return None;
     }
     let cl = &c.clauses[0];
-    let fast = cl.guard.is_none() && !cl.variadic && cl.params.len() == argc && cl.code.is_some();
+    let fast = cl.guard.is_none()
+        && !cl.variadic
+        && cl.pats.len() == argc
+        && pats_simple(&cl.pats)
+        && cl.code.is_some();
     fast.then_some(cl)
 }
 
@@ -626,7 +1193,7 @@ fn call_fast(vm: &mut Vm, c: &Rc<Closure>, cl: &FnClause, args: &[Val]) -> Resul
     match r {
         Err(error) if matches!(error.kind, ErrKind::Unbound | ErrKind::Runtime) => {
             let call_env = value::Scope::child(Some(c.env.clone()));
-            bind_params(&call_env, cl, args);
+            bind_clause(&call_env, cl, args);
             eval(vm, &cl.body, &call_env)
         }
         other => other,
@@ -657,7 +1224,6 @@ pub fn apply(vm: &mut Vm, f: Val, args: Vec<Val>, env: &Env) -> Result<Val, Erro
                 )
                 .hint("rewrite with an accumulator, or raise `--max-depth` / `--stack-mb`"));
             }
-            let call_env = value::Scope::child(Some(c.env.clone()));
             vm.depth += 1;
             if vm.trace {
                 eprintln!(
@@ -667,35 +1233,35 @@ pub fn apply(vm: &mut Vm, f: Val, args: Vec<Val>, env: &Env) -> Result<Val, Erro
                     args.len()
                 );
             }
-            let mut result: Option<Result<Val, Error>> = None;
-            for cl in c.clauses.iter() {
-                if !arity_matches(cl, args.len()) {
-                    continue;
-                }
-                bind_params(&call_env, cl, &args);
-                if let Some(g) = &cl.guard {
-                    match eval(vm, g, &call_env) {
-                        Ok(v) if !v.truthy() => continue,
-                        Ok(_) => {}
-                        Err(e) => {
-                            result = Some(Err(e));
-                            break;
+            let result: Option<Result<Val, Error>> = match &c.tree {
+                Some(tree) => eval_tree(vm, &c, tree, &args, &args),
+                None => {
+                    // Fallback linear guard dispatch (kept for safety).
+                    let mut res: Option<Result<Val, Error>> = None;
+                    for cl in c.clauses.iter() {
+                        if !arity_matches(cl, args.len()) {
+                            continue;
                         }
+                        let call_env = value::Scope::child(Some(c.env.clone()));
+                        if !bind_clause(&call_env, cl, &args) {
+                            continue;
+                        }
+                        if let Some(g) = &cl.guard {
+                            match eval(vm, g, &call_env) {
+                                Ok(v) if !v.truthy() => continue,
+                                Ok(_) => {}
+                                Err(e) => {
+                                    res = Some(Err(e));
+                                    break;
+                                }
+                            }
+                        }
+                        res = Some(run_clause(vm, cl, &args, &call_env));
+                        break;
                     }
+                    res
                 }
-                // Быстрый путь: тело уже скомпилировано в байткод.
-                result = Some(match &cl.code {
-                    Some(code) => match crate::bytecode::run(vm, code, &args, &call_env) {
-                        // Макрос или имя, появившееся позже: безопасный откат на дерево.
-                        Err(error) if matches!(error.kind, ErrKind::Unbound | ErrKind::Runtime) => {
-                            eval(vm, &cl.body, &call_env)
-                        }
-                        other => other,
-                    },
-                    None => eval(vm, &cl.body, &call_env),
-                });
-                break;
-            }
+            };
             vm.depth -= 1;
             match result {
                 Some(r) => r,
@@ -1225,7 +1791,7 @@ fn call_builtin(vm: &mut Vm, name: &str, args: &[Val], env: &Env) -> Result<Val,
             match apply(vm, f, Vec::new(), env) {
                 Ok(v) => Ok(Val::map(vec![(Val::string("ok"), v)])),
                 Err(e) if catchable(&e) => Ok(Val::map(vec![
-                    (Val::string("error"), Val::string(e.msg.clone())),
+                    (Val::string("err"), Val::string(e.msg.clone())),
                     (Val::string("code"), Val::string(e.kind.code())),
                 ])),
                 Err(e) => Err(e),
@@ -2192,6 +2758,11 @@ len(glob("src\\*.rs"))."#;
         let (mut vm, env) = fresh();
         let v = run(&mut vm, &env, "r = attempt(\\() 1 / 0).\nget(\"code\" r).").unwrap();
         assert_eq!(v.render(), "E-RUNTIME");
+        let err = run(&mut vm, &env, "r = attempt(\\() 1 / 0).\nget(\"err\" r).").unwrap();
+        assert!(matches!(err, Val::Str(_)), "{err:?}");
+        // symmetric failure shape: {err, code}, no "ok" key
+        let has_ok = run(&mut vm, &env, "r = attempt(\\() 1 / 0).\nhas(\"ok\" r).").unwrap();
+        assert_eq!(has_ok.to_string(), "false");
 
         let ok = run(&mut vm, &env, "attempt(\\() 42).\n1.").unwrap();
         assert_eq!(ok.to_string(), "1");
@@ -2239,6 +2810,166 @@ len(glob("src\\*.rs"))."#;
         };
         let v = run(&mut vm, &env, src).unwrap();
         assert_eq!(v.render(), "hi");
+    }
+
+    // ------------------------------------------------------------ patterns
+
+    #[test]
+    fn literal_and_wildcard_patterns_dispatch() {
+        let (mut vm, env) = fresh();
+        let v = run(
+            &mut vm,
+            &env,
+            "fact(0) = 1.\nfact(n) = n * fact(n - 1).\nfact(5).",
+        )
+        .unwrap();
+        assert_eq!(v.to_string(), "120");
+
+        let v = run(
+            &mut vm,
+            &env,
+            "kind(0 | 1) = \"reset\".\nkind(_) = \"other\".\nlist(kind(0) kind(1) kind(2)).",
+        )
+        .unwrap();
+        assert_eq!(v.render(), "(\"reset\" \"reset\" \"other\")");
+
+        // literal equality follows val_eq: 1 matches 1.0
+        let v = run(
+            &mut vm,
+            &env,
+            "eq1(1) = \"one\".\neq1(_) = \"no\".\neq1(1.0).",
+        )
+        .unwrap();
+        assert_eq!(v.render(), "one");
+
+        // nil is a scalar literal, [] is the empty list
+        let v = run(
+            &mut vm,
+            &env,
+            "z(nil) = \"nil\".\nz([]) = \"empty\".\nz(_) = \"other\".\nlist(z(nil) z(list()) z(0)).",
+        )
+        .unwrap();
+        assert_eq!(v.render(), "(\"nil\" \"empty\" \"other\")");
+    }
+
+    #[test]
+    fn list_patterns_match_head_tail_and_exact_length() {
+        let (mut vm, env) = fresh();
+        let v = run(
+            &mut vm,
+            &env,
+            "len2([]) = 0.\nlen2([_ | rest]) = 1 + len2(rest).\nlen2(list(1 2 3)).",
+        )
+        .unwrap();
+        assert_eq!(v.to_string(), "3");
+
+        let v = run(
+            &mut vm,
+            &env,
+            "first2([a b]) = list(a b).\nfirst2([a | _]) = list(a).\nfirst2([]) = list().\nlist(first2(list(7 8)) first2(list(7 8 9))).",
+        )
+        .unwrap();
+        assert_eq!(v.to_string(), "((7 8) (7))");
+
+        let v = run(
+            &mut vm,
+            &env,
+            "nested([[a | as] | rest]) = a.\nnested(list(list(4 5) 6)).",
+        )
+        .unwrap();
+        assert_eq!(v.to_string(), "4");
+    }
+
+    #[test]
+    fn repeated_variable_is_an_equality_constraint() {
+        let (mut vm, env) = fresh();
+        let v = run(
+            &mut vm,
+            &env,
+            "pair(x x) = true.\npair(_ _) = false.\nlist(pair(2 2) pair(2 3) pair(\"a\" \"a\")).",
+        )
+        .unwrap();
+        assert_eq!(v.render(), "(true false true)");
+
+        let v = run(
+            &mut vm,
+            &env,
+            "same([x x]) = true.\nsame(_) = false.\nlist(same(list(1 1)) same(list(1 2))).",
+        )
+        .unwrap();
+        assert_eq!(v.render(), "(true false)");
+    }
+
+    #[test]
+    fn map_patterns_are_open_and_bind_fields() {
+        let (mut vm, env) = fresh();
+        let v = run(
+            &mut vm,
+            &env,
+            "record Point(x y).\narea({x y}) = x * y.\narea(Point(3 4)).",
+        )
+        .unwrap();
+        assert_eq!(v.to_string(), "12");
+        let v = run(
+            &mut vm,
+            &env,
+            "g({a}) = a.\ng(_) = nil.\nlist(g(dict(:a 5 :b 9)) g(dict(:b 9))).",
+        )
+        .unwrap();
+        assert_eq!(v.to_string(), "(5 nil)");
+    }
+
+    #[test]
+    fn guarded_patterns_fall_through_in_clause_order() {
+        let (mut vm, env) = fresh();
+        // same pattern, guards; a false guard must fall through, never E-ARITY
+        let v = run(
+            &mut vm,
+            &env,
+            "sign(x) = \"neg\" when x < 0.\nsign(x) = \"zero\" when x = 0.\nsign(_) = \"pos\".\nsign(-3) + \" \" + sign(0) + \" \" + sign(7).",
+        )
+        .unwrap();
+        assert_eq!(v.render(), "neg zero pos");
+
+        // pattern mismatch is normal control flow, not a type error
+        let v = run(
+            &mut vm,
+            &env,
+            "f(0) = \"zero\" when true.\nf(1) = \"one\" when false.\nf(x) = \"caught: \" + str(x).\nf(1).",
+        )
+        .unwrap();
+        assert_eq!(v.render(), "caught: 1");
+
+        // no clause matches -> E-ARITY, as before
+        let e = run(&mut vm, &env, "f(0) = 1.\nf(x) = 2 when x > 0.\nf(-1).").unwrap_err();
+        assert_eq!(e.kind, ErrKind::Arity);
+        assert!(e.msg.contains("no clause"), "{}", e.msg);
+    }
+
+    #[test]
+    fn decision_tree_agrees_with_a_linear_reference() {
+        use crate::run_source;
+        use crate::value::Scope;
+        // A small mixed matrix exercised both with and without bytecode.
+        let src = "test(x y) = \"near\" when x = y.\n\
+                   test([a | _] 0) = \"head0\".\n\
+                   test(0 [b | _]) = \"0head\".\n\
+                   test(0 0) = \"zero\".\n\
+                   test(_ _) = \"other\".\n\
+                   list(test(1 1) test(list(9 8) 0) test(0 list(2)) test(0 0) test(1 2)).";
+        for no_vm in [false, true] {
+            let mut vm = Vm::new();
+            if no_vm {
+                vm.vm_disabled = true;
+            }
+            let env = Scope::child(None);
+            let v = run_source(&mut vm, src, &env).unwrap();
+            assert_eq!(
+                v.render(),
+                "(\"near\" \"head0\" \"0head\" \"near\" \"other\")",
+                "no_vm={no_vm}"
+            );
+        }
     }
 }
 

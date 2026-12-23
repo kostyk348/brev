@@ -28,6 +28,10 @@ pub enum Tok {
     Key(Rc<str>),
     LParen,
     RParen,
+    LBracket,
+    RBracket,
+    LBrace,
+    RBrace,
     Dot,
     Ellipsis,
     Backslash,
@@ -98,6 +102,34 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Error> {
             ')' => {
                 out.push(Token {
                     tok: Tok::RParen,
+                    line,
+                });
+                i += 1;
+            }
+            '[' => {
+                out.push(Token {
+                    tok: Tok::LBracket,
+                    line,
+                });
+                i += 1;
+            }
+            ']' => {
+                out.push(Token {
+                    tok: Tok::RBracket,
+                    line,
+                });
+                i += 1;
+            }
+            '{' => {
+                out.push(Token {
+                    tok: Tok::LBrace,
+                    line,
+                });
+                i += 1;
+            }
+            '}' => {
+                out.push(Token {
+                    tok: Tok::RBrace,
                     line,
                 });
                 i += 1;
@@ -283,7 +315,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Error> {
                             format!("unexpected character `{}`", c),
                         )
                         .at(line)
-                        .hint("allowed punctuation: ( ) . ' | = < > <= >= + - * / % : ,"))
+                        .hint("allowed punctuation: ( ) [ ] { } . ' | = < > <= >= + - * / % : ,"))
                     }
                 };
                 out.push(Token { tok, line });
@@ -300,9 +332,134 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Error> {
 
 // ---------------------------------------------------------------- AST
 
+/// A clause-head pattern (docs/RESEARCH-patterns.md §1).
+///
+/// A bare name is a trivial pattern (bind), so every pre-pattern program
+/// keeps parsing unchanged.
+#[derive(Debug, Clone)]
+pub enum Pat {
+    /// `_` — matches anything, binds nothing.
+    Wild,
+    /// A name: binds it; a repeated name in the same head checks equality.
+    Var(Rc<str>),
+    /// Scalar literal: number, string, `:key`, `true/false/nil`.
+    Lit(Val),
+    /// `[p ...]` or `[p ... | tail]`; `tail` is `Var` or `Wild` (v1).
+    List(Vec<Pat>, Option<Box<Pat>>),
+    /// `{f1 f2}` — open map/record: keys `:f1 :f2` must be present;
+    /// each field name is bound to its value.
+    Map(Vec<Rc<str>>),
+    /// `p | q` — alternatives (v1: literals and `_` only).
+    Or(Vec<Pat>),
+}
+
+impl Pat {
+    /// Names bound by this pattern, in left-to-right appearance order.
+    pub fn bindings(&self, out: &mut Vec<Rc<str>>) {
+        match self {
+            Pat::Wild | Pat::Lit(_) => {}
+            Pat::Var(n) => out.push(n.clone()),
+            Pat::List(ps, tail) => {
+                for p in ps {
+                    p.bindings(out);
+                }
+                if let Some(t) = tail {
+                    t.bindings(out);
+                }
+            }
+            Pat::Map(fields) => {
+                for f in fields {
+                    out.push(f.clone());
+                }
+            }
+            Pat::Or(branches) => {
+                for b in branches {
+                    b.bindings(out);
+                }
+            }
+        }
+    }
+
+    /// True when the pattern is just a variable name (legacy head slot).
+    pub fn is_var(&self) -> bool {
+        matches!(self, Pat::Var(_))
+    }
+}
+
+impl PartialEq for Pat {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Pat::Wild, Pat::Wild) => true,
+            (Pat::Var(a), Pat::Var(b)) => a == b,
+            (Pat::Lit(a), Pat::Lit(b)) => crate::value::val_eq(a, b),
+            (Pat::List(ps, ts), Pat::List(qs, tq)) => {
+                ps.len() == qs.len()
+                    && ps.iter().zip(qs.iter()).all(|(a, b)| a == b)
+                    && match (ts, tq) {
+                        (None, None) => true,
+                        (Some(a), Some(b)) => a == b,
+                        _ => false,
+                    }
+            }
+            (Pat::Map(a), Pat::Map(b)) => a == b,
+            (Pat::Or(a), Pat::Or(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl std::fmt::Display for Pat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Pat::Wild => f.write_str("_"),
+            Pat::Var(n) => f.write_str(n),
+            Pat::Lit(v) => write!(f, "{}", v),
+            Pat::List(ps, tail) => {
+                f.write_str("[")?;
+                for (i, p) in ps.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(" ")?;
+                    }
+                    write!(f, "{}", p)?;
+                }
+                if let Some(t) = tail {
+                    if !ps.is_empty() {
+                        f.write_str(" ")?;
+                    }
+                    write!(f, "| {}", t)?;
+                }
+                f.write_str("]")
+            }
+            Pat::Map(fields) => {
+                f.write_str("{")?;
+                for (i, name) in fields.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(" ")?;
+                    }
+                    f.write_str(name)?;
+                }
+                f.write_str("}")
+            }
+            Pat::Or(branches) => {
+                for (i, b) in branches.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(" | ")?;
+                    }
+                    write!(f, "{}", b)?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 pub struct Clause {
     pub name: Rc<str>,
+    /// Slot names kept for users that only need arity/scope: one entry per
+    /// pattern slot, `_` for a non-variable pattern.
     pub params: Vec<Rc<str>>,
+    /// Actual head patterns, one per slot (same length as `params`).
+    pub pats: Vec<Pat>,
     pub variadic: bool,
     pub guard: Option<Val>,
     pub body: Val,
@@ -491,23 +648,50 @@ pub fn prescan(toks: &[Token]) -> Result<Arities, Error> {
         let mut depth = 0i32;
         let mut params = 0usize;
         let mut variadic = false;
+        let mut alt = false;
         loop {
             let t = match toks.get(j) {
                 Some(t) => &t.tok,
                 None => return Ok(ar),
             };
             match t {
-                Tok::LParen => depth += 1,
-                Tok::RParen => {
+                Tok::Eof => return Ok(ar),
+                Tok::LParen | Tok::LBracket | Tok::LBrace => {
+                    if depth == 1 {
+                        // a new slot starts with `(`, `[` or `{`
+                        if !alt {
+                            params += 1;
+                        }
+                        alt = false;
+                    }
+                    depth += 1;
+                }
+                Tok::RParen | Tok::RBracket | Tok::RBrace => {
                     depth -= 1;
                     if depth == 0 {
                         j += 1;
                         break;
                     }
                 }
-                Tok::Name(_) if depth == 1 => params += 1,
-                Tok::Ellipsis if depth == 1 => variadic = true,
-                Tok::Eof => return Ok(ar),
+                _ if depth == 1 => match t {
+                    Tok::Name(_)
+                    | Tok::Underscore
+                    | Tok::Int(_)
+                    | Tok::Flt(_)
+                    | Tok::Str(_)
+                    | Tok::Key(_)
+                    | Tok::KwTrue
+                    | Tok::KwFalse
+                    | Tok::KwNil => {
+                        if !alt {
+                            params += 1;
+                        }
+                        alt = false;
+                    }
+                    Tok::Op("|") => alt = true,
+                    Tok::Ellipsis => variadic = true,
+                    _ => {}
+                },
                 _ => {}
             }
             j += 1;
@@ -612,7 +796,7 @@ impl Parser {
                 if matches!(self.at(2), Tok::LParen) {
                     self.bump(); // record
                     self.bump(); // имя
-                    let (fields, _variadic) = self.params()?;
+                    let (fields, _variadic) = self.name_params()?;
                     self.dot()?;
                     return Ok(Item::Record { name, fields, line });
                 }
@@ -624,7 +808,7 @@ impl Parser {
                 if matches!(self.at(2), Tok::LParen) {
                     self.bump(); // macro
                     self.bump(); // имя
-                    let (params, _variadic) = self.params()?;
+                    let (params, _variadic) = self.name_params()?;
                     if !matches!(self.peek(), Tok::Op("=")) {
                         return Err(
                             Error::new(ErrKind::Read, "expected `=` after the macro name")
@@ -672,7 +856,14 @@ impl Parser {
             }
             if matches!(self.at(1), Tok::LParen) && self.head_at() {
                 self.bump(); // name
-                let (params, variadic) = self.params()?;
+                let (pats, variadic) = self.pat_params()?;
+                let params: Vec<Rc<str>> = pats
+                    .iter()
+                    .map(|p| match p {
+                        Pat::Var(n) => n.clone(),
+                        _ => Rc::from("_"),
+                    })
+                    .collect();
                 if !matches!(self.peek(), Tok::Op("=")) {
                     return Err(
                         Error::new(ErrKind::Read, "expected `=` after the parameter list")
@@ -692,6 +883,7 @@ impl Parser {
                 return Ok(Item::Clause(Clause {
                     name,
                     params,
+                    pats,
                     variadic,
                     guard,
                     body,
@@ -713,8 +905,8 @@ impl Parser {
                 None => return false,
             };
             match t {
-                Tok::LParen => depth += 1,
-                Tok::RParen => {
+                Tok::LParen | Tok::LBracket | Tok::LBrace => depth += 1,
+                Tok::RParen | Tok::RBracket | Tok::RBrace => {
                     depth -= 1;
                     if depth == 0 {
                         k += 1;
@@ -729,7 +921,9 @@ impl Parser {
         matches!(self.toks.get(k).map(|t| &t.tok), Some(Tok::Op("=")))
     }
 
-    fn params(&mut self) -> Result<(Vec<Rc<str>>, bool), Error> {
+    /// Names-only parameter list: `record`, `macro`, lambdas. Patterns are
+    /// only allowed in clause heads.
+    fn name_params(&mut self) -> Result<(Vec<Rc<str>>, bool), Error> {
         let line = self.line();
         if !matches!(self.peek(), Tok::LParen) {
             return Err(Error::new(ErrKind::Read, "expected `(`").at(line));
@@ -772,6 +966,256 @@ impl Parser {
         Ok((params, variadic))
     }
 
+    // -------------------------------------------------------- head patterns
+
+    fn pat_err(&self, msg: &str, hint: &str) -> Error {
+        Error::new(ErrKind::Read, format!("E-PAT: {}", msg))
+            .at(self.line())
+            .hint(hint)
+    }
+
+    /// Clause head: a list of patterns, optionally ending with `...`.
+    fn pat_params(&mut self) -> Result<(Vec<Pat>, bool), Error> {
+        let line = self.line();
+        if !matches!(self.peek(), Tok::LParen) {
+            return Err(Error::new(ErrKind::Read, "expected `(`").at(line));
+        }
+        self.bump();
+        let mut pats = Vec::new();
+        let mut variadic = false;
+        loop {
+            while matches!(self.peek(), Tok::Comma) {
+                self.bump(); // commas are noise (R8)
+            }
+            match self.peek().clone() {
+                Tok::RParen => {
+                    self.bump();
+                    break;
+                }
+                Tok::Ellipsis => {
+                    variadic = true;
+                    self.bump();
+                }
+                Tok::Eof => {
+                    return Err(Error::new(ErrKind::Read, "unclosed parameter list")
+                        .at(line)
+                        .hint("close it with `)`"))
+                }
+                _ => pats.push(self.pat()?),
+            }
+        }
+        Ok((pats, variadic))
+    }
+
+    /// A full pattern, including top-level alternatives `a | b`.
+    /// Inside `[...]` the first `|` is the tail separator instead (S7).
+    fn pat(&mut self) -> Result<Pat, Error> {
+        let line = self.line();
+        let first = self.pat_atom()?;
+        if !matches!(self.peek(), Tok::Op("|")) {
+            return Ok(first);
+        }
+        let mut branches = vec![first];
+        while matches!(self.peek(), Tok::Op("|")) {
+            self.bump();
+            branches.push(self.pat_atom()?);
+        }
+        for b in &branches {
+            if !matches!(b, Pat::Lit(_) | Pat::Wild) {
+                return Err(self
+                    .pat_err(
+                        "alternatives `|` in v1 allow only literals and `_`",
+                        "write `f(0 | 1)` or `f(_)`; bind a name as a separate clause",
+                    )
+                    .at(line));
+            }
+        }
+        Ok(Pat::Or(branches))
+    }
+
+    /// One atomic pattern (no `|` alternatives).
+    fn pat_atom(&mut self) -> Result<Pat, Error> {
+        let line = self.line();
+        match self.peek().clone() {
+            Tok::Underscore => {
+                self.bump();
+                Ok(Pat::Wild)
+            }
+            Tok::KwTrue => {
+                self.bump();
+                Ok(Pat::Lit(Val::Bool(true)))
+            }
+            Tok::KwFalse => {
+                self.bump();
+                Ok(Pat::Lit(Val::Bool(false)))
+            }
+            Tok::KwNil => {
+                self.bump();
+                Ok(Pat::Lit(Val::Nil))
+            }
+            Tok::Int(i) => {
+                self.bump();
+                Ok(Pat::Lit(Val::Int(i)))
+            }
+            Tok::Flt(f) => {
+                self.bump();
+                Ok(Pat::Lit(Val::Flt(f)))
+            }
+            Tok::Str(s) => {
+                self.bump();
+                Ok(Pat::Lit(Val::Str(s)))
+            }
+            Tok::Key(k) => {
+                self.bump();
+                Ok(Pat::Lit(Val::Key(k)))
+            }
+            Tok::Name(n) => {
+                self.bump();
+                Ok(Pat::Var(n))
+            }
+            Tok::LBracket => self.list_pat(),
+            Tok::LBrace => self.map_pat(),
+            Tok::LParen => {
+                self.bump();
+                let p = self.pat()?;
+                if !matches!(self.peek(), Tok::RParen) {
+                    return Err(self
+                        .pat_err("unclosed grouped pattern", "close it with `)`")
+                        .at(line));
+                }
+                self.bump();
+                Ok(p)
+            }
+            other => Err(self
+                .pat_err(
+                    &format!("unexpected {:?} in a pattern", other),
+                    "patterns are names, `_`, literals, `[..]` lists or `{..}` maps",
+                )
+                .at(line)),
+        }
+    }
+
+    fn list_pat(&mut self) -> Result<Pat, Error> {
+        let line = self.line();
+        self.bump(); // [
+        let mut elems: Vec<Pat> = Vec::new();
+        let mut tail: Option<Box<Pat>> = None;
+        loop {
+            while matches!(self.peek(), Tok::Comma) {
+                self.bump();
+            }
+            match self.peek().clone() {
+                Tok::RBracket => {
+                    self.bump();
+                    break;
+                }
+                Tok::Eof => {
+                    return Err(self
+                        .pat_err("unclosed list pattern `[`", "close it with `]`")
+                        .at(line))
+                }
+                Tok::Op("|") => {
+                    self.bump();
+                    if elems.is_empty() {
+                        return Err(self
+                            .pat_err("a list tail needs a head before `|`", "write `[x | rest]`")
+                            .at(self.line()));
+                    }
+                    let tline = self.line();
+                    let t = match self.peek().clone() {
+                        Tok::Name(n) => {
+                            self.bump();
+                            Pat::Var(n)
+                        }
+                        Tok::Underscore => {
+                            self.bump();
+                            Pat::Wild
+                        }
+                        _ => {
+                            return Err(self
+                                .pat_err(
+                                    "list tail after `|` must be a name or `_`",
+                                    "write `[x | rest]` or `[x | _]`",
+                                )
+                                .at(tline))
+                        }
+                    };
+                    tail = Some(Box::new(t));
+                    while matches!(self.peek(), Tok::Comma) {
+                        self.bump();
+                    }
+                    if !matches!(self.peek(), Tok::RBracket) {
+                        return Err(self
+                            .pat_err(
+                                "only the tail may follow `|` in a list pattern",
+                                "alternatives belong to the whole slot: `f(0 | 1)`",
+                            )
+                            .at(self.line()));
+                    }
+                    self.bump();
+                    break;
+                }
+                _ => {
+                    // v1: no `|` alternatives inside list elements
+                    let p = self.pat_atom()?;
+                    if matches!(self.peek(), Tok::Op("|")) {
+                        // the loop head treats it as the tail separator; a
+                        // literal there fails the tail-name check with E-PAT
+                    }
+                    elems.push(p);
+                }
+            }
+        }
+        Ok(Pat::List(elems, tail))
+    }
+
+    fn map_pat(&mut self) -> Result<Pat, Error> {
+        let line = self.line();
+        self.bump(); // {
+        let mut fields: Vec<Rc<str>> = Vec::new();
+        loop {
+            while matches!(self.peek(), Tok::Comma) {
+                self.bump();
+            }
+            match self.peek().clone() {
+                Tok::RBrace => {
+                    self.bump();
+                    break;
+                }
+                Tok::Eof => {
+                    return Err(self
+                        .pat_err("unclosed map pattern `{`", "close it with `}`")
+                        .at(line))
+                }
+                Tok::Name(n) => {
+                    if fields.iter().any(|f| *f == n) {
+                        return Err(self
+                            .pat_err(
+                                &format!("duplicate field `{}` in a map pattern", n),
+                                "list each field once",
+                            )
+                            .at(self.line()));
+                    }
+                    fields.push(n);
+                    self.bump();
+                }
+                _ => {
+                    return Err(self
+                        .pat_err(
+                            "fields of `{}` are names, not expressions",
+                            "write `{x y}`; compare values in a `when` guard",
+                        )
+                        .at(self.line()))
+                }
+            }
+        }
+        Ok(Pat::Map(fields))
+    }
+
+    fn params(&mut self) -> Result<(Vec<Rc<str>>, bool), Error> {
+        self.name_params()
+    }
+
     fn dot(&mut self) -> Result<(), Error> {
         if matches!(self.peek(), Tok::Dot) {
             self.bump();
@@ -789,16 +1233,18 @@ impl Parser {
     // ------------------------------------------------------------ expressions
 
     fn expr(&mut self) -> Result<Val, Error> {
-        self.pipe()
+        self.or_expr()
     }
 
+    /// A pipe is tighter than a comparison (`xs|reduce(add 0) = 20` compares
+    /// the piped result) and looser than arithmetic (`a + b|c` pipes `a + b`).
     fn pipe(&mut self) -> Result<Val, Error> {
-        let mut left = self.or_expr()?;
+        let mut left = self.add_expr()?;
         while matches!(self.peek(), Tok::Op("|")) {
             self.bump();
             let saved = self.stage;
             self.stage = true;
-            let stage = self.or_expr();
+            let stage = self.add_expr();
             self.stage = saved;
             left = attach(left, stage?);
         }
@@ -826,14 +1272,14 @@ impl Parser {
     }
 
     fn cmp_expr(&mut self) -> Result<Val, Error> {
-        let left = self.add_expr()?;
+        let left = self.pipe()?;
         let op = match self.peek() {
             Tok::Op(o) if matches!(*o, "=" | "<" | "<=" | ">" | ">=") => Some(*o),
             _ => None,
         };
         if let Some(o) = op {
             self.bump();
-            let right = self.add_expr()?;
+            let right = self.pipe()?;
             return Ok(Val::list(vec![Val::sym(o), left, right]));
         }
         Ok(left)
@@ -1635,5 +2081,60 @@ mod tests {
     fn lexeme_counter_counts_tokens() {
         // fact ( n ) = n * fact ( n - 1 ) .
         assert_eq!(count_lexemes("fact(n) = 1 when n <= 1."), 11);
+    }
+
+    #[test]
+    fn pattern_heads_parse_into_patterns_and_keep_arity() {
+        let p = parse_ok("f(0 [x | r] {a b} _ 0 | 1) = x.");
+        match &p.items[0] {
+            Item::Clause(c) => {
+                assert_eq!(c.pats.len(), 5);
+                assert_eq!(c.params.len(), 5);
+                assert!(matches!(c.pats[0], Pat::Lit(Val::Int(0))));
+                assert!(matches!(&c.pats[1], Pat::List(ps, Some(_)) if ps.len() == 1));
+                assert!(matches!(&c.pats[2], Pat::Map(f) if f.len() == 2));
+                assert!(matches!(c.pats[3], Pat::Wild));
+                assert!(matches!(&c.pats[4], Pat::Or(b) if b.len() == 2));
+            }
+            _ => panic!("expected a clause"),
+        }
+        // an alternative chain is ONE slot, not several
+        let p = parse_ok("kind(0 | 1 | 2) = \"r\".");
+        match &p.items[0] {
+            Item::Clause(c) => assert_eq!(c.pats.len(), 1),
+            _ => panic!("expected a clause"),
+        }
+    }
+
+    #[test]
+    fn pattern_tail_is_name_or_wildcard_only() {
+        for bad in [
+            "f([x | 1]) = x.",
+            "f([| rest]) = rest.",
+            "f([x | rest extra]) = rest.",
+            "f({x 0}) = x.",
+            "f(0 | y) = y.",
+            "f({x x}) = x.",
+        ] {
+            let e = parse(bad).expect_err(bad);
+            assert!(e.msg.contains("E-PAT"), "{}: {}", bad, e.msg);
+            assert!(e.kind == ErrKind::Read);
+        }
+    }
+
+    #[test]
+    fn pipe_comparison_takes_the_whole_pipeline() {
+        assert_eq!(
+            body_of("r = xs|reduce(add 0) = 20."),
+            "(= reduce(add 0 xs) 20)"
+        );
+        assert_eq!(
+            body_of("r = 20 = xs|reduce(add 0)."),
+            "(= 20 reduce(add 0 xs))"
+        );
+        assert_eq!(
+            body_of("r = (xs|reduce(add 0)) / 2."),
+            "(/ reduce(add 0 xs) 2)"
+        );
     }
 }

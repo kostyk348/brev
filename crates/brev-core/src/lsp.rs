@@ -367,7 +367,7 @@ pub fn hover_text(text: &str, line: usize, character: usize) -> Option<String> {
         for item in &program.items {
             if let crate::parse::Item::Clause(c) = item {
                 if &*c.name == word {
-                    let params: Vec<String> = c.params.iter().map(|p| p.to_string()).collect();
+                    let params: Vec<String> = c.pats.iter().map(|p| p.to_string()).collect();
                     let tail = if c.variadic { " …" } else { "" };
                     return Some(format!(
                         "{}({}{}) — своя функция, {} клауз(ы) в файле",

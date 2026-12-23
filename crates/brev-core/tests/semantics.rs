@@ -1,10 +1,7 @@
 //! Pinned semantics for W1-fixes defects 3 and 4 (RESEARCH-ecosystem §1).
 //!
-//! Defect 3 — `attempt`: the two branches are asymmetric in the shipped
-//! runtime. The fix is a one-arm change in `eval.rs` (`"attempt" =>` match),
-//! which belongs to another wave, so the *current* behavior is pinned here
-//! and the symmetric target contract sits next to it, `#[ignore]`d until
-//! the eval.rs owner lands the change.
+//! Defect 3 — `attempt`: fixed in W2. Both branches now return the same
+//! symmetric map shape: success `{ok: v}`, failure `{err: e, code: kind}`.
 //!
 //! Defect 4 — integer division: `1 / 3 → 0` is real, deliberate Rust-style
 //! semantics (truncate toward zero, no auto-promotion). The semantics is
@@ -90,29 +87,33 @@ fn division_by_zero_is_a_catchable_runtime_error() {
 // ----------------------------------------------------------------- attempt
 
 #[test]
-fn attempt_shapes_pinned_before_the_symmetry_fix() {
-    // Defect 3, actual behavior: success is the value under "ok"; failure
-    // is a map WITHOUT "ok" carrying "error" and "code" — so `has("ok" r)`
-    // works as a success predicate only by accident of asymmetry.
+fn attempt_is_symmetric() {
+    // Symmetry fix: success is {ok: v}, failure is {err: e, code: ...}; both
+    // branches carry the same shape so `has("err" r)` is the failure test.
     let ok = run("r = attempt(\\() 42).\nhas(\"ok\" r).").unwrap();
     assert!(is_bool(&ok, true), "{ok:?}");
     let v = run("r = attempt(\\() 42).\nget(\"ok\" r).").unwrap();
     assert_eq!(as_int(&v), Some(42));
+    let no_err = run("r = attempt(\\() 42).\nhas(\"err\" r).").unwrap();
+    assert!(is_bool(&no_err, false), "{no_err:?}");
 
     let no_ok = run("r = attempt(\\() 1 / 0).\nhas(\"ok\" r).").unwrap();
     assert!(is_bool(&no_ok, false), "{no_ok:?}");
+    let has_err = run("r = attempt(\\() 1 / 0).\nhas(\"err\" r).").unwrap();
+    assert!(is_bool(&has_err, true), "{has_err:?}");
+    let msg = run("r = attempt(\\() 1 / 0).\nget(\"err\" r).").unwrap();
+    assert!(as_str(&msg).is_some(), "{msg:?}");
     let code = run("r = attempt(\\() 1 / 0).\nget(\"code\" r).").unwrap();
     assert_eq!(as_str(&code), Some("E-RUNTIME"));
 
     // IO errors are catchable; capability denials are not (verified above
     // by `caps` staying out of this file except where needed).
-    let src = "caps(:fs).\nr = attempt(\\() read(\"definitely-missing-file\")).\nhas(\"error\" r).";
+    let src = "caps(:fs).\nr = attempt(\\() read(\"definitely-missing-file\")).\nhas(\"err\" r).";
     let caught = run(src).unwrap();
     assert!(is_bool(&caught, true), "{caught:?}");
 }
 
 #[test]
-#[ignore = "defect 3 fix lives in eval.rs (\"attempt\" arm, owned by another wave); un-ignore and flip attempt_shapes_pinned_before_the_symmetry_fix when it lands"]
 fn attempt_symmetric_target_contract() {
     // RFC-full-language W1: both branches return the same form —
     // success {ok: v}, failure {err: e, code: ...}.

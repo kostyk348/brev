@@ -1,0 +1,31 @@
+# math_test.brev — тесты examples/lib/math.brev через load().
+# Запуск из корня репозитория: brev test examples/tests/math_test.brev
+caps(:fs).
+lib_dir = cond exists?("examples/lib/math.brev") then "examples/lib"
+  else cond exists?("../examples/lib/math.brev") then "../examples/lib"
+  else "../../examples/lib".
+load(lib_dir + "/math.brev").
+
+test_got("sum", sum(list(1 2 3)), 6).
+test_got("mean", mean(list(1 2 3 4)), 2.5).
+test_got("median_odd", median(list(3 1 2)), 2).
+test_got("median_even", median(list(4 1 2 3)), 2.5).
+test_got("median_one", median(list(7)), 7).
+test_got("clamp_low", clamp(-5 0 10), 0).
+test_got("clamp_mid", clamp(5 0 10), 5).
+test_got("clamp_high", clamp(15 0 10), 10).
+test_got("pow_int", pow_int(2 10), 1024).
+test_got("pow_int_zero", pow_int(5 0), 1).
+test_got("pow_int_negative", pow_int(2 (0 - 2)), 0.25).
+
+# sqrt/stddev через Ньютона — сравниваем с допуском, а не на равенство
+test sqrt_of_square() = approx(sqrt(144) 12).
+test sqrt_of_two() = approx(sqrt(2) 1.41421356).
+test sqrt_of_fraction() = approx(sqrt(0.25) 0.5).
+test sqrt_zero() = sqrt(0) = 0.
+test variance_classic() = approx(variance(list(2 4 4 4 5 5 7 9)) 4).
+test stddev_classic() = approx(stddev(list(2 4 4 4 5 5 7 9)) 2).
+
+# встроенные примитивы, на которых стоит модуль, остаются доступны
+test builtins_behind_the_module() = (floor(2.7) + ceil(2.1)) = 5.
+test_got("min_max_builtins", list(min(list(3 1 2)) max(list(3 1 2))), list(1 3)).
