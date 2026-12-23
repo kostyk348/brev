@@ -52,6 +52,7 @@ struct Opts {
     check_only: bool,
     fix: bool,
     types: bool,
+    relaxed: bool,
     no_vm: bool,
     out: Option<String>,
     positional: Vec<String>,
@@ -69,6 +70,7 @@ fn parse_opts(args: &[String]) -> Opts {
         check_only: false,
         fix: false,
         types: false,
+        relaxed: false,
         no_vm: false,
         out: None,
         positional: Vec::new(),
@@ -108,6 +110,7 @@ fn parse_opts(args: &[String]) -> Opts {
             "--check" => o.check_only = true,
             "--fix" => o.fix = true,
             "--types" => o.types = true,
+            "--relaxed" => o.relaxed = true,
             "--no-vm" => o.no_vm = true,
             other => o.positional.push(other.to_string()),
         }
@@ -389,6 +392,14 @@ fn cmd_watch(args: &[String]) -> i32 {
             Ok(p) => p,
             Err(e) => return (Vec::new(), Err(e)),
         };
+        // W3 hot reload: перепроверка типов на каждой загрузке со свежими
+        // переменными (typecheck — чистый whole-program вызов, stale-унификаций нет).
+        let mut report = check::check_with_base(&program, std::path::Path::new(&path).parent());
+        report.diags.extend(brev_core::types::typecheck(&program));
+        for d in &report.diags {
+            let at = d.line.map(|l| format!(":{}", l)).unwrap_or_default();
+            eprintln!("[check {}{}] {} — {}", d.code, at, path, d.msg);
+        }
         let names = program.top_names();
         (names, load(vm, &program, env))
     };
@@ -673,9 +684,13 @@ fn cmd_check(args: &[String]) -> i32 {
         }
     };
     let mut report = check::check(&program);
-    if o.types {
-        report.diags.extend(brev_core::types::typecheck(&program));
-    }
+    // W3: строгая линза типов по умолчанию (E-TYPE + E-DYN); relaxed — флаг.
+    let type_diags = if o.relaxed {
+        brev_core::types::typecheck_relaxed(&program)
+    } else {
+        brev_core::types::typecheck(&program)
+    };
+    report.diags.extend(type_diags);
     if o.fix && !report.missing_caps.is_empty() {
         let mut line = String::from("caps(");
         for (i, c) in report.missing_caps.iter().enumerate() {

@@ -20,6 +20,20 @@ pub fn format_program(p: &Program) -> String {
                 let names: Vec<String> = fields.iter().map(|f| f.to_string()).collect();
                 out.push_str(&format!("record {}({}).\n", name, names.join(" ")));
             }
+            Item::Variant { name, ctors, .. } => {
+                let parts: Vec<String> = ctors
+                    .iter()
+                    .map(|(ctor, params)| {
+                        if params.is_empty() {
+                            ctor.to_string()
+                        } else {
+                            let ps: Vec<String> = params.iter().map(|p| p.to_string()).collect();
+                            format!("{}({})", ctor, ps.join(" "))
+                        }
+                    })
+                    .collect();
+                out.push_str(&format!("variant {}({}).\n", name, parts.join(" ")));
+            }
             Item::Macro {
                 name,
                 params,
@@ -34,7 +48,7 @@ pub fn format_program(p: &Program) -> String {
             }
             Item::Clause(c) => {
                 out.push_str(&c.name);
-                pats_text(&c.pats, c.variadic, &mut out);
+                pats_text(&c.pats, c.variadic, c.relaxed, &mut out);
                 out.push_str(" = ");
                 expr(&c.body, 0, &mut out);
                 if let Some(g) = &c.guard {
@@ -81,7 +95,7 @@ pub fn dump_image(env: &Env) -> (String, Vec<String>) {
                 }
                 for cl in &c.clauses {
                     out.push_str(&c.name);
-                    pats_text(&cl.pats, cl.variadic, &mut out);
+                    pats_text(&cl.pats, cl.variadic, false, &mut out);
                     out.push_str(" = ");
                     expr(&cl.body, 0, &mut out);
                     if let Some(g) = &cl.guard {
@@ -102,13 +116,19 @@ pub fn dump_image(env: &Env) -> (String, Vec<String>) {
     (out, skipped)
 }
 
-fn pats_text(pats: &[crate::parse::Pat], variadic: bool, out: &mut String) {
+fn pats_text(pats: &[crate::parse::Pat], variadic: bool, relaxed: bool, out: &mut String) {
     out.push('(');
     for (i, p) in pats.iter().enumerate() {
         if i > 0 {
             out.push(' ');
         }
         out.push_str(&p.to_string());
+        if relaxed && i == 0 {
+            out.push_str(" :any");
+        }
+    }
+    if relaxed && pats.is_empty() {
+        out.push_str(":any");
     }
     if variadic {
         if !pats.is_empty() {
@@ -276,6 +296,29 @@ fn render(v: &Val) -> (String, u8) {
                 expr(&items[2], 0, &mut s);
                 s.push_str(" else ");
                 expr(&items[3], 0, &mut s);
+                return (s, 0);
+            }
+            if name == "case" && items.len() >= 3 {
+                let mut s = String::from("case ");
+                expr(&items[1], 0, &mut s);
+                for branch in &items[2..] {
+                    if let Val::List(parts) = branch {
+                        if let Some(Val::Sym(kind)) = parts.first() {
+                            if &**kind == "when" && parts.len() == 3 {
+                                s.push_str(" when ");
+                                expr(&parts[1], 0, &mut s);
+                                s.push_str(" then ");
+                                expr(&parts[2], 0, &mut s);
+                                continue;
+                            }
+                            if &**kind == "else" && parts.len() == 2 {
+                                s.push_str(" else ");
+                                expr(&parts[1], 0, &mut s);
+                                continue;
+                            }
+                        }
+                    }
+                }
                 return (s, 0);
             }
             if name == "quote" && items.len() == 2 {

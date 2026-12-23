@@ -17,11 +17,7 @@ med_left(s) = len(s) / 2 - 1.
 med_right(s) = len(s) / 2.
 
 # дисперсия по генеральной совокупности, деление на len(xs).
-# Среднее считается ДО лямбды и передаётся параметром: тело лямбды не зовёт
-# пользовательских функций, поэтому свежий образ не выделяет ей место вызова
-# (иначе inline-кеш места 0 делится с местами вызовов скомпилированных функций).
-variance(xs) = variance_m(xs mean(xs)).
-variance_m(xs m) = reduce((\(acc x) acc + (x - m) * (x - m)) 0 xs) / len(xs).
+variance(xs) = reduce((\(acc x) acc + (x - mean(xs)) * (x - mean(xs))) 0 xs) / len(xs).
 stddev(xs) = sqrt(variance(xs)).
 
 # сравнение с допуском — для тестов над float-результатами
@@ -36,7 +32,7 @@ clamp(x lo hi) = x.
 # отрицательный показатель вынесен в flipped(), иначе жадный аргумент съест `b - e`
 pow_int(b e) = 1 when e = 0.
 pow_int(b e) = b * pow_int(b e - 1) when e > 0.
-pow_int(b e) = 1.0 / pow_int(b flipped(e)) when e < 0.
+pow_int(b e) = 1.0 / pow_int(b flipped(e)).
 flipped(e) = 0 - e.
 
 # sqrt без примитива: 50 итераций Ньютона сходятся для glue-размеров;

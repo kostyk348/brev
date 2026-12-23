@@ -135,6 +135,9 @@ fn emit(
             Ok(())
         }
         Val::Sym(name) => {
+            if vm.variant_ctor(name).is_some() {
+                return Err(Unsupported(format!("вариант `{name}`")));
+            }
             if let Some(index) = params.iter().position(|p| p == &**name) {
                 code.push(Instr::Local(index as u16));
                 Ok(())
@@ -247,6 +250,9 @@ fn emit(
                     if macros.iter().any(|m| m == name) {
                         return Err(Unsupported(format!("вызов макроса `{name}`")));
                     }
+                    if vm.variant_ctor(name).is_some() {
+                        return Err(Unsupported(format!("конструктор варианта `{name}`")));
+                    }
                     match crate::eval::builtin_index(name) {
                         Some(index) => {
                             // Суперинструкция: два операнда уже лежат стеком,
@@ -288,7 +294,7 @@ fn emit(
 fn is_interpreter_only(name: &str) -> bool {
     matches!(
         name,
-        "lambda" | "caps" | "dbg" | "try" | "quote" | "quasiquote" | "unquote"
+        "lambda" | "caps" | "dbg" | "try" | "quote" | "quasiquote" | "unquote" | "case"
     )
 }
 
@@ -299,22 +305,30 @@ fn is_interpreter_only(name: &str) -> bool {
 /// может пережить создавшую его VM (fresh VM поверх живого образа): чужой или
 /// пустой стол мест — это просто вызов без кеша, не паника.
 fn call_target(vm: &mut Vm, site: u32, name: &str, env: &value::Env) -> Option<Val> {
-    if site != NO_SITE && (site as usize) < vm.call_ics.len() {
-        let hit = {
-            let ic = &vm.call_ics[site as usize];
+    if site != NO_SITE {
+        let hit = vm.call_ics.get(&site).and_then(|ic| {
             if ic.epoch == vm.def_epoch {
                 ic.target.clone()
             } else {
                 None
             }
-        };
+        });
         if hit.is_some() {
             return hit;
         }
         let resolved = value::lookup(env, name);
-        let ic = &mut vm.call_ics[site as usize];
-        ic.epoch = vm.def_epoch;
-        ic.target = resolved.clone();
+        if let Some(ic) = vm.call_ics.get_mut(&site) {
+            ic.epoch = vm.def_epoch;
+            ic.target = resolved.clone();
+        } else if vm.call_ics.len() < crate::eval::IC_CAP {
+            vm.call_ics.insert(
+                site,
+                crate::eval::CallIC {
+                    epoch: vm.def_epoch,
+                    target: resolved.clone(),
+                },
+            );
+        }
         return resolved;
     }
     value::lookup(env, name)

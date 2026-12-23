@@ -51,8 +51,12 @@ pub struct Vm {
     pub macros: Vec<(String, Vec<String>, Val)>,
     /// Объявленные записи: имя → поля (в порядке объявления).
     pub records: Vec<(String, Vec<String>)>,
-    /// Inline-кеши мест вызовов, индекс = номер места (PERF §3).
-    pub call_ics: Vec<CallIC>,
+    /// Объявленные варианты: сумма → конструкторы (имя, арность).
+    pub variants: Vec<(String, Vec<(String, usize)>)>,
+    /// Inline-кеши мест вызовов (PERF §3). Ключ — глобально уникальный номер
+    /// места вызова на код-объект: свежий VM поверх живого образа не делит
+    /// номера с уже скомпилированными клаузами.
+    pub call_ics: HashMap<u32, CallIC>,
     /// Эпоха загрузки: инвалидирует inline-кеши при любой перезаписи образа.
     pub def_epoch: u64,
 }
@@ -79,7 +83,8 @@ impl Vm {
             loaded: Vec::new(),
             macros: Vec::new(),
             records: Vec::new(),
-            call_ics: Vec::new(),
+            variants: Vec::new(),
+            call_ics: HashMap::new(),
             // Эпоха начинается с 1: незаполненный кеш (epoch 0) всегда промах.
             def_epoch: 1,
             rng: 0x2545_F491_4F6C_DD1D,
@@ -102,6 +107,27 @@ impl Vm {
             .collect()
     }
 
+    /// Конструктор варианта: `(имя суммы, арность)` по имени конструктора.
+    pub fn variant_ctor(&self, name: &str) -> Option<(String, usize)> {
+        for (sum, ctors) in &self.variants {
+            for (ctor, arity) in ctors {
+                if ctor == name {
+                    return Some((sum.clone(), *arity));
+                }
+            }
+        }
+        None
+    }
+
+    /// Все конструкторы суммы (в порядке объявления).
+    pub fn variant_ctors(&self, sum: &str) -> Vec<(String, usize)> {
+        self.variants
+            .iter()
+            .find(|(s, _)| s == sum)
+            .map(|(_, ctors)| ctors.clone())
+            .unwrap_or_default()
+    }
+
     #[inline]
     pub(crate) fn tick(&mut self) -> Result<(), Error> {
         if self.fuel != 0 {
@@ -116,17 +142,29 @@ impl Vm {
     }
 }
 
+/// Глобальный счётчик мест вызовов: id уникален на код-объект, поэтому код,
+/// скомпилированный одной VM, не сталкивается с местом, выделенным лямбдой в
+/// свежей VM (`brev test` переиспользует образ-шаблон).
+static NEXT_CALL_SITE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// Выделить номер места вызова для inline-кеша (PERF §3). После `IC_CAP`
 /// места остаются динамическими (`NO_SITE`) — корректность не зависит от лимита.
 pub(crate) fn alloc_call_site(vm: &mut Vm) -> u32 {
     if vm.call_ics.len() >= IC_CAP {
         return crate::bytecode::NO_SITE;
     }
-    vm.call_ics.push(CallIC {
-        epoch: 0,
-        target: None,
-    });
-    (vm.call_ics.len() - 1) as u32
+    let id = NEXT_CALL_SITE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if id == crate::bytecode::NO_SITE {
+        return crate::bytecode::NO_SITE;
+    }
+    vm.call_ics.insert(
+        id,
+        CallIC {
+            epoch: 0,
+            target: None,
+        },
+    );
+    id
 }
 
 thread_local! {
@@ -183,16 +221,31 @@ pub fn load(vm: &mut Vm, program: &Program, env: &Env) -> Result<Val, Error> {
     // Любая перезапись образа инвалидирует все inline-кеши вызовов: прежний
     // резолв мог указывать на старую клаузу (hot reload, docs/PERF.md §3).
     vm.def_epoch += 1;
+    // Варианты устанавливаем до компиляции клауз: компилятор и разбор
+    // шаблонов должны знать нулевые конструкторы.
+    for item in &program.items {
+        if let Item::Variant { name, ctors, .. } = item {
+            let name = name.to_string();
+            let ctors: Vec<(String, usize)> = ctors
+                .iter()
+                .map(|(c, params)| (c.to_string(), params.len()))
+                .collect();
+            vm.variants.retain(|(existing, _)| existing != &name);
+            vm.variants.push((name, ctors));
+            vm.def_epoch += 1;
+        }
+    }
     let mut groups: Vec<(Rc<str>, Vec<FnClause>)> = Vec::new();
     for item in &program.items {
         if let Item::Clause(c) = item {
+            let pats: Vec<Pat> = c.pats.iter().map(|p| normalize_pat(p, vm)).collect();
             // BREV_NO_VM=1 отключает байткод: нужен для дифтеста «VM = дерево».
             // Паттерн-голова (не простые имена) тоже идёт по дереву: локальные
             // индексы байткода — это позиции аргументов, а не связанные имена.
-            let compiled = if vm.vm_disabled || !pats_simple(&c.pats) {
+            let compiled = if vm.vm_disabled || !pats_simple(&pats) {
                 None
             } else {
-                let names: Vec<String> = pat_binding_names(&c.pats);
+                let names: Vec<String> = pat_binding_names(&pats);
                 let macros: Vec<String> =
                     vm.macros.iter().map(|(name, _, _)| name.clone()).collect();
                 crate::bytecode::compile(&c.body, &names, &macros, vm)
@@ -202,7 +255,7 @@ pub fn load(vm: &mut Vm, program: &Program, env: &Env) -> Result<Val, Error> {
             let fc = FnClause {
                 code: compiled,
                 params: c.params.clone(),
-                pats: c.pats.clone(),
+                pats,
                 variadic: c.variadic,
                 guard: c.guard.clone(),
                 body: c.body.clone(),
@@ -259,9 +312,34 @@ pub fn load(vm: &mut Vm, program: &Program, env: &Env) -> Result<Val, Error> {
                 vm.def_epoch += 1;
             }
             Item::Clause(_) => {}
+            Item::Variant { .. } => {}
         }
     }
     Ok(last)
+}
+
+/// Нулевой конструктор в шаблоне (`when none`, `f(none)`) парсер видит как
+/// `Var("none")`; после объявления варианта это конструктор, а не переменная.
+fn normalize_pat(p: &Pat, vm: &Vm) -> Pat {
+    match p {
+        Pat::Var(name) => {
+            if let Some((_, 0)) = vm.variant_ctor(name) {
+                Pat::Ctor(name.clone(), Vec::new())
+            } else {
+                Pat::Var(name.clone())
+            }
+        }
+        Pat::List(items, tail) => Pat::List(
+            items.iter().map(|i| normalize_pat(i, vm)).collect(),
+            tail.as_ref().map(|t| Box::new(normalize_pat(t, vm))),
+        ),
+        Pat::Or(items) => Pat::Or(items.iter().map(|i| normalize_pat(i, vm)).collect()),
+        Pat::Ctor(name, args) => Pat::Ctor(
+            name.clone(),
+            args.iter().map(|a| normalize_pat(a, vm)).collect(),
+        ),
+        other => other.clone(),
+    }
 }
 
 pub fn eval(vm: &mut Vm, form: &Val, env: &Env) -> Result<Val, Error> {
@@ -273,10 +351,15 @@ pub fn eval(vm: &mut Vm, form: &Val, env: &Env) -> Result<Val, Error> {
             // same name still shadows them, because the environment wins.
             None => match builtin_index(s) {
                 Some(i) => Ok(Val::Builtin(i)),
-                None => Err(
-                    Error::new(ErrKind::Unbound, format!("unbound name `{}`", s))
-                        .hint(format!("define it first: {} = ... .", s)),
-                ),
+                None => {
+                    if let Some((_, 0)) = vm.variant_ctor(s) {
+                        return Ok(Val::Sym(s.clone()));
+                    }
+                    Err(
+                        Error::new(ErrKind::Unbound, format!("unbound name `{}`", s))
+                            .hint(format!("define it first: {} = ... .", s)),
+                    )
+                }
             },
         },
         Val::List(items) => {
@@ -308,6 +391,37 @@ pub fn eval(vm: &mut Vm, form: &Val, env: &Env) -> Result<Val, Error> {
                         params.iter().cloned().zip(forms.iter().cloned()).collect();
                     let expanded = expand(&template, &bindings)?;
                     return eval(vm, &expanded, env);
+                }
+            }
+            if let Val::Sym(name) = &items[0] {
+                // Конструктор варианта: `some(3)` → `(some 3)`, нулевой `none`
+                // остаётся символом. Проверяется по таблице вариантов образа.
+                if let Some((sum, arity)) = vm.variant_ctor(name) {
+                    if arity == 0 && items.len() == 1 {
+                        return Ok(Val::Sym(name.clone()));
+                    }
+                    if items.len() - 1 != arity {
+                        return Err(Error::new(
+                            ErrKind::Arity,
+                            format!(
+                                "constructor `{}` of {} expects {} argument(s), got {}",
+                                name,
+                                sum,
+                                arity,
+                                items.len() - 1
+                            ),
+                        )
+                        .hint(format!(
+                            "variant {}: {}(x) — one argument per field",
+                            sum, name
+                        )));
+                    }
+                    let mut out = Vec::with_capacity(items.len());
+                    out.push(Val::Sym(name.clone()));
+                    for form in &items[1..] {
+                        out.push(eval(vm, form, env)?);
+                    }
+                    return Ok(Val::list(out));
                 }
             }
             if let Val::Sym(name) = &items[0] {
@@ -351,6 +465,7 @@ fn special(vm: &mut Vm, name: &str, args: &[Val], env: &Env) -> Option<Result<Va
         "quote" => quote_form(args),
         "if" => if_form(vm, args, env),
         "cond" => cond_form(vm, args, env),
+        "case" => case_form(vm, args, env),
         // `\`form` вне определения макроса: строит данные, вычисляя `,expr`.
         "quasiquote" => quasi_value(vm, &args[0], env),
         "lambda" => lambda_form(vm, args, env),
@@ -421,6 +536,112 @@ fn if_form(vm: &mut Vm, args: &[Val], env: &Env) -> Result<Val, Error> {
         eval(vm, &args[2], env)
     } else {
         Ok(Val::Nil)
+    }
+}
+
+/// `case subject when <pat> then <body> ... [else <body>]` (W3).
+fn case_form(vm: &mut Vm, args: &[Val], env: &Env) -> Result<Val, Error> {
+    let Some(scrut_form) = args.first() else {
+        return Err(arity_err("case", 2, 0).hint("case v when some(x) then x when none then 0"));
+    };
+    let subject = eval(vm, scrut_form, env)?;
+    for branch in &args[1..] {
+        let Val::List(parts) = branch else {
+            continue;
+        };
+        let Some(Val::Sym(kind)) = parts.first() else {
+            continue;
+        };
+        if &**kind == "else" {
+            if let Some(body) = parts.get(1) {
+                return eval(vm, body, env);
+            }
+            continue;
+        }
+        if &**kind == "when" && parts.len() >= 3 {
+            let mut binds: Vec<(Rc<str>, Val)> = Vec::new();
+            if match_case_pat(vm, &parts[1], &subject, &mut binds)? {
+                let child = value::Scope::child(Some(env.clone()));
+                for (name, val) in binds {
+                    value::define_rc(&child, name, val);
+                }
+                return eval(vm, &parts[2], &child);
+            }
+        }
+    }
+    Ok(Val::Nil)
+}
+
+/// Сопоставить паттерн ветки `case` (данные: `_`, имя-переменная, символ
+/// нулевого конструктора, список `(ctor arg ...)`, литерал) со значением.
+fn match_case_pat(
+    vm: &Vm,
+    pat: &Val,
+    val: &Val,
+    binds: &mut Vec<(Rc<str>, Val)>,
+) -> Result<bool, Error> {
+    match pat {
+        Val::Sym(name) if &**name == "_" => Ok(true),
+        Val::Sym(name) => {
+            if let Some((sum, arity)) = vm.variant_ctor(name) {
+                if arity == 0 {
+                    let ok = match val {
+                        Val::Sym(s) => s == name,
+                        Val::List(items) => {
+                            items.len() == 1 && matches!(&items[0], Val::Sym(s) if s == name)
+                        }
+                        _ => false,
+                    };
+                    return Ok(ok);
+                }
+                let _ = sum;
+                return Ok(false);
+            }
+            if let Some((_, prev)) = binds.iter().find(|(k, _)| k == name) {
+                Ok(value::val_eq(prev, val))
+            } else {
+                binds.push((name.clone(), val.clone()));
+                Ok(true)
+            }
+        }
+        Val::List(items) if !items.is_empty() => {
+            let Val::Sym(ctor) = &items[0] else {
+                return Ok(false);
+            };
+            let args = &items[1..];
+            let Some((sum, arity)) = vm.variant_ctor(ctor) else {
+                return Ok(false);
+            };
+            if arity != args.len() {
+                return Err(Error::new(
+                    ErrKind::Arity,
+                    format!(
+                        "constructor `{}` of {} expects {} argument(s), got {}",
+                        ctor,
+                        sum,
+                        arity,
+                        args.len()
+                    ),
+                ));
+            }
+            match val {
+                Val::List(vals) if vals.len() == args.len() + 1 => {
+                    match &vals[0] {
+                        Val::Sym(head) if head == ctor => {}
+                        _ => return Ok(false),
+                    }
+                    for (p, v) in args.iter().zip(vals.iter().skip(1)) {
+                        if !match_case_pat(vm, p, v, binds)? {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                }
+                Val::Sym(s) if arity == 0 && s == ctor => Ok(true),
+                _ => Ok(false),
+            }
+        }
+        other => Ok(value::val_eq(other, val)),
     }
 }
 
@@ -586,6 +807,7 @@ fn pat_has_repeat(pats: &[Pat]) -> bool {
                 rep
             }
             Pat::Or(bs) => bs.iter().any(|b| walk(b, seen)),
+            Pat::Ctor(_, args) => args.iter().any(|a| walk(a, seen)),
         }
     }
     let mut seen = Vec::new();
@@ -657,6 +879,33 @@ fn bind_pat(env: &Env, pat: &Pat, val: &Val) -> bool {
             true
         }
         Pat::Or(branches) => branches.iter().any(|b| bind_pat(env, b, val)),
+        Pat::Ctor(name, args) => {
+            if args.is_empty() {
+                return match val {
+                    Val::Sym(s) => s == name,
+                    Val::List(items) => {
+                        items.len() == 1 && matches!(&items[0], Val::Sym(s) if s == name)
+                    }
+                    _ => false,
+                };
+            }
+            let Val::List(items) = val else {
+                return false;
+            };
+            if items.len() != args.len() + 1 {
+                return false;
+            }
+            match &items[0] {
+                Val::Sym(head) if head == name => {}
+                _ => return false,
+            }
+            for (pat, v) in args.iter().zip(items.iter().skip(1)) {
+                if !bind_pat(env, pat, v) {
+                    return false;
+                }
+            }
+            true
+        }
     }
 }
 
@@ -704,6 +953,8 @@ pub enum Ctor {
     NilList,
     /// Non-empty list: head, tail.
     Cons,
+    /// Вариант: имя конструктора и арность.
+    Variant(String, usize),
 }
 
 #[derive(Debug)]
@@ -738,12 +989,23 @@ enum NPat {
     Nil,
     Cons(Box<NPat>, Box<NPat>),
     Map(Vec<Rc<str>>),
+    Ctor(String, Vec<NPat>),
 }
 
 fn npat_alts(p: &Pat) -> Vec<NPat> {
     match p {
         Pat::Wild | Pat::Var(_) => vec![NPat::Wild],
         Pat::Lit(v) => vec![NPat::Lit(v.clone())],
+        Pat::Ctor(name, args) => vec![NPat::Ctor(
+            name.to_string(),
+            args.iter()
+                .map(|a| match a {
+                    Pat::Wild | Pat::Var(_) => NPat::Wild,
+                    Pat::Lit(v) => NPat::Lit(v.clone()),
+                    _ => NPat::Wild,
+                })
+                .collect(),
+        )],
         Pat::List(ps, tail) => {
             let mut tail_alts = match tail {
                 Some(t) => npat_alts(t),
@@ -812,6 +1074,7 @@ fn npat_head_eq(a: &NPat, b: &NPat) -> bool {
         (NPat::Nil, NPat::Nil) => true,
         (NPat::Cons(_, _), NPat::Cons(_, _)) => true,
         (NPat::Map(x), NPat::Map(y)) => x == y,
+        (NPat::Ctor(a, xs), NPat::Ctor(b, ys)) => a == b && xs.len() == ys.len(),
         _ => false,
     }
 }
@@ -939,6 +1202,14 @@ fn build_rows(rows: &[Row], cols: usize) -> Tree {
                     ctors.push(Ctor::Cons);
                 }
             }
+            NPat::Ctor(name, args) => {
+                if !ctors
+                    .iter()
+                    .any(|c| matches!(c, Ctor::Variant(n, a) if n == name && *a == args.len()))
+                {
+                    ctors.push(Ctor::Variant(name.clone(), args.len()));
+                }
+            }
             _ => {}
         }
     }
@@ -946,6 +1217,7 @@ fn build_rows(rows: &[Row], cols: usize) -> Tree {
     for c in &ctors {
         let arity = match c {
             Ctor::Cons => 2,
+            Ctor::Variant(_, n) => *n,
             _ => 0,
         };
         let mut spec = Vec::new();
@@ -960,6 +1232,20 @@ fn build_rows(rows: &[Row], cols: usize) -> Tree {
                 (NPat::Wild, Ctor::Cons) => {
                     nr.pats[j] = NPat::Wild;
                     nr.pats.insert(j + 1, NPat::Wild);
+                    spec.push(nr);
+                }
+                (NPat::Wild, Ctor::Variant(_, arity)) => {
+                    nr.pats.remove(j);
+                    for k in 0..*arity {
+                        nr.pats.insert(j + k, NPat::Wild);
+                    }
+                    spec.push(nr);
+                }
+                (NPat::Ctor(name, args), Ctor::Variant(n, _)) if name == n => {
+                    nr.pats.remove(j);
+                    for (k, a) in args.iter().enumerate() {
+                        nr.pats.insert(j + k, a.clone());
+                    }
                     spec.push(nr);
                 }
                 (NPat::Lit(v), Ctor::Lit(w)) if value::val_eq(v, w) => {
@@ -1008,6 +1294,39 @@ fn run_clause(vm: &mut Vm, cl: &FnClause, args: &[Val], call_env: &Env) -> Resul
         },
         None => eval(vm, &cl.body, call_env),
     }
+}
+
+/// Специализация строки матрицы под выбранный конструктор: заменить колонку
+/// `col` связанными подзначениями. `None` — конструктор не совпал.
+fn switch_subjects(ctor: &Ctor, v: &Val, subjects: &[Val], col: usize) -> Option<Vec<Val>> {
+    let mut next = subjects.to_vec();
+    match (ctor, v) {
+        (Ctor::Lit(l), _) if value::val_eq(l, v) => {
+            next.remove(col);
+        }
+        (Ctor::NilList, Val::List(items)) if items.is_empty() => {
+            next.remove(col);
+        }
+        (Ctor::Cons, Val::List(items)) if !items.is_empty() => {
+            next.remove(col);
+            next.insert(col, items[0].clone());
+            next.insert(col + 1, Val::list(items[1..].to_vec()));
+        }
+        (Ctor::Variant(name, arity), Val::Sym(s)) if *arity == 0 && &**s == name.as_str() => {
+            next.remove(col);
+        }
+        (Ctor::Variant(name, arity), Val::List(items))
+            if items.len() == *arity + 1
+                && matches!(&items[0], Val::Sym(h) if &**h == name.as_str()) =>
+        {
+            next.remove(col);
+            for (k, item) in items.iter().skip(1).enumerate() {
+                next.insert(col + k, item.clone());
+            }
+        }
+        _ => return None,
+    }
+    Some(next)
 }
 
 fn eval_tree(
@@ -1074,25 +1393,9 @@ fn eval_tree(
                 return eval_tree(vm, c, default, subjects, args);
             };
             for (ctor, sub) in cases {
-                let mut next: Vec<Val>;
-                match (ctor, v) {
-                    (Ctor::Lit(l), _) if value::val_eq(l, v) => {
-                        next = subjects.to_vec();
-                        next.remove(*col);
-                    }
-                    (Ctor::NilList, Val::List(items)) if items.is_empty() => {
-                        next = subjects.to_vec();
-                        next.remove(*col);
-                    }
-                    (Ctor::Cons, Val::List(items)) if !items.is_empty() => {
-                        next = subjects.to_vec();
-                        next.remove(*col);
-                        next.insert(*col, items[0].clone());
-                        next.insert(*col + 1, Val::list(items[1..].to_vec()));
-                    }
-                    _ => continue,
+                if let Some(next) = switch_subjects(ctor, v, subjects, *col) {
+                    return eval_tree(vm, c, sub, &next, args);
                 }
-                return eval_tree(vm, c, sub, &next, args);
             }
             let mut next = subjects.to_vec();
             if *col < next.len() {
@@ -2617,6 +2920,43 @@ len(glob("src\\*.rs"))."#;
         // привязка тоже перезаписывает имя в образе → та же инвалидация
         run(&mut vm, &env, "f(x) = x * 4.\n").unwrap();
         assert_eq!(run(&mut vm, &env, "call().").unwrap().to_string(), "4");
+    }
+
+    #[test]
+    fn fresh_vm_shares_code_without_call_site_collision() {
+        // W3 баг inline-кеша: код из образа-шаблона и лямбда, скомпилированная
+        // в свежей VM, не должны делить номер места вызова. Раньше обе получали
+        // site 0 → вызов mean() внутри лямбды резолвился в mean() же → E-DEPTH 512.
+        let mut vm1 = Vm::new();
+        let env1 = value::Scope::child(None);
+        run(
+            &mut vm1,
+            &env1,
+            "sum(xs) = reduce(add 0 xs).\n\
+             mean(xs) = sum(xs) * 1.0 / len(xs).\n\
+             variance(xs) = reduce((\\(acc x) acc + (x - mean(xs)) * (x - mean(xs))) 0 xs) / len(xs).\n",
+        )
+        .unwrap();
+        let mut vm2 = Vm::new();
+        let env2 = value::Scope::child(Some(env1.clone()));
+        let v = run(&mut vm2, &env2, "variance(list(1 2 3 4)).").unwrap();
+        assert_eq!(v.to_string(), "1.25");
+    }
+
+    #[test]
+    fn variants_and_case_agree_between_vm_and_tree() {
+        let source = "variant Opt(some(x) none).\n\
+            unwrap_or(v d) = case v when some(x) then x when none then d.\n\
+            is_some(some(_)) = true.\n\
+            is_some(none) = false.\n\
+            list(unwrap_or(some(41) 0) unwrap_or(none 7) is_some(some(1)) is_some(none)).";
+        let (mut vm_a, env_a) = fresh();
+        let a = run(&mut vm_a, &env_a, source).unwrap();
+        let (mut vm_b, env_b) = fresh();
+        vm_b.vm_disabled = true;
+        let b = run(&mut vm_b, &env_b, source).unwrap();
+        assert_eq!(a.to_string(), b.to_string());
+        assert_eq!(a.to_string(), "(41 7 true false)");
     }
 
     #[test]

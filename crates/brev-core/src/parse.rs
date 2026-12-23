@@ -351,6 +351,8 @@ pub enum Pat {
     Map(Vec<Rc<str>>),
     /// `p | q` — alternatives (v1: literals and `_` only).
     Or(Vec<Pat>),
+    /// `ctor(p ...)` — variant constructor pattern (W3).
+    Ctor(Rc<str>, Vec<Pat>),
 }
 
 impl Pat {
@@ -375,6 +377,11 @@ impl Pat {
             Pat::Or(branches) => {
                 for b in branches {
                     b.bindings(out);
+                }
+            }
+            Pat::Ctor(_, args) => {
+                for a in args {
+                    a.bindings(out);
                 }
             }
         }
@@ -403,6 +410,7 @@ impl PartialEq for Pat {
             }
             (Pat::Map(a), Pat::Map(b)) => a == b,
             (Pat::Or(a), Pat::Or(b)) => a == b,
+            (Pat::Ctor(a, xs), Pat::Ctor(b, ys)) => a == b && xs == ys,
             _ => false,
         }
     }
@@ -449,6 +457,20 @@ impl std::fmt::Display for Pat {
                 }
                 Ok(())
             }
+            Pat::Ctor(name, args) => {
+                f.write_str(name)?;
+                if !args.is_empty() {
+                    f.write_str("(")?;
+                    for (i, a) in args.iter().enumerate() {
+                        if i > 0 {
+                            f.write_str(" ")?;
+                        }
+                        write!(f, "{}", a)?;
+                    }
+                    f.write_str(")")?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -464,6 +486,8 @@ pub struct Clause {
     pub guard: Option<Val>,
     pub body: Val,
     pub line: u32,
+    /// Эскейп-хатч строгой линзы: `f(x :any) = ...` — клауза вне проверки.
+    pub relaxed: bool,
 }
 
 pub enum Item {
@@ -473,6 +497,12 @@ pub enum Item {
     Record {
         name: Rc<str>,
         fields: Vec<Rc<str>>,
+        line: u32,
+    },
+    /// `variant Opt(some(x) none).` — сумма типов: конструкторы с полями.
+    Variant {
+        name: Rc<str>,
+        ctors: Vec<(Rc<str>, Vec<Rc<str>>)>,
         line: u32,
     },
     /// `macro name(p1 p2) = `template.` — шаблон с квазицитированием:
@@ -511,6 +541,7 @@ impl Program {
                 Item::Clause(c) => out.push(c.name.to_string()),
                 Item::Macro { name, .. } => out.push(name.to_string()),
                 Item::Record { name, .. } => out.push(name.to_string()),
+                Item::Variant { name, .. } => out.push(name.to_string()),
                 Item::Binding { name, .. } => out.push(name.to_string()),
                 Item::Expr(_) => {}
             }
@@ -658,8 +689,18 @@ pub fn prescan(toks: &[Token]) -> Result<Arities, Error> {
                 Tok::Eof => return Ok(ar),
                 Tok::LParen | Tok::LBracket | Tok::LBrace => {
                     if depth == 1 {
-                        // a new slot starts with `(`, `[` or `{`
-                        if !alt {
+                        // a new slot starts with `(`, `[` or `{`, unless `(`
+                        // attaches to a constructor pattern: `f(some(_))`
+                        let attaches = matches!(t, Tok::LParen)
+                            && matches!(
+                                toks.get(j.wrapping_sub(1)).map(|x| &x.tok),
+                                Some(Tok::Name(_))
+                                    | Some(Tok::Underscore)
+                                    | Some(Tok::RParen)
+                                    | Some(Tok::RBracket)
+                                    | Some(Tok::RBrace)
+                            );
+                        if !attaches && !alt {
                             params += 1;
                         }
                         alt = false;
@@ -674,6 +715,9 @@ pub fn prescan(toks: &[Token]) -> Result<Arities, Error> {
                     }
                 }
                 _ if depth == 1 => match t {
+                    Tok::Key(k) if &**k == "any" => {
+                        // `:any` — аннотация клаузы, а не новый слот шаблона
+                    }
                     Tok::Name(_)
                     | Tok::Underscore
                     | Tok::Int(_)
@@ -790,6 +834,100 @@ impl Parser {
 
     fn item(&mut self) -> Result<Item, Error> {
         let line = self.line();
+        // `variant Opt(some(x) none).` — объявление суммы типов (W3).
+        if matches!(self.peek(), Tok::Name(n) if &**n == "variant") {
+            if let Tok::Name(name) = self.at(1).clone() {
+                if matches!(self.at(2), Tok::LParen) {
+                    self.bump(); // variant
+                    self.bump(); // имя суммы
+                    self.bump(); // (
+                    let mut ctors: Vec<(Rc<str>, Vec<Rc<str>>)> = Vec::new();
+                    loop {
+                        while matches!(self.peek(), Tok::Comma) {
+                            self.bump();
+                        }
+                        match self.peek().clone() {
+                            Tok::RParen => {
+                                self.bump();
+                                break;
+                            }
+                            Tok::Name(ctor) => {
+                                self.bump();
+                                let mut fields = Vec::new();
+                                if matches!(self.peek(), Tok::LParen) {
+                                    self.bump();
+                                    loop {
+                                        while matches!(self.peek(), Tok::Comma) {
+                                            self.bump();
+                                        }
+                                        match self.peek().clone() {
+                                            Tok::RParen => {
+                                                self.bump();
+                                                break;
+                                            }
+                                            Tok::Name(field) => {
+                                                fields.push(field);
+                                                self.bump();
+                                            }
+                                            Tok::Underscore => {
+                                                fields.push(Rc::from("_"));
+                                                self.bump();
+                                            }
+                                            Tok::Eof => {
+                                                return Err(Error::new(
+                                                    ErrKind::Read,
+                                                    "unclosed variant constructor field list",
+                                                )
+                                                .at(line)
+                                                .hint("variant Opt(some(x) none)."))
+                                            }
+                                            other => {
+                                                return Err(Error::new(
+                                                    ErrKind::Read,
+                                                    format!(
+                                                        "unexpected {:?} in variant constructor",
+                                                        other
+                                                    ),
+                                                )
+                                                .at(self.line())
+                                                .hint("constructor fields are names: some(x)"))
+                                            }
+                                        }
+                                    }
+                                }
+                                if ctors.iter().any(|(c, _)| *c == ctor) {
+                                    return Err(Error::new(
+                                        ErrKind::Read,
+                                        format!("duplicate variant constructor `{}`", ctor),
+                                    )
+                                    .at(line)
+                                    .hint("each constructor name appears once in a variant"));
+                                }
+                                ctors.push((ctor, fields));
+                            }
+                            Tok::Eof => {
+                                return Err(Error::new(
+                                    ErrKind::Read,
+                                    "unclosed variant declaration",
+                                )
+                                .at(line)
+                                .hint("variant Opt(some(x) none)."))
+                            }
+                            other => {
+                                return Err(Error::new(
+                                    ErrKind::Read,
+                                    format!("unexpected {:?} in variant declaration", other),
+                                )
+                                .at(self.line())
+                                .hint("variant Opt(some(x) none)."))
+                            }
+                        }
+                    }
+                    self.dot()?;
+                    return Ok(Item::Variant { name, ctors, line });
+                }
+            }
+        }
         // `record Point(x y).` — объявление именованной формы.
         if matches!(self.peek(), Tok::Name(n) if &**n == "record") {
             if let Tok::Name(name) = self.at(1).clone() {
@@ -856,7 +994,7 @@ impl Parser {
             }
             if matches!(self.at(1), Tok::LParen) && self.head_at() {
                 self.bump(); // name
-                let (pats, variadic) = self.pat_params()?;
+                let (pats, variadic, relaxed) = self.pat_params()?;
                 let params: Vec<Rc<str>> = pats
                     .iter()
                     .map(|p| match p {
@@ -888,6 +1026,7 @@ impl Parser {
                     guard,
                     body,
                     line,
+                    relaxed,
                 }));
             }
         }
@@ -975,7 +1114,7 @@ impl Parser {
     }
 
     /// Clause head: a list of patterns, optionally ending with `...`.
-    fn pat_params(&mut self) -> Result<(Vec<Pat>, bool), Error> {
+    fn pat_params(&mut self) -> Result<(Vec<Pat>, bool, bool), Error> {
         let line = self.line();
         if !matches!(self.peek(), Tok::LParen) {
             return Err(Error::new(ErrKind::Read, "expected `(`").at(line));
@@ -983,6 +1122,7 @@ impl Parser {
         self.bump();
         let mut pats = Vec::new();
         let mut variadic = false;
+        let mut relaxed = false;
         loop {
             while matches!(self.peek(), Tok::Comma) {
                 self.bump(); // commas are noise (R8)
@@ -1001,10 +1141,25 @@ impl Parser {
                         .at(line)
                         .hint("close it with `)`"))
                 }
-                _ => pats.push(self.pat()?),
+                _ => {
+                    pats.push(self.pat()?);
+                    if let Tok::Key(k) = self.peek().clone() {
+                        if &*k == "any" {
+                            self.bump();
+                            relaxed = true;
+                        } else {
+                            return Err(self
+                                .pat_err(
+                                    &format!("unknown annotation `:{}` in a head", k),
+                                    "the only clause annotation is `:any` (escape hatch)",
+                                )
+                                .at(self.line()));
+                        }
+                    }
+                }
             }
         }
-        Ok((pats, variadic))
+        Ok((pats, variadic, relaxed))
     }
 
     /// A full pattern, including top-level alternatives `a | b`.
@@ -1071,7 +1226,30 @@ impl Parser {
             }
             Tok::Name(n) => {
                 self.bump();
-                Ok(Pat::Var(n))
+                if matches!(self.peek(), Tok::LParen) {
+                    self.bump();
+                    let mut args = Vec::new();
+                    loop {
+                        while matches!(self.peek(), Tok::Comma) {
+                            self.bump();
+                        }
+                        match self.peek() {
+                            Tok::RParen => {
+                                self.bump();
+                                break;
+                            }
+                            Tok::Eof => {
+                                return Err(self
+                                    .pat_err("unclosed constructor pattern", "close it with `)`")
+                                    .at(line))
+                            }
+                            _ => args.push(self.pat_atom()?),
+                        }
+                    }
+                    Ok(Pat::Ctor(n, args))
+                } else {
+                    Ok(Pat::Var(n))
+                }
             }
             Tok::LBracket => self.list_pat(),
             Tok::LBrace => self.map_pat(),
@@ -1444,6 +1622,9 @@ impl Parser {
                 Ok(Val::list(vec![Val::sym("if"), cond, a, b]))
             }
             Tok::Name(n) => {
+                if &*n == "case" {
+                    return self.case_expr(line);
+                }
                 self.bump();
                 let base = if matches!(self.peek(), Tok::LParen) {
                     self.call(n, line)?
@@ -1466,6 +1647,114 @@ impl Parser {
             value = Val::list(vec![Val::sym("get"), Val::Key(field), value]);
         }
         Ok(value)
+    }
+
+    /// `case v when <pat> then <body> ... [else <body>]` (W3).
+    /// Ветки — данные: `[when pat body]` / `[else body]`.
+    fn case_expr(&mut self, line: u32) -> Result<Val, Error> {
+        self.bump(); // case
+        let scrutinee = self.expr()?;
+        let mut parts = vec![Val::sym("case"), scrutinee];
+        while matches!(self.peek(), Tok::KwWhen) {
+            self.bump();
+            let pat = self.case_pat()?;
+            if !matches!(self.peek(), Tok::KwThen) {
+                return Err(
+                    Error::new(ErrKind::Read, "expected `then` after the `case` pattern")
+                        .at(line)
+                        .hint("case v when some(x) then expr when none then expr"),
+                );
+            }
+            self.bump();
+            let body = self.expr()?;
+            parts.push(Val::list(vec![Val::sym("when"), pat, body]));
+        }
+        if matches!(self.peek(), Tok::KwElse) {
+            self.bump();
+            let body = self.expr()?;
+            parts.push(Val::list(vec![Val::sym("else"), body]));
+        }
+        if parts.len() == 2 {
+            return Err(Error::new(ErrKind::Read, "`case` has no `when` branches")
+                .at(line)
+                .hint("case v when some(x) then x when none then 0"));
+        }
+        Ok(Val::list(parts))
+    }
+
+    /// Паттерн ветки `case`: конструктор `some(x)`, нулевой `none`, `_`,
+    /// литерал. Глубина вложенности ограничена одним уровнем (W3).
+    fn case_pat(&mut self) -> Result<Val, Error> {
+        let line = self.line();
+        match self.peek().clone() {
+            Tok::Underscore => {
+                self.bump();
+                Ok(Val::sym("_"))
+            }
+            Tok::Int(i) => {
+                self.bump();
+                Ok(Val::Int(i))
+            }
+            Tok::Flt(f) => {
+                self.bump();
+                Ok(Val::Flt(f))
+            }
+            Tok::Str(s) => {
+                self.bump();
+                Ok(Val::Str(s))
+            }
+            Tok::KwTrue => {
+                self.bump();
+                Ok(Val::Bool(true))
+            }
+            Tok::KwFalse => {
+                self.bump();
+                Ok(Val::Bool(false))
+            }
+            Tok::KwNil => {
+                self.bump();
+                Ok(Val::Nil)
+            }
+            Tok::Name(n) => {
+                self.bump();
+                if matches!(self.peek(), Tok::LParen) {
+                    self.bump();
+                    let mut args = Vec::new();
+                    loop {
+                        while matches!(self.peek(), Tok::Comma) {
+                            self.bump();
+                        }
+                        match self.peek() {
+                            Tok::RParen => {
+                                self.bump();
+                                break;
+                            }
+                            Tok::Eof => {
+                                return Err(Error::new(
+                                    ErrKind::Read,
+                                    "unclosed constructor pattern in `case`",
+                                )
+                                .at(line)
+                                .hint("close it with `)`"))
+                            }
+                            _ => args.push(self.case_pat()?),
+                        }
+                    }
+                    let mut items = Vec::with_capacity(args.len() + 1);
+                    items.push(Val::Sym(n));
+                    items.extend(args);
+                    Ok(Val::list(items))
+                } else {
+                    Ok(Val::Sym(n))
+                }
+            }
+            other => Err(Error::new(
+                ErrKind::Read,
+                format!("unexpected {:?} in a `case` pattern", other),
+            )
+            .at(line)
+            .hint("patterns are constructors `some(x)`, `none`, `_`, or literals")),
+        }
     }
 
     /// Квазицитата: как `data()`, но `,expr` превращается в `(unquote expr)`.
@@ -1887,6 +2176,7 @@ mod tests {
             Item::Binding { body, .. } => body.to_string(),
             Item::Macro { template, .. } => template.to_string(),
             Item::Record { name, .. } => name.to_string(),
+            Item::Variant { name, .. } => name.to_string(),
             Item::Expr(e) => e.to_string(),
         }
     }

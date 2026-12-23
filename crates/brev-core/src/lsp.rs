@@ -263,7 +263,7 @@ pub fn completion_items(text: &str) -> Vec<(String, &'static str)> {
         items.push((def.name.to_string(), "function"));
     }
     for keyword in [
-        "if", "then", "else", "cond", "when", "record", "macro", "caps", "load",
+        "if", "then", "else", "cond", "when", "case", "record", "variant", "macro", "caps", "load",
     ] {
         items.push((keyword.to_string(), "keyword"));
     }
@@ -275,6 +275,7 @@ pub fn completion_items(text: &str) -> Vec<(String, &'static str)> {
                     items.push((name.to_string(), "variable"))
                 }
                 crate::parse::Item::Record { name, .. } => items.push((name.to_string(), "struct")),
+                crate::parse::Item::Variant { name, .. } => items.push((name.to_string(), "enum")),
                 crate::parse::Item::Macro { name, .. } => {
                     items.push((name.to_string(), "function"))
                 }

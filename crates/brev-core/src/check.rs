@@ -56,7 +56,16 @@ pub struct Report {
 
 impl Report {
     pub fn is_ok(&self) -> bool {
-        self.diags.is_empty()
+        // E-DYN — предупреждение (метрика долга), оно не делает check красным.
+        !self
+            .diags
+            .iter()
+            .any(|d| d.code.starts_with('E') && d.code != "E-DYN")
+    }
+
+    /// Метрика долга strict-линзы: число предупреждений E-DYN.
+    pub fn debt(&self) -> usize {
+        self.diags.iter().filter(|d| d.code == "E-DYN").count()
     }
 
     pub fn to_json(&self, file: &str) -> String {
@@ -66,6 +75,8 @@ impl Report {
         s.push_str(if self.is_ok() { "true" } else { "false" });
         s.push_str(",\"defs\":");
         s.push_str(&self.defs.len().to_string());
+        s.push_str(",\"debt\":");
+        s.push_str(&self.debt().to_string());
         s.push_str(",\"diags\":[");
         for (i, d) in self.diags.iter().enumerate() {
             if i > 0 {
@@ -131,6 +142,14 @@ pub fn check_with_base(program: &Program, base: Option<&Path>) -> Report {
                     .defs
                     .push((name.to_string(), Ar::Exact(params.len())));
             }
+            Item::Variant { name, ctors, .. } => {
+                for (ctor, params) in ctors {
+                    report
+                        .defs
+                        .push((ctor.to_string(), Ar::Exact(params.len())));
+                }
+                let _ = name;
+            }
             Item::Record { name, fields, .. } => {
                 report
                     .defs
@@ -186,11 +205,23 @@ pub fn check_with_base(program: &Program, base: Option<&Path>) -> Report {
     for (name, ar) in report.defs.iter().cloned() {
         module_scope.insert(name, ar);
     }
+    let ctors: HashSet<String> = program
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            Item::Variant { ctors, .. } => {
+                Some(ctors.iter().map(|(c, _)| c.to_string()).collect::<Vec<_>>())
+            }
+            _ => None,
+        })
+        .flatten()
+        .collect();
     let mut ck = Checker {
         scopes: vec![module_scope],
         diags: Vec::new(),
         caps: report.caps | loaded.caps,
         missing_caps: Vec::new(),
+        ctors,
     };
     for item in &program.items {
         match item {
@@ -198,6 +229,7 @@ pub fn check_with_base(program: &Program, base: Option<&Path>) -> Report {
                 // шаблон — данные: имена внутри разрешаются в момент раскрытия
             }
             Item::Record { .. } => {}
+            Item::Variant { .. } => {}
             Item::Clause(c) => {
                 let mut vars = HashMap::new();
                 for p in &c.pats {
@@ -232,6 +264,7 @@ struct Checker {
     diags: Vec<Diag>,
     caps: u32,
     missing_caps: Vec<&'static str>,
+    ctors: HashSet<String>,
 }
 
 /// Modules reached through top-level `load("…")`. Cycle-safe by canonical
@@ -286,6 +319,11 @@ impl Modules {
                 }
                 Item::Record { name, fields, .. } => {
                     self.defs.insert(name.to_string(), Ar::Exact(fields.len()));
+                }
+                Item::Variant { ctors, .. } => {
+                    for (ctor, params) in ctors {
+                        self.defs.insert(ctor.to_string(), Ar::Exact(params.len()));
+                    }
                 }
                 Item::Macro { name, params, .. } => {
                     self.defs.insert(name.to_string(), Ar::Exact(params.len()));
@@ -367,6 +405,35 @@ impl Checker {
                 if let Val::Sym(h) = head {
                     match &**h {
                         "quote" | "caps" => return,
+                        "case" => {
+                            if let Some(scrut) = items.get(1) {
+                                self.walk(scrut, line);
+                            }
+                            for branch in &items[2..] {
+                                let Val::List(parts) = branch else {
+                                    continue;
+                                };
+                                let Some(Val::Sym(kind)) = parts.first() else {
+                                    continue;
+                                };
+                                if &**kind == "when" && parts.len() >= 3 {
+                                    let mut vars = HashMap::new();
+                                    let mut names = Vec::new();
+                                    collect_case_bindings(&parts[1], &self.ctors, &mut names);
+                                    for n in names {
+                                        vars.insert(n, Ar::Variadic);
+                                    }
+                                    self.scopes.push(vars);
+                                    self.walk(&parts[2], line);
+                                    self.scopes.pop();
+                                } else if &**kind == "else" {
+                                    if let Some(body) = parts.get(1) {
+                                        self.walk(body, line);
+                                    }
+                                }
+                            }
+                            return;
+                        }
                         "lambda" => {
                             let params = items.get(1).and_then(|p| p.as_list()).unwrap_or(&[]);
                             let mut vars = HashMap::new();
@@ -482,6 +549,25 @@ fn cp_alts(p: &Pat) -> Vec<CPat> {
         }
         Pat::Map(fields) => vec![CPat::Map(fields.clone())],
         Pat::Or(bs) => bs.iter().flat_map(cp_alts).collect(),
+        Pat::Ctor(_, _) => vec![CPat::Wild],
+    }
+}
+
+/// Имена, связываемые паттерном `case`: всё, что не конструктор и не `_`.
+fn collect_case_bindings(pat: &Val, ctors: &HashSet<String>, out: &mut Vec<String>) {
+    match pat {
+        Val::Sym(name) => {
+            if &**name != "_" && !ctors.contains(&**name) {
+                out.push(name.to_string());
+            }
+        }
+        Val::List(items) if !items.is_empty() => {
+            for item in &items[1..] {
+                collect_case_bindings(item, ctors, out);
+            }
+        }
+        Val::List(_) => {}
+        _ => {}
     }
 }
 
@@ -891,6 +977,12 @@ fn pattern_diags(program: &Program, _defs: &[(String, Ar)]) -> Vec<Diag> {
                 });
             }
         }
+        if clauses.iter().any(|c| c.pats.iter().any(pat_uses_ctor)) {
+            // Варианты в головах клауз проверяются выводом типов (сумма +
+            // конструкторы); matrix-анализ паттернов знает только литералы,
+            // списки и map-паттерны.
+            continue;
+        }
         let uses_map = clauses.iter().any(|c| c.pats.iter().any(pat_uses_map));
         let all_rows: Vec<Vec<Vec<CPat>>> = clauses.iter().map(|c| cp_rows(&c.pats)).collect();
         let arity = clauses.first().map(|c| c.pats.len()).unwrap_or(0);
@@ -1273,5 +1365,15 @@ mod tests {
         assert!(e.msg.contains("E-PAT"), "{}", e.msg);
         let e = parse("f({x 0}) = x.\n").unwrap_err();
         assert!(e.msg.contains("E-PAT"), "{}", e.msg);
+    }
+}
+fn pat_uses_ctor(p: &Pat) -> bool {
+    match p {
+        Pat::Ctor(_, _) => true,
+        Pat::List(ps, tail) => {
+            ps.iter().any(pat_uses_ctor) || tail.as_ref().map(|t| pat_uses_ctor(t)).unwrap_or(false)
+        }
+        Pat::Or(bs) => bs.iter().any(pat_uses_ctor),
+        _ => false,
     }
 }

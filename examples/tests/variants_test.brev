@@ -1,0 +1,20 @@
+# variants_test.brev — W3: варианты, case, конструкторы в головах клауз.
+# Запуск из корня репозитория: brev test examples/tests/variants_test.brev
+variant Opt(some(x) none).
+variant Shape(circle(r) rect(w h) dot).
+
+unwrap_or(v d) = case v when some(x) then x when none then d.
+describe(s) = case s when circle(r) then "circle" when rect(w h) then "rect" when dot then "dot".
+area(s) = case s when circle(r) then 3 * r * r when rect(w h) then w * h when dot then 0.
+is_some(some(_)) = true.
+is_some(none) = false.
+
+test some_unwraps() = unwrap_or(some(41) 0) = 41.
+test none_defaults() = unwrap_or(none 7) = 7.
+test case_dispatches_by_constructor() = describe(circle(2)) + describe(rect(3 4)) + describe(dot) = "circlerectdot".
+test case_binds_fields() = area(rect(3 4)) = 12.
+test case_zero_constructor() = area(dot) = 0.
+test case_payload_expression() = area(circle(2)) = 12.
+test clause_head_constructor_pattern() = is_some(some(1)).
+test clause_head_nullary_pattern() = not (is_some(none)).
+test_got("variant_value_is_data", some(3), '(some 3)).

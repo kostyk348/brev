@@ -660,6 +660,7 @@ pub fn run_source(file: &str, src: &str, opts: RunOpts) -> Result<Vec<CaseResult
         vm.caps = caps;
         vm.macros = template_vm.macros.clone();
         vm.records = template_vm.records.clone();
+        vm.variants = template_vm.variants.clone();
         let env: Env = Scope::child(Some(template_env.clone()));
         let (name, ok, got, want, error) = run_case(&mut vm, &env, spec);
         out.push(CaseResult {
