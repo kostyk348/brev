@@ -6,7 +6,7 @@ resolver = "2"
 [workspace.package]
 version = "0.20.0"
 edition = "2021"
-license = "MIT"
+license-file = "LICENSE"
 repository = "https://github.com/kostyk348/brev"
 authors = ["Konstantin Parashchuk <kostyk348@users.noreply.github.com>"]
 
