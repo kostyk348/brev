@@ -291,6 +291,40 @@ fn can_auto_dot(src: &str) -> bool {
     }
 }
 
+/// One REPL submission: report parse/static/type/eval errors and **never**
+/// drop the session — the live image keeps every prior definition, the fuel
+/// budget is restored on failure, and the caller prompts again.
+fn repl_submit(vm: &mut Vm, env: &Env, src: &str) {
+    let fuel = vm.fuel;
+    let program = match parse::parse(src) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{}", e);
+            vm.fuel = fuel;
+            return;
+        }
+    };
+    // W6 diagnostics: the checker never blocks execution (rule of the house);
+    // errors are printed as diagnostics, then the image still evaluates.
+    let mut report = check::check_with_opts(&program, None, brev_core::effects::Opts::default());
+    report.diags.extend(brev_core::types::typecheck(&program));
+    for d in &report.diags {
+        let at = d.line.map(|l| format!(":{}", l)).unwrap_or_default();
+        eprintln!("[check {}{}] repl — {}", d.code, at, d.msg);
+    }
+    match load(vm, &program, env) {
+        Ok(v) => {
+            if !matches!(v, Val::Nil) {
+                println!("{}", v);
+            }
+        }
+        Err(e) => {
+            eprintln!("{}", e);
+            vm.fuel = fuel; // one exhausted budget must not poison the session
+        }
+    }
+}
+
 fn cmd_repl(args: &[String]) -> i32 {
     let o = parse_opts(args);
     let mut vm = make_vm(&o);
@@ -327,6 +361,7 @@ fn cmd_repl(args: &[String]) -> i32 {
                          \x20 fact(n) = n * fact(n - 1).    second clause, same arity\n\
                          \x20 caps(:fs :time).              grant capabilities\n\
                          \x20 xs|map(_ * 2).                pipe, `_` makes a lambda\n\
+                         \x20 undef fact.                   drop a name from the image\n\
                          \x20 (quit)                        exit"
                     );
                     continue;
@@ -340,18 +375,7 @@ fn cmd_repl(args: &[String]) -> i32 {
                 continue;
             }
             // submit whatever is buffered
-            let fuel = vm.fuel;
-            match brev_core::run_source(&mut vm, &buf, &env) {
-                Ok(v) => {
-                    if !matches!(v, Val::Nil) {
-                        println!("{}", v);
-                    }
-                }
-                Err(e) => {
-                    eprintln!("{}", e);
-                    vm.fuel = fuel;
-                }
-            }
+            repl_submit(&mut vm, &env, &buf);
             buf.clear();
             continue;
         }
@@ -362,19 +386,13 @@ fn cmd_repl(args: &[String]) -> i32 {
         if !complete(&buf, false) || needs_blank(&buf) {
             continue;
         }
-        let fuel = vm.fuel;
-        match brev_core::run_source(&mut vm, &buf, &env) {
-            Ok(v) => {
-                if !matches!(v, Val::Nil) {
-                    println!("{}", v);
-                }
-            }
-            Err(e) => {
-                eprintln!("{}", e);
-                vm.fuel = fuel; // one exhausted budget must not poison the session
-            }
-        }
+        repl_submit(&mut vm, &env, &buf);
         buf.clear();
+    }
+    // EOF with a pending multi-clause paste: run it (or report its error)
+    // instead of silently discarding the user's last input.
+    if !buf.trim().is_empty() {
+        repl_submit(&mut vm, &env, &buf);
     }
     0
 }

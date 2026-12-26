@@ -302,6 +302,8 @@ pub fn check_with_opts(program: &Program, base: Option<&Path>, opts: effects::Op
                     .push(DefInfo::plain(name, Ar::Exact(fields.len())));
             }
             Item::Contract { .. } => {}
+            // W6: export/undef — декларации, видимость разбирается в проходе 2.
+            Item::Export { .. } | Item::Undef { .. } => {}
             Item::Clause(c) => {
                 let ar = if c.variadic {
                     Ar::Variadic
@@ -403,6 +405,27 @@ pub fn check_with_opts(program: &Program, base: Option<&Path>, opts: effects::Op
             Item::Binding { body, line, .. } => ck.walk(body, Some(*line)),
             Item::Expr(e) => ck.walk(e, None),
             Item::Contract { .. } => {}
+            // W6: `export` объявляет публичный интерфейс — каждое имя обязано
+            // существовать в модуле; `undef` убирает имя из видимости для
+            // последующих строк (рантайм тоже удаляет его из образа).
+            Item::Export { names, line } => {
+                for n in names {
+                    if !ck.scopes[0].contains_key(&**n) {
+                        ck.err(
+                            "E-EXPORT",
+                            Some(*line),
+                            format!("`export` names `{}`, which is not defined here", n),
+                            format!("define `{}` or drop it from the export list", n),
+                        );
+                    }
+                }
+            }
+            Item::Undef { names, .. } => {
+                for n in names {
+                    ck.scopes[0].remove(&**n);
+                    report.defs.retain(|d| d.name != &**n);
+                }
+            }
         }
     }
     report.diags.extend(ck.diags);
@@ -502,6 +525,43 @@ impl Modules {
         let Ok(program) = crate::parse::parse(&source) else {
             return;
         };
+        // W6 `export`: если модуль объявляет публичный список, импортёр видит
+        // только его имена (чекер/LSP); без `export` — все, как раньше.
+        let exports: Option<Vec<String>> = {
+            let mut list: Vec<String> = Vec::new();
+            let mut any = false;
+            for item in &program.items {
+                if let Item::Export { names, .. } = item {
+                    any = true;
+                    for n in names {
+                        list.push(n.to_string());
+                    }
+                }
+            }
+            if any {
+                Some(list)
+            } else {
+                None
+            }
+        };
+        // `undef` в модуле убирает имя из его поверхности (и из образа).
+        let mut undefd: Vec<String> = Vec::new();
+        for item in &program.items {
+            if let Item::Undef { names, .. } = item {
+                for n in names {
+                    undefd.push(n.to_string());
+                }
+            }
+        }
+        let visible = |name: &str| -> bool {
+            if undefd.iter().any(|u| u == name) {
+                return false;
+            }
+            match &exports {
+                None => true,
+                Some(list) => list.iter().any(|e| e == name),
+            }
+        };
         for item in &program.items {
             match item {
                 Item::Clause(c) => {
@@ -510,23 +570,33 @@ impl Modules {
                     } else {
                         Ar::Exact(c.params.len())
                     };
-                    self.defs.insert(c.name.to_string(), ar);
+                    if visible(&c.name) {
+                        self.defs.insert(c.name.to_string(), ar);
+                    }
                 }
                 Item::Record { name, fields, .. } => {
-                    self.defs.insert(name.to_string(), Ar::Exact(fields.len()));
+                    if visible(name) {
+                        self.defs.insert(name.to_string(), Ar::Exact(fields.len()));
+                    }
                 }
-                Item::Variant { ctors, .. } => {
+                Item::Variant { name, ctors, .. } => {
                     for (ctor, params) in ctors {
-                        self.defs.insert(ctor.to_string(), Ar::Exact(params.len()));
+                        if visible(name) || visible(ctor) {
+                            self.defs.insert(ctor.to_string(), Ar::Exact(params.len()));
+                        }
                     }
                 }
                 Item::Macro { name, params, .. } => {
-                    self.defs.insert(name.to_string(), Ar::Exact(params.len()));
+                    if visible(name) {
+                        self.defs.insert(name.to_string(), Ar::Exact(params.len()));
+                    }
                 }
                 Item::Binding { name, .. } => {
-                    self.defs.insert(name.to_string(), Ar::Variadic);
+                    if visible(name) {
+                        self.defs.insert(name.to_string(), Ar::Variadic);
+                    }
                 }
-                Item::Contract { .. } => {}
+                Item::Contract { .. } | Item::Export { .. } | Item::Undef { .. } => {}
                 Item::Expr(Val::List(items)) => {
                     if let Some(Val::Sym(h)) = items.first() {
                         if &**h == "caps" {
@@ -1916,6 +1986,110 @@ mod tests {
         vm.assert_mode = 2;
         let env: crate::Env = crate::value::Scope::child(None);
         assert!(crate::eval::load(&mut vm, &p, &env).is_ok());
+    }
+
+    #[test]
+    fn w6_export_is_validated_and_restricts_importer_visibility() {
+        let r = check(&parse("f() = 1.\nexport f.\n").unwrap());
+        assert!(r.diags.is_empty(), "{:?}", r.diags);
+        let bad = check(&parse("f() = 1.\nexport g.\n").unwrap());
+        let d = bad
+            .diags
+            .iter()
+            .find(|d| d.code == "E-EXPORT")
+            .unwrap_or_else(|| panic!("{:?}", bad.diags));
+        assert!(d.msg.contains("g"), "{}", d.msg);
+
+        let dir = std::env::temp_dir().join(format!("brev-export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("каталог");
+        std::fs::write(
+            dir.join("lib.brev"),
+            "pub(x) = hidden(x).\nhidden(x) = x + 1.\nexport pub.\n",
+        )
+        .expect("модуль");
+        let base = Some(dir.as_path());
+        // exported name resolves; non-exported is not visible to the importer
+        let p = parse("caps(:fs).\nload(\"lib.brev\").\na = pub(1).\nb = hidden(1).\n").unwrap();
+        let r = check_with_base(&p, base);
+        let codes: Vec<&str> = r.diags.iter().map(|d| d.code).collect();
+        assert!(codes.contains(&"E-UNBOUND"), "{:?}", r.diags);
+        assert!(
+            r.diags
+                .iter()
+                .any(|d| d.code == "E-UNBOUND" && d.msg.contains("hidden")),
+            "{:?}",
+            r.diags
+        );
+        assert!(
+            !r.diags
+                .iter()
+                .any(|d| d.code == "E-UNBOUND" && d.msg.contains("pub")),
+            "{:?}",
+            r.diags
+        );
+        // a module without `export` keeps the old behaviour: all names visible
+        std::fs::write(dir.join("plain.brev"), "a(x) = b(x).\nb(x) = x.\n").expect("модуль");
+        let p = parse("caps(:fs).\nload(\"plain.brev\").\ny = a(1).\n").unwrap();
+        let r = check_with_base(&p, base);
+        assert!(r.diags.is_empty(), "{:?}", r.diags);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w6_undef_removes_the_name_from_visibility() {
+        let got = codes("f(x) = x.\nundef f.\nf(1).\n");
+        assert_eq!(got, vec!["E-UNBOUND"], "{:?}", got);
+        // fmt round-trips the new forms idempotently
+        let src = "export f g.\nundef x y.\n";
+        let once = crate::fmt::format_program(&parse(src).unwrap());
+        let twice = crate::fmt::format_program(&parse(&once).unwrap());
+        assert_eq!(once, "export f g.\nundef x y.\n");
+        assert_eq!(once, twice);
+        // bad forms are parse errors, not silent noise
+        assert!(parse("export.\n").is_err());
+        assert!(parse("undef.\n").is_err());
+        assert!(parse("export f f.\n").is_err());
+    }
+
+    #[test]
+    fn w6_undef_removes_from_the_live_image_on_both_paths() {
+        for no_vm in [false, true] {
+            let mut vm = crate::Vm::new();
+            vm.vm_disabled = no_vm;
+            let env: crate::Env = crate::value::Scope::child(None);
+            crate::run_source(&mut vm, "f(x) = x + 1.\nx = f(1).\n", &env).unwrap();
+            assert_eq!(crate::value::lookup(&env, "x").unwrap().to_string(), "2");
+            // undef removes the function but keeps other bindings
+            crate::run_source(&mut vm, "undef f.\n", &env).unwrap();
+            assert!(crate::value::lookup(&env, "f").is_none());
+            assert_eq!(crate::value::lookup(&env, "x").unwrap().to_string(), "2");
+            let err = crate::run_source(&mut vm, "f(1).\n", &env).unwrap_err();
+            assert_eq!(err.kind, crate::ErrKind::Unbound, "{}", err.msg);
+            // redefining after undef works again
+            assert_eq!(
+                crate::run_source(&mut vm, "f(x) = x * 10.\nf(2).\n", &env)
+                    .unwrap()
+                    .to_string(),
+                "20"
+            );
+            // undef of a binding and of a macro
+            crate::run_source(
+                &mut vm,
+                "undef x.\nmacro unless(c t) = `(if ,c nil ,t).\n",
+                &env,
+            )
+            .unwrap();
+            assert!(crate::value::lookup(&env, "x").is_none());
+            crate::run_source(&mut vm, "undef unless.\n", &env).unwrap();
+            assert!(vm.macros.is_empty());
+            assert!(crate::run_source(
+                &mut vm,
+                "macro unless(c t) = `(if ,c nil ,t).\nunless(false 7).\n",
+                &env
+            )
+            .is_ok());
+        }
     }
 }
 fn pat_uses_ctor(p: &Pat) -> bool {

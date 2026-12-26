@@ -1586,7 +1586,8 @@ fn infer_bodies(infer: &mut Infer, program: &Program, clauses_only: bool) {
             Item::Macro { .. } | Item::Record { .. } | Item::Variant { .. } => {}
             // W4: contracts live outside the type lens (they are checked by
             // `--contracts` / `--assert`); their formulas mention `result`.
-            Item::Contract { .. } => {}
+            // W6: export/undef are visibility declarations, not typed values.
+            Item::Contract { .. } | Item::Export { .. } | Item::Undef { .. } => {}
         }
     }
 }

@@ -7,7 +7,7 @@
 `fact(n) = 1 when n <= 1.` · `fact(n) = n * fact(n - 1).` · hot reload · capability-gated effects · deterministic budgets
 
 [![CI](https://github.com/kostyk348/brev/actions/workflows/ci.yml/badge.svg)](https://github.com/kostyk348/brev/actions/workflows/ci.yml)
-[![tests](https://img.shields.io/badge/tests-118%20passing-22c55e)](#proofs)
+[![tests](https://img.shields.io/badge/tests-231%20passing-22c55e)](#proofs)
 [![Rust](https://img.shields.io/badge/rust-2021%2C%20zero%20deps-orange)](https://www.rust-lang.org)
 [![License: MITPA-1.3](https://img.shields.io/badge/license-MITPA--1.3-red.svg)](LICENSE)
 
@@ -86,7 +86,7 @@ See [`examples/macros.brev`](examples/macros.brev).
 ## Install and run
 
 ```bash
-cargo build --release --offline   # zero dependencies, ≈950 KB (954248 bytes)
+cargo build --release --offline   # zero dependencies, ≈1.9 MB (1944592 bytes)
 brev install                      # → ~/.local/bin/brev, chmod 755, PATH hint
 ```
 
@@ -106,15 +106,16 @@ chmod +x report.brev && ./report.brev      # runs directly, exit codes 0/1/2/3
 |---|---|
 | `brev run <file>` | execute a program (`--print` shows the last value, `--trace` prints the call tree) |
 | `brev eval "<source>"` | one program from the shell; the final `.` may be omitted |
-| `brev repl` | live image; a blank line submits a pasted multi-clause group |
+| `brev repl` | live image; an input error is printed and the session keeps its state; a blank line submits a pasted multi-clause group; `undef name.` drops a name |
 | `brev watch <file>` | hot reload on save, image and state kept |
 | `brev fmt <file> [--write\|--check]` | canonical form; idempotent, `--check` exits 3 when a file is not canonical |
 | `brev dump <file> [--out img]` | definitions and data bindings back to source, sorted |
-| `brev check <file> [--json] [--fix] [--types]` | static diagnostics; `--fix` adds the missing `caps(...)` declaration; `--types` reports obvious type mismatches |
+| `brev check <file> [--json] [--fix] [--types] [--relaxed] [--totality] [--contracts]` | static diagnostics + per-def effect profiles; strict types are on by default; `--fix` adds missing `caps(...)`; `--totality` emits `W-PARTIAL`/`W-TERM`; `--contracts` checks `needs`/`ensures` at call sites |
+| `brev test <file.brev>... [--json] [--fuel N]` | in-language test suite: `test name() = ...`, `test_got`/`test_eq`, fresh VM per case, exit 0/1/3 |
 | `brev tokens <file...>` | token budget: chars, lines, lexemes, approximate subwords |
 | `brev install [--dir D]` | copy the binary to `~/.local/bin` (or `D`) for shebang scripts |
 | `brev build <file> [-o out]` | inline every `load(…)` into one self-contained program |
-| `brev lsp` | language server on stdio: diagnostics for editors (see [`editors/`](editors)) |
+| `brev lsp` | language server on stdio: diagnostics (including W4 checks and effect profiles in hover), completion, definition, formatting (see [`editors/`](editors)) |
 | `brev caps` | list capabilities |
 
 Global flags: `--fuel N` (step budget), `--max-depth N` (recursion budget),
@@ -164,7 +165,7 @@ installs a `std::net` host behind the same vtable, so VM and tree walker share o
 Real run from C (`examples/embed.c`, compiled with `cc … -lbrev`):
 
 ```
-brev version: 0.20.0
+brev version: 0.22.0
 program 0: {"ok":true,"value":"5050"}
 program 1: {"ok":true,"value":"7"}                       ← records work through the ABI
 program 2: {"ok":false,"error":"clause is not terminated","kind":"parse","line":1}
@@ -203,9 +204,11 @@ f("a").
 g(n) = cond n > 0 then n else "ноль".   → E-TYPE  ветви `cond`: число против строка
 ```
 
-**Zero false positives** on all 15 shipped examples and on the tools `health.brev`. No
-let-polymorphism: a function that is used with two different types in the same program is
-reported rather than generalised. `len` accepts any container, so it binds nothing.
+**Zero false positives** on the shipped examples in `examples/` and on the tools `health.brev`.
+Signatures are instantiated per call (let-polymorphism): `id(x) = x` works at both `1` and
+`"s"`, while a body that pins the type (`x + 1`) stays monomorphic and a bad call is
+reported. There are no type annotations on parameters. `len` accepts any container, so it
+binds nothing.
 
 ## Bytecode VM (M2b)
 
@@ -225,6 +228,8 @@ Paired measurement, 5 rounds, median (Linux, Ryzen 7 7840HS, release):
 | micro programs (`fact(20)`) | 1.2 ms | 1.0 ms | par (process start dominates) |
 
 `--no-vm` (or `BREV_NO_VM=1`) forces the tree walker; `tests/vm_bench.py` reproduces the table.
+After W1 P2 (call-site inline cache + superinstructions) the paired bench reports **2.28×**
+on the pipeline and **1.57×** on `fib(22)` against the tree walker.
 
 ## Ship one file (M4 slice)
 
@@ -249,6 +254,13 @@ Rust FFI layer stay open in M4 and would add a dependency.
 ```lua
 vim.lsp.start({ name = "brev", cmd = { "brev", "lsp" }, root_dir = vim.fn.getcwd() })
 ```
+
+Diagnostics include the W4 verification checks: `W-PARTIAL` (a guard coverage gap with a
+witness, e.g. `f(0)`), `W-TERM` (a recursion without a decreasing arc), `E-CONTRACT` /
+`W-CONTRACT-UNPROVEN` (call sites and `ensures`), plus `E-READ`/`E-UNBOUND`/`E-ARITY`/
+`E-EFFECT`/`E-TYPE`/`E-DYN`. Hover on a user function shows its effect profile
+(`effects`, `exn`, `total`, `div`, contract). The editor runs the checker with
+`--totality`/`--contracts` always on; it never blocks execution.
 
 A broken file produces real diagnostics, a clean one produces `"diagnostics":[]`:
 
@@ -296,13 +308,41 @@ checks|map(line).
 | regex | `matches?`, `find`, `find_all`, `replace` — `.` `*` `+` `?` `[a-z]` `[^…]` `\d \w \s` and negations, **line-aware** `^`/`$` |
 | filesystem (`:fs`) | `read`, `write`, `ls`, `glob` (`*`, `?`, `**`, absolute and `..` paths), `exists?`, `is_dir?`, `is_file?`, `mkdir`, `size`, `basename`, `dirname`, `path_join`, `ext` |
 | data | `dict`, `get`, `set`, `keys`, `vals`, `has?`, `json_parse`, `json_print` |
-| modules | `load("path")` under `:fs`, cycle-safe, idempotent |
+| modules | `load("path")` under `:fs`, cycle-safe, idempotent; `export names…` (static visibility contract for `check`/LSP); `undef names…` removes names from the live image |
 | macros | `macro name(params…) = `template` with `,param` substitution; arguments are forms, evaluated only when the expansion reaches them |
+| patterns (W2) | literals, names, `_`, `[x \| rest]`, `[a b]`, `{x y}`, `p \| q`, repeated names = equality; `case v when pat then e … [else e]`; `E-PAT`/`W-UNREACH`/`W-NOMATCH`/`W-GUARDFALL`/`W-DUPGUARD` |
+| types (W3) | strict lens on by default: `E-TYPE`, `E-DYN` (debt warning), `:any` escape; structural records with a row variable; `variant` + `case` completeness |
+| verification (W4) | per-def profiles (`effects`, `exn`, `total`, `div`, `contract`) in `check --json`; `--totality` → `W-PARTIAL`/`W-TERM` with witnesses; `contract f needs … ensures … .` + `--contracts` (`E-CONTRACT`, `W-CONTRACT-UNPROVEN`) + `--assert` (`E-ASSERT`) |
+| tests (W1) | `test name() = expr.`, `test_got`/`test_eq`; `brev test` runs each case in a fresh VM with its own fuel, `--json`, exit 0/1/3 |
 | processes (`:proc`) | `exec(cmd args…)` → `{code out err}`; `args()` under `:env` |
 | network (`:net`, W5) | `net_connect(host port [timeout_ms])`, `tcp_send(fd s)`, `tcp_recv(fd n)`, `tcp_close(fd)`, `http_get(url [timeout_ms])` → `{status headers body}` (plain HTTP, no TLS) |
 
 Paths always use `/` as the canonical separator: `glob`, `dirname`, `basename` and `path_join`
 accept `\` as well and return `/`, so one script runs unchanged on Linux and Windows.
+
+## Since 0.20: waves W1–W6 (0.22.0)
+
+- **W1** — `brev test` in the language; `check` follows `load()`; `fmt --check` canonical on
+  all examples; perf P2 (monomorphic call-site inline cache, superinstructions): 2.28× on
+  the pipeline, 1.57× on `fib` vs the tree walker.
+- **W2** — patterns in clause heads (`[x|rest]`, `{x y}`, literals, `|`, `_`) dispatched by a
+  Maranget decision tree; diagnostics with witnesses; `attempt` is symmetrical
+  (`{ok v}` / `{err code}`).
+- **W3** — strict typing by default (`Ty::Dyn` lens, `E-TYPE`, `E-DYN` debt, `:any` escape);
+  structural row-polymorphic records; `variant` + `case` with completeness witness; unified
+  builtin signatures; let-polymorphism by per-call instantiation.
+- **W4** — verification without SMT: effect profiles by call-graph fixpoint, guard
+  exhaustiveness with a DBM interval solver (`W-PARTIAL` + witness), size-change termination
+  (`W-TERM` + path witness), `needs`/`ensures` contracts (`E-CONTRACT`, runtime `--assert`).
+- **W5** — `brev_eval_ctx` effect vtable for embedders (all effects through host hooks, caps
+  gate before the hook); `:net` TCP client + `http_get`; `examples/lib` modules and 7 real
+  scripts in `examples/scripts` (`examples/tests` now has 181 cases across 9 files).
+- **W6** — REPL keeps its image across parse/type/eval errors and prints diagnostics; `export`
+  / `undef` top-level forms in parse/fmt/check/VM/LSP; LSP publishes `W-PARTIAL`, `W-TERM`,
+  `E-CONTRACT` and shows effect profiles in hover; version 0.22.0 and these honest limits.
+
+Modules live in `examples/lib` (`str`, `list`, `map`, `math`, `test`, `fmt`) and are plain
+BREV files loaded with `load("lib/stats.brev")`.
 
 ## Proofs
 
@@ -311,7 +351,12 @@ rustc 1.99.0, release profile. CI runs the same suite on `ubuntu-latest` and `wi
 
 | Claim | Evidence |
 |---|---|
-| 118 tests, all green | `cargo test` → `118 passed; 0 failed` |
+| 231 tests, all green | `cargo test` → `212 core + 6 semantics + 10 embed + 3 REPL = 231 passed; 0 failed` |
+| in-language test suite | `target/release/brev test examples/tests/*.brev` → `total: 181 passed, 0 failed (9 file(s))` |
+| REPL survives bad input | piped session: `1 / 0.` → `E-RUNTIME`, `bad = ).` → `E-READ`, `z = upper(42).` → `[check E-TYPE:1] repl`, prior `x`/`y` still evaluate, exit 0 (3 integration tests) |
+| `export`/`undef` | `check` on `export g.` with no `g` → `E-EXPORT`; module `export pub.` hides `hidden` from the importer (`E-UNBOUND`); `undef f.` makes `f(1).` → `E-UNBOUND` on tree and VM, redefinition works |
+| LSP publishes W4 diagnostics | `analyse`/`didOpen`: `W-PARTIAL` (witness `f(0)`), `W-TERM` (`spin`), `E-CONTRACT` (`g`); hover on `spin` contains `div: maybe` and `effects:` |
+| examples stay clean | `brev check examples/*.brev` → diagnostics only in `broken.brev` (exit 3: `E-UNBOUND` + `E-EFFECT`); `brev fmt examples/*.brev --check` → exit 0 |
 | the network image runs and refuses effects | `brev serve` + `curl`: `GET /` → 200 (631 bytes), pure program → `{"ok":true,"value":"5050"}`, `caps(:fs)` → `{"ok":false,…}` |
 | C can embed the language | `cc examples/embed.c -Ltarget/release -lbrev` → `{"ok":true,"value":"5050"}`, errors come back as JSON values |
 | LSP follows `load(…)` | scripted session: `double` used in `main.brev` resolves to `file:///…/lib.brev` line 0 |
@@ -320,12 +365,12 @@ rustc 1.99.0, release profile. CI runs the same suite on `ubuntu-latest` and `wi
 | LSP completion and go-to-definition | scripted session: completion → 106 names (user `fact`, record `Point`, builtin `upper`); definition at `fact` → line 1, at `p:x` → line 0 (the `record`), unknown → `null` |
 | records build and read back | `brev run examples/records.brev` → `точка: 3 4`, `сдвиг: 13 14`, `длина отрезка: 7` |
 | inference crosses clause boundaries | `f(x) = x + 1.` + `f("a").` → `E-TYPE аргумент \`f\`: число против строка` |
-| the VM does not change meaning | `python3 tests/vm_diff.py` → 15 examples, 0 differences (records and macros included) |
-| the VM is faster where it counts | `python3 tests/vm_bench.py` → 1.51× on `sum_to(200000)`, 1.24× on `fib(22)` |
+| the VM does not change meaning | `python3 tests/vm_diff.py` → 21 files, 0 differences (3 consecutive runs; records, macros, variants and scripts included) |
+| the VM is faster where it counts | `python3 tests/vm_bench.py` → 1.51× on `sum_to(200000)`, 1.24× on `fib(22)`; after W1 P2: 2.28× pipeline, 1.57× `fib(22)` |
 | a bundle runs without module files | `brev build examples/modules_demo.brev -o demo.brev` → 11 lines, zero `load(` left; `brev run demo.brev` prints the same three lines as the original |
 | LSP answers a real editor session | scripted stdio run: `initialize` → capabilities, `didOpen` broken file → 2 × `E-TYPE` on lines 0 and 1, clean file → `[]`, protocol shutdown → `null`, exit 0 |
 | `check --types` catches real mistakes | a file with `"текст" + 5`, `upper(42)`, `len(3)`, `map(1 …)`, `"x" - 1`, `if 5 then …` → 6 × `E-TYPE` |
-| `check --types` has no false positives | all 15 shipped examples plus the tools `health.brev` → 0 `E-TYPE` |
+| `check` (strict types) has no false positives | `brev check examples/*.brev` → diagnostics only in `broken.brev`; `health.brev` in tools is clean |
 | CI green on two platforms | `gh run list` → `success` for the linux and windows jobs |
 | scripts run from a shebang | `brev install` → `which brev` → `./examples/shebang.brev` → `файлов .brev в /tmp: N` (N counted live), exit 0 |
 | hot reload in one process | `brev watch examples/live.brev` + three saves → `frame: 0 10` → `frame: 0 100` → `frame: 0 1000`, three `[reload]` lines |
@@ -343,7 +388,7 @@ rustc 1.99.0, release profile. CI runs the same suite on `ubuntu-latest` and `wi
 | glue script end to end | `brev run examples/glue.brev` → JSON → dict → counter → `exec` → `attempt`, 0.003 s |
 | 200 000-element pipeline | 0.058 s |
 | 300 000 recursive calls | `--stack-mb 1024 --max-depth 400000` → `300000`, exit 0 (see [Limits](#limits)) |
-| binary size | 954248 bytes, zero crates |
+| binary size | 1944592 bytes, zero crates (release, Linux) |
 
 ## Limits
 
@@ -363,10 +408,33 @@ Named, measured, not hidden:
   same name. No `gensym`, no nested quasiquote, no macro-expansion trace in diagnostics.
 - **Inference is HM with per-call instantiation**: a function whose parameter type is never
   constrained (`id(x) = x`) is usable at several types, while a body that fixes the type
-  (`x + 1`) stays monomorphic and a bad call is reported. There are no type annotations, no
-  record subtyping and no row polymorphism, and `nil` unifies with every type (no option types).
-- **The LSP has no signature help**; completion is a flat name list without type information;
-  go-to-definition follows one level of `load(…)` (it does not recurse through nested modules).
+  (`x + 1`) stays monomorphic and a bad call is reported. There are no parameter type
+  annotations and no row-polymorphic *functions* yet (row variables are inferred for
+  structural records); `nil` unifies with every type (no option types). The strict lens is a
+  best-effort pass with named holes (`E-DYN`, `:any`) — not a soundness proof.
+- **Verification is a fragment, not a prover.** `W-PARTIAL` uses a DBM interval solver over
+  linear guards, `W-TERM` uses size-change graphs, `ensures` is checked only for constant and
+  affine bodies. Nonlinear arithmetic (`x * x`), `%`, string/list conditions and user-defined
+  predicates are **opaque**: the analysis answers "unknown" and stays silent. There is no
+  SMT solver, no model checker, and all of it is opt-in (`--totality`, `--contracts`); the
+  checker never blocks execution.
+- **No GC and no memory cap.** Values are `Rc`-shared; reference cycles are never collected
+  (the image lives until the process exits), and `--fuel`/`--max-depth` bound time and stack,
+  not heap. A program can still allocate until the OS refuses.
+- **Single-threaded.** There are no threads, channels, async tasks or actors: `brev` runs one
+  image on one OS thread (the CLI spawns a worker only to get a 32 MB stack).
+- **No namespaces.** The runtime image is flat. `export names…` is a static visibility
+  contract for `check`/`LSP` only — `load()` still defines every name in the image, so a
+  module cannot truly hide a private helper from another script. `undef` removes a name
+  from the image at runtime.
+- **Small standard library, no packages.** `examples/lib` (`str`, `list`, `map`, `math`,
+  `test`, `fmt`) and the seven `examples/scripts` are the whole library story; there is no
+  package manager, registry, versioning or dependency resolution.
+- **REPL is plain stdin**: no line editing, history or completion; a multi-clause definition
+  is submitted by a blank line, and buffered input at EOF is executed once before exit.
+- **The LSP has no signature help or type-aware completion**; completion is a flat name list;
+  go-to-definition follows one level of `load(…)` (it does not recurse through nested
+  modules); diagnostics are published on open/change only (no workspace-wide analysis).
 - **`brev serve` runs only pure programs** and keeps no state between requests (no live image in
   the sense of `watch`); it is a request/response endpoint, not a REPL over the network.
 - **The VM is not a full compilation tier**: it covers clause bodies, not top-level code; closures
@@ -381,9 +449,10 @@ Named, measured, not hidden:
 - **Network is a minimal client**: plain `http://` only (no TLS/`https`, redirects, proxy,
   chunked trailers), TCP client only (no `listen/accept`, so `brev serve` is still Rust), and
   `:net` needs a host vtable — the CLI installs one, bare `brev_eval` does not.
-- **Not yet**: full type inference (`--strict`), records, a bytecode VM, a package ecosystem.
-- Python is not replaced wholesale: no standard library, no ecosystem. What is replaced is the
-  file/text/JSON glue where a shell script or a Python one-liner used to be.
+- **Not yet**: AOT codegen, an incremental embedding image, threads/concurrency, packages,
+  hygienic macros, a GC or a memory cap.
+- Python is not replaced wholesale: no standard library to speak of, no ecosystem. What is
+  replaced is the file/text/JSON glue where a shell script or a Python one-liner used to be.
 
 ## Roadmap
 
@@ -395,6 +464,14 @@ Named, measured, not hidden:
 - [x] **M3** regex, `format`, `load` modules, `cond`, 13 everyday primitives, `brev install` + shebang, template macros (non-hygienic)
 - [~] **M4** single-file bundling ✅, embedding ABI (`libbrev.so`, C) ✅ · [ ] AOT via cranelift (rejected: needs a dependency), incremental image handle
 - [x] **M5** LSP: diagnostics, completion, go-to-definition (incl. `load`), formatting, hover ✅ · networked live image (`brev serve`) ✅
+- [x] **W1** in-language `brev test`, `check`-follows-`load` fixes, perf P2 (call-site inline cache, superinstructions)
+- [x] **W2** patterns in clause heads + Maranget decision tree + pattern diagnostics
+- [x] **W3** strict typing by default, structural rows, `variant`/`case`, unified signatures
+- [x] **W4** effect profiles, `W-PARTIAL`/`W-TERM` with witnesses, `needs`/`ensures` contracts
+- [x] **W5** `brev_eval_ctx` effect vtable, `:net` client, `examples/lib` and 7 real scripts
+- [x] **W6** REPL error recovery, `export`/`undef`, LSP over W4/W5, 0.22.0 release polish
+- [ ] **W7 (proposed)** threads/concurrency, packages, more scripts on `brev_eval_ctx` (eikon),
+  self-hosting experiment
 
 ## Files
 

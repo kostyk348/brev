@@ -166,13 +166,25 @@ impl Server {
             .unwrap_or_default(),
         };
         self.documents.insert(uri.clone(), source.clone());
-        let found = analyse(&source);
+        let base = uri_to_path(&uri).and_then(|p| p.parent().map(|d| d.to_path_buf()));
+        let found = analyse_with_base(&source, base.as_deref());
         vec![publish(&uri, &found)]
     }
 }
 
 /// Разбор + статика + типы → список (строка 0-базисная, код, сообщение).
+/// W6: сюда же входят W4-диагностики — `W-PARTIAL`/`W-TERM` (флаг `--totality`
+/// включён) и `E-CONTRACT`/`W-CONTRACT-UNPROVEN` (флаг `--contracts`), плюс
+/// профили эффектов в hover. Правило дома не нарушено: это диагностика
+/// редактору, исполнение она не блокирует.
 pub fn analyse(source: &str) -> Vec<(u32, String, String)> {
+    analyse_with_base(source, None)
+}
+
+pub fn analyse_with_base(
+    source: &str,
+    base: Option<&std::path::Path>,
+) -> Vec<(u32, String, String)> {
     let program = match parse::parse(source) {
         Ok(program) => program,
         Err(error) => {
@@ -180,7 +192,14 @@ pub fn analyse(source: &str) -> Vec<(u32, String, String)> {
             return vec![(line, "E-READ".to_string(), error.msg.clone())];
         }
     };
-    let mut report = check::check(&program);
+    let mut report = crate::check::check_with_opts(
+        &program,
+        base,
+        crate::effects::Opts {
+            totality: true,
+            contracts: true,
+        },
+    );
     report.diags.extend(types::typecheck(&program));
     report
         .diags
@@ -282,6 +301,12 @@ pub fn completion_items(text: &str) -> Vec<(String, &'static str)> {
                 crate::parse::Item::Contract { name, .. } => {
                     items.push((name.to_string(), "function"))
                 }
+                crate::parse::Item::Export { names, .. } => {
+                    for name in names {
+                        items.push((name.to_string(), "function"))
+                    }
+                }
+                crate::parse::Item::Undef { .. } => {}
                 crate::parse::Item::Expr(_) => {}
             }
         }
@@ -368,12 +393,13 @@ fn definition_json(uri: &str, text: &str, line: usize, character: usize) -> Stri
 pub fn hover_text(text: &str, line: usize, character: usize) -> Option<String> {
     let word = word_at(text, line, character)?;
     if let Ok(program) = crate::parse::parse(text) {
+        let report = check::check(&program);
         for item in &program.items {
             if let crate::parse::Item::Clause(c) = item {
                 if &*c.name == word {
                     let params: Vec<String> = c.pats.iter().map(|p| p.to_string()).collect();
                     let tail = if c.variadic { " …" } else { "" };
-                    return Some(format!(
+                    let mut text = format!(
                         "{}({}{}) — своя функция, {} клауз(ы) в файле",
                         c.name,
                         params.join(" "),
@@ -383,7 +409,13 @@ pub fn hover_text(text: &str, line: usize, character: usize) -> Option<String> {
                             .iter()
                             .filter(|other| matches!(other, crate::parse::Item::Clause(o) if o.name == c.name))
                             .count()
-                    ));
+                    );
+                    // W4 profile from the checker (effects, exn, total, div, contract)
+                    if let Some(info) = report.defs.iter().find(|d| d.name == word) {
+                        text.push('\n');
+                        text.push_str(info.profile_text().trim());
+                    }
+                    return Some(text);
                 }
             }
             if let crate::parse::Item::Record { name, fields, .. } = item {
@@ -566,6 +598,44 @@ mod tests {
         let mut server = Server::new();
         let out = open(&mut server, "file:///c.brev", "a = upper(42).\n");
         assert!(out.contains("E-TYPE"), "вывод: {}", out);
+    }
+
+    #[test]
+    fn w4_w5_diagnostics_reach_the_editor() {
+        // W-PARTIAL: x = 0 matches neither guard
+        let partial = analyse("f(x) = 1 when x > 0.\nf(x) = 2 when x < 0.\n");
+        assert!(
+            partial.iter().any(|(_, code, _)| code == "W-PARTIAL"),
+            "{:?}",
+            partial
+        );
+        // W-TERM: spin(n + 1) has no decreasing arc
+        let term = analyse("spin(n) = spin(n + 1).\n");
+        assert!(
+            term.iter().any(|(_, code, _)| code == "W-TERM"),
+            "{:?}",
+            term
+        );
+        // E-CONTRACT: g returns 0 but ensures result >= 1
+        let contract = analyse("contract g needs n >= 0 ensures result >= 1.\ng(n) = 0.\n");
+        assert!(
+            contract.iter().any(|(_, code, _)| code == "E-CONTRACT"),
+            "{:?}",
+            contract
+        );
+        // published through the protocol as well
+        let mut server = Server::new();
+        let out = open(&mut server, "file:///w4.brev", "spin(n) = spin(n + 1).\n");
+        assert!(out.contains("W-TERM"), "вывод: {}", out);
+    }
+
+    #[test]
+    fn hover_shows_the_effect_profile() {
+        let hover = hover_text("spin(n) = spin(n + 1).\n", 0, 1).expect("hover");
+        assert!(hover.contains("div: maybe"), "подсказка: {}", hover);
+        assert!(hover.contains("total:"), "нет профиля: {}", hover);
+        let hover = hover_text("read_all() = read(\"/etc/hosts\").\n", 0, 1).expect("hover");
+        assert!(hover.contains("effects:"), "нет эффектов: {}", hover);
     }
 
     #[test]

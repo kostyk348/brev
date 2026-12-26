@@ -57,6 +57,14 @@ pub fn format_program(p: &Program) -> String {
                 }
                 out.push_str(".\n");
             }
+            Item::Export { names, .. } => {
+                let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+                out.push_str(&format!("export {}.\n", names.join(" ")));
+            }
+            Item::Undef { names, .. } => {
+                let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+                out.push_str(&format!("undef {}.\n", names.join(" ")));
+            }
             Item::Contract {
                 name,
                 needs,

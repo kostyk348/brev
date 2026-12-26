@@ -492,6 +492,17 @@ pub struct Clause {
 
 pub enum Item {
     Clause(Clause),
+    /// `export f g.` — публичный интерфейс модуля (W6): статический контракт
+    /// видимости для чекера/LSP. Рантайм-образ плоский (`load` определяет всё).
+    Export {
+        names: Vec<Rc<str>>,
+        line: u32,
+    },
+    /// `undef f g.` — убрать имена из живого образа (W6).
+    Undef {
+        names: Vec<Rc<str>>,
+        line: u32,
+    },
     /// `contract f needs … ensures … .` — контракт функции (W4). Не исполняется
     /// в обычном режиме; `--assert` проверяет пре-/постусловия на вызове.
     Contract {
@@ -551,6 +562,7 @@ impl Program {
                 Item::Record { name, .. } => out.push(name.to_string()),
                 Item::Variant { name, .. } => out.push(name.to_string()),
                 Item::Binding { name, .. } => out.push(name.to_string()),
+                Item::Export { .. } | Item::Undef { .. } => {}
                 Item::Contract { .. } => {}
                 Item::Expr(_) => {}
             }
@@ -843,6 +855,22 @@ impl Parser {
 
     fn item(&mut self) -> Result<Item, Error> {
         let line = self.line();
+        // W6 `export f g.` — список публичных имён модуля. Слова `export` и
+        // `undef` зарезервированы в начале элемента: `export.` — ошибка, а не
+        // привязка с таким именем.
+        if matches!(self.peek(), Tok::Name(n) if &**n == "export") {
+            self.bump(); // export
+            let names = self.name_list("export")?;
+            self.dot()?;
+            return Ok(Item::Export { names, line });
+        }
+        // W6 `undef f g.` — убрать имена из живого образа.
+        if matches!(self.peek(), Tok::Name(n) if &**n == "undef") {
+            self.bump(); // undef
+            let names = self.name_list("undef")?;
+            self.dot()?;
+            return Ok(Item::Undef { names, line });
+        }
         // `contract fact needs n >= 0 and n is int ensures result >= 1.` — W4.
         // Разбирается до клауз: `needs`/`ensures` — обычные имена, роль задаёт
         // позиция после `contract <имя>`.
@@ -1099,6 +1127,47 @@ impl Parser {
         let e = self.expr()?;
         self.dot()?;
         Ok(Item::Expr(e))
+    }
+
+    /// Список имён до `.` для `export`/`undef`: запятые — шум.
+    fn name_list(&mut self, kw: &str) -> Result<Vec<Rc<str>>, Error> {
+        let mut names = Vec::new();
+        loop {
+            while matches!(self.peek(), Tok::Comma) {
+                self.bump();
+            }
+            match self.peek().clone() {
+                Tok::Dot | Tok::Eof => break,
+                Tok::Name(n) => {
+                    if names.iter().any(|x: &Rc<str>| **x == *n) {
+                        return Err(Error::new(
+                            ErrKind::Read,
+                            format!("duplicate name `{}` in `{}`", n, kw),
+                        )
+                        .at(self.line())
+                        .hint(format!("list each name once: {kw} f g.")));
+                    }
+                    names.push(n);
+                    self.bump();
+                }
+                other => {
+                    return Err(Error::new(
+                        ErrKind::Read,
+                        format!("`{}` expects names, got {:?}", kw, other),
+                    )
+                    .at(self.line())
+                    .hint(format!("{kw} f g.")));
+                }
+            }
+        }
+        if names.is_empty() {
+            return Err(
+                Error::new(ErrKind::Read, format!("`{}` needs at least one name", kw))
+                    .at(self.line())
+                    .hint(format!("{kw} f g.")),
+            );
+        }
+        Ok(names)
     }
 
     fn head_at(&self) -> bool {
@@ -2266,6 +2335,16 @@ mod tests {
             Item::Variant { name, .. } => name.to_string(),
             Item::Contract { name, .. } => name.to_string(),
             Item::Expr(e) => e.to_string(),
+            Item::Export { names, .. } => names
+                .iter()
+                .map(|n| n.to_string())
+                .collect::<Vec<_>>()
+                .join(" "),
+            Item::Undef { names, .. } => names
+                .iter()
+                .map(|n| n.to_string())
+                .collect::<Vec<_>>()
+                .join(" "),
         }
     }
 

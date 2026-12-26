@@ -415,6 +415,37 @@ pub fn load(vm: &mut Vm, program: &Program, env: &Env) -> Result<Val, Error> {
                 vm.records.push((name, fields));
                 vm.def_epoch += 1;
             }
+            // W6 `export` — декларация видимости для чекера; рантайм-образ
+            // плоский, поэтому load() ничего не скрывает (граница названа).
+            Item::Export { .. } => {}
+            // W6 `undef f g.` — убрать имена из образа: привязки/функции из
+            // env, макросы, записи, варианты и контракты. Следующий вызов
+            // `f(...)` снова даёт E-UNBOUND, а кеши вызовов сбрасываются.
+            Item::Undef { names, .. } => {
+                for name in names {
+                    let key: &str = name;
+                    let mut cur = Some(env.clone());
+                    while let Some(scope) = cur {
+                        let next = {
+                            let mut b = scope.borrow_mut();
+                            b.vars.remove(key);
+                            b.parent.clone()
+                        };
+                        cur = next;
+                    }
+                    vm.macros.retain(|(existing, _, _)| existing != key);
+                    vm.records.retain(|(existing, _)| existing != key);
+                    vm.contracts.remove(key);
+                    // Вариант: имя суммы убирает её целиком, имя конструктора —
+                    // только этот конструктор.
+                    vm.variants.retain(|(existing, _)| existing != key);
+                    for (_, ctors) in vm.variants.iter_mut() {
+                        ctors.retain(|(c, _)| c != key);
+                    }
+                    vm.def_epoch += 1;
+                }
+                last = Val::Nil;
+            }
             Item::Clause(_) => {}
             Item::Contract { .. } => {}
             Item::Variant { .. } => {}
