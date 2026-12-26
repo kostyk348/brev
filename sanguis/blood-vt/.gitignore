@@ -1,0 +1,11 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/sanguis_blood_vt
+/sanguis_blood_vt
+/sanguis-blood-vt

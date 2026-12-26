@@ -1,0 +1,28 @@
+{
+  "cases": {
+    "dec_line_draw_charset": {
+      "kind": "pkg/vt superset",
+      "why": "pkg/vt maps DEC Special Graphics (ESC ( 0 ... ESC ( B) to box-drawing glyphs ('┌─┐'); tadd-vt ignores charset designators in v0 and prints raw ASCII ('lqk'). pkg/vt follows xterm."
+    },
+    "hts_custom_tab_stop": {
+      "kind": "pkg/vt superset",
+      "why": "pkg/vt implements HTS (ESC H) custom tab stops; tadd-vt has fixed 8-column tab stops and ignores HTS. pkg/vt gives 'a   b' (cursor 5), tadd-vt 'a       b' (cursor 9). pkg/vt follows xterm."
+    },
+    "combining_grapheme": {
+      "kind": "pkg/vt superset",
+      "why": "pkg/vt stores grapheme clusters, so row_text keeps the combining acute ('e\\u0301x'); tadd-vt drops zero-width characters ('ignored in v0', lib.rs put_char w==0) and shows 'ex'. Same visual glyph."
+    },
+    "alt_1047_roundtrip": {
+      "kind": "tadd-vt bug (xterm deviation)",
+      "why": "tadd-vt treats 47/1047 like 1049 (save+restore cursor). xterm ctlseqs: 47 and 1047 switch buffers WITHOUT saving/restoring the cursor; only 1048/1049 touch the cursor. pkg/vt matches xterm (cursor stays on the alt buffer position [1,1]); tadd-vt restores main's [0,4]. Not fixed here: porting this classification into tadd-vt is a tadd-repo change (out of scope for sanguis)."
+    },
+    "ed3_clears_scrollback": {
+      "kind": "tadd-vt bug (xterm deviation)",
+      "why": "tadd-vt's erase_display(3) blanks the active screen as well as scrollback (its own test asserts text()==\"\\n\"); xterm Ps=3 erases saved lines only and leaves the active page. pkg/vt keeps 'three\\nfour'. Fix belongs in tadd-vt crates/tadd-vt/src/lib.rs erase_display mode 3 (scrollback.clear() only)."
+    },
+    "wide_ich": {
+      "kind": "tadd-vt bug (corrupt wide cell)",
+      "why": "tadd-vt insert_chars calls break_wide_at(row, col) on the cell where the insert happens, which blanks the continuation cell of the wide char sitting there; the head (attrs WIDE) is then shifted one column right WITHOUT its WIDE_CONT partner. Resulting grid: col0 blank, col1 '中' (WIDE), col2 blank (not WIDE_CONT), col3 'a' → row_text ' 中 a' — a malformed wide pair. pkg/vt shifts head+tail together → ' 中a' (xterm behavior). Verified at cell level while investigating (col1 WIDE=true, col2 WIDE=false). Fix belongs in tadd-vt crates/tadd-vt/src/lib.rs insert_chars: move the whole wide pair or blank the head too, never leave an orphan WIDE head."
+    }
+  }
+}

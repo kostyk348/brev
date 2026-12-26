@@ -1,0 +1,17 @@
+[package]
+name = "sanguis-rust-dump"
+version = "0.1.0"
+edition = "2021"
+description = "Reference dumper: runs the sanguis ANSI corpus through tadd-vt and prints one JSON object per case"
+publish = false
+
+# Standalone crate: keep it out of the brev workspace at the repo root.
+[workspace]
+
+[[bin]]
+name = "sanguis-rust-dump"
+path = "src/main.rs"
+
+[dependencies]
+# Reference implementation under test. Read-only path dependency; the tadd repo is never modified.
+tadd-vt = { path = "/home/lain/.hermes/profiles/forgessa/workspace/repos/tadd/crates/tadd-vt" }

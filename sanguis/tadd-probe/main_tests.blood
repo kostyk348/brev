@@ -1,0 +1,85 @@
+namespace sanguis_tadd_probe
+
+// Captured from a live `tadd` daemon (world.get, two panes).
+const WORLD_REPLY: str = r#"{"id":1,"ok":true,"data":{"bookmarks":[],"broadcast":[],"camera":{"x":0.0,"y":0.0,"zoom":1.0},"focus":1,"panes":[{"alive":true,"argv":null,"attention":false,"cols":90,"cpu_pct":0.0,"cwd":"/home/lain","exit_code":null,"id":0,"rows":24,"shell":"/bin/sh","title":"/bin/sh","x":0,"y":0},{"alive":true,"argv":null,"attention":false,"cols":90,"cpu_pct":0.0,"cwd":null,"exit_code":null,"id":1,"rows":24,"shell":"/bin/sh","title":"/bin/sh","x":91,"y":0}],"session":"main"}}"#
+
+// Captured from a live `tadd` daemon (ping).
+const PING_REPLY: str = r#"{"id":1,"ok":true,"data":{"pong":true,"version":4}}"#
+
+test "request line is one compact JSON line" {
+    let line = request_line(1, "main")
+    assert line.ends_with("\n")
+    assert line.contains("\"method\":\"world.get\"")
+    assert line.contains("\"session\":\"main\"")
+    assert line.trim() == "{\"id\":1,\"method\":\"world.get\",\"params\":{\"session\":\"main\"}}"
+}
+
+test "ping line is a compact JSON-RPC request" {
+    assert ping_line() == "{\"id\":1,\"method\":\"ping\",\"params\":{}}\n"
+}
+
+test "ping reply decodes pong and protocol version" {
+    let p = parse_ping(PING_REPLY)?
+    assert p.pong
+    assert p.version == 4
+    assert summarize_ping(p) == "tadd proto=4 pong=true\n"
+}
+
+test "parse_world decodes panes, camera and focus" {
+    let w = parse_world(WORLD_REPLY)?
+    assert w.session == "main"
+    assert w.panes.len() == 2
+    assert w.focus == .Some(1)
+    assert w.panes[0].id == 0
+    assert w.panes[0].cols == 90
+    assert w.panes[0].cwd == .Some("/home/lain")
+    assert w.panes[1].id == 1
+    assert w.panes[1].x == 91
+    assert w.panes[1].cwd == .None
+    assert w.camera.zoom == 1.0
+    assert w.broadcast.len() == 0
+}
+
+test "summarize prints one header line and one line per pane" {
+    let w = parse_world(WORLD_REPLY)?
+    let text = summarize(w)
+    let lines = text.lines()
+    assert lines.len() == 3
+    assert lines[0].starts_with("session=main panes=2 focus=1")
+    assert lines[1].contains("#0 90x24 at (0,0) alive")
+    assert lines[2].contains("#1 90x24 at (91,0) alive")
+}
+
+test "an error envelope becomes RpcError with the daemon message" {
+    let bad = r#"{"id":1,"ok":false,"error":"bad params: invalid type: null, expected a string"}"#
+    let caught = try {
+        let _ = parse_world(bad)?
+        "no error"
+    } catch {
+        RpcError { message } => message,
+        std.json.Bad { .. } => "json bad",
+    }
+    assert caught == "bad params: invalid type: null, expected a string"
+}
+
+test "an error envelope on ping also becomes RpcError" {
+    let caught = try {
+        let _ = parse_ping(r#"{"id":1,"ok":false,"error":"no such session: nope"}"#)?
+        "no error"
+    } catch {
+        RpcError { message } => message,
+        std.json.Bad { .. } => "json bad",
+    }
+    assert caught == "no such session: nope"
+}
+
+test "malformed json is rejected" {
+    let caught = try {
+        let _ = parse_world("not json")?
+        "no error"
+    } catch {
+        std.json.Bad { .. } => "bad",
+        RpcError { .. } => "rpc",
+    }
+    assert caught == "bad"
+}

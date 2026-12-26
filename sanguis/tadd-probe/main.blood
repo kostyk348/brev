@@ -1,0 +1,219 @@
+/// A small Blood client for the tadd terminal daemon: `ping` + `world.get` over
+/// a Unix domain socket, printed as a human summary.
+///
+/// Uses only `std` (no packages, no FFI): `std.sys.Unix` for the socket,
+/// `std.sys.Net` for send/recv, `std.io.FdLineReader` for the reply line,
+/// `std.json` for the wire types.
+namespace sanguis_tadd_probe
+
+@derive(std.Json)
+pub struct SessionRef {
+    pub session: str
+}
+
+@derive(std.Json)
+pub struct RpcRequest {
+    pub id: u64
+    pub method: str
+    pub params: SessionRef
+}
+
+@derive(std.Json, Copy)
+pub struct Camera {
+    pub x: f32
+    pub y: f32
+    pub zoom: f32
+}
+
+@derive(std.Json)
+pub struct Bookmark {
+    pub name: str
+    pub x: f32
+    pub y: f32
+    pub zoom: f32
+}
+
+@derive(std.Json)
+pub struct Pane {
+    pub id: u32
+    pub x: i32
+    pub y: i32
+    pub cols: u16
+    pub rows: u16
+    pub title: str
+    pub shell: str
+    pub cwd: Option<str> = .None
+    pub argv: Option<Vec<str>> = .None
+    pub alive: bool
+    pub exit_code: Option<i32> = .None
+    pub attention: bool
+    pub cpu_pct: f32
+}
+
+@derive(std.Json)
+pub struct World {
+    pub session: str
+    pub panes: Vec<Pane>
+    pub camera: Camera
+    pub focus: Option<u32> = .None
+    pub bookmarks: Vec<Bookmark> = []
+    pub broadcast: Vec<u32> = []
+}
+
+@derive(std.Json, Copy)
+pub struct PingOk {
+    pub pong: bool
+    pub version: u64
+}
+
+@derive(Show)
+pub struct RpcError {
+    pub message: str
+}
+
+/// The newline-terminated JSON-RPC request line for `world.get`.
+pub fn request_line(id: u64, session: str) -> str {
+    let req = RpcRequest { id: id, method: "world.get", params: SessionRef { session: session.clone() } }
+    "${std.json.encode(req)}\n"
+}
+
+/// The newline-terminated JSON-RPC request line for `ping` (no params needed).
+pub fn ping_line() -> str {
+    "{\"id\":1,\"method\":\"ping\",\"params\":{}}\n"
+}
+
+/// Parse a `world.get` reply, turning `{"ok":false,"error":...}` into `RpcError`.
+pub fn parse_world(reply: str) -> World fails { std.json.Bad, RpcError } {
+    let c = std.json.Cursor.new(std.bytes.of_str(reply))
+    let ok = c.field("ok").as_bool()?
+    if !ok {
+        let msg = c.opt_str("error")? ?? "unknown rpc error"
+        fail RpcError { message: msg }
+    }
+    let data = c.field("data")?
+    data.decode<World>()?
+}
+
+/// Parse a `ping` reply: `{"ok":true,"data":{"pong":true,"version":4}}`.
+pub fn parse_ping(reply: str) -> PingOk fails { std.json.Bad, RpcError } {
+    let c = std.json.Cursor.new(std.bytes.of_str(reply))
+    let ok = c.field("ok").as_bool()?
+    if !ok {
+        let msg = c.opt_str("error")? ?? "unknown rpc error"
+        fail RpcError { message: msg }
+    }
+    let data = c.field("data")?
+    data.decode<PingOk>()?
+}
+
+/// Human-readable summary of a world: header, then one line per pane.
+pub fn summarize(w: World) -> str {
+    let focus = match w.focus {
+        .Some(f) => "$f",
+        .None => "-",
+    }
+    let out = "session=${w.session} panes=${w.panes.len()} focus=$focus camera=(${w.camera.x},${w.camera.y})@${w.camera.zoom}x\n"
+    for p in w.panes {
+        let alive = if p.alive { "alive" } else { "dead" }
+        let cwd = match p.cwd {
+            .Some(c) => c,
+            .None => "-",
+        }
+        out.push("  #${p.id} ${p.cols}x${p.rows} at (${p.x},${p.y}) $alive cpu=${p.cpu_pct}% shell=${p.shell} title=${p.title} cwd=$cwd\n")
+    }
+    out
+}
+
+/// Human-readable one-line ping summary.
+pub fn summarize_ping(p: PingOk) -> str {
+    let pong = if p.pong { "true" } else { "false" }
+    "tadd proto=${p.version} pong=$pong\n"
+}
+
+/// Socket path: first CLI argument, else `$TADD_SOCK`, else the XDG default.
+pub fn socket_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.arg(0) is .Some(p) {
+        return p
+    }
+    if std.sys.Env.var("TADD_SOCK") is .Some(p) {
+        return p
+    }
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(dir) {
+        return "$dir/tadd/tadd.sock"
+    }
+    "/tmp/tadd-0/tadd.sock"
+}
+
+/// One newline-terminated request/response round-trip on a fresh connection.
+pub fn round_trip(sock: str, line: str) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed, std.io.TooLong } {
+    let fd = std.sys.Unix.connect(sock)?
+    // `send` can fail before the reader takes ownership of `fd`; close it on that path.
+    let send_failed: Option<std.sys.IoError> = try {
+        std.sys.Net.send(fd, std.bytes.of_str(line))?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    if send_failed is .Some(err) {
+        std.sys.Net.close_quiet(move fd)
+        fail err
+    }
+    let reader = std.io.FdLineReader.new(move fd, "tadd", std.io.Options.default())
+    let reply = try {
+        reader.next_line()?
+    } catch {
+        err => {
+            reader.close_quiet()
+            fail err
+        }
+    }
+    defer reader.close_quiet()
+    match reply {
+        .Some(text) => text,
+        .None => fail std.json.Bad { at: 0, expected: "reply line", found: std.json.Token.End },
+    }
+}
+
+/// `world.get` round-trip.
+pub fn probe(sock: str, session: str) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Fs } fails { std.sys.IoError, std.json.Bad, RpcError, std.Malformed, std.io.TooLong } {
+    let reply = round_trip(sock, request_line(1, session))?
+    summarize(parse_world(reply)?)
+}
+
+/// `ping` round-trip: protocol reachability + version.
+pub fn ping(sock: str) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Fs } fails { std.sys.IoError, std.json.Bad, RpcError, std.Malformed, std.io.TooLong } {
+    summarize_ping(parse_ping(round_trip(sock, ping_line())?)?)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Stdio } {
+    let sock = socket_path()
+    let session = std.sys.Env.var("TADD_SESSION") ?? "main"
+    try {
+        let pong = ping(sock)?
+        std.sys.Stdio.write_out(pong)?
+        let summary = probe(sock, session)?
+        std.sys.Stdio.write_out(summary)?
+        0
+    } catch {
+        RpcError { message } => {
+            std.sys.Stdio.eprintln("tadd_probe: rpc error: $message")
+            1
+        }
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("tadd_probe: $sock: i/o failed")
+            1
+        }
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("tadd_probe: bad reply from $sock")
+            1
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("tadd_probe: reply is not valid UTF-8")
+            1
+        }
+        std.io.TooLong { .. } => {
+            std.sys.Stdio.eprintln("tadd_probe: reply line is too long")
+            1
+        }
+    }
+}

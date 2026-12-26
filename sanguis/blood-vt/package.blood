@@ -1,0 +1,6 @@
+Package {
+    name: "sanguis_blood_vt"
+    version: "0.1.0"
+    entry: "sanguis_blood_vt.main"
+    deps: [Dep { name: "vt", source: .Blood }]
+}

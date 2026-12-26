@@ -1,0 +1,104 @@
+/// sanguis_blood_vt — Blood side of the differential VT harness.
+///
+/// Feeds each corpus case into `pkg/vt`'s `vt.Terminal` and prints one JSON
+/// object per line, the same schema the Rust reference dumper prints from
+/// `tadd-vt`:
+///
+///   {"name": "...", "text": "row0\nrow1...", "cursor": [row, col], "alt": false}
+///
+/// `text` = screen rows joined with `\n`, each right-trimmed; `cursor` is the
+/// zero-based `(row, col)`; `alt` is the alternate-screen flag.
+namespace sanguis_blood_vt
+
+@derive(std.Json)
+pub struct Case {
+    pub name: str
+    pub cols: u64
+    pub rows: u64
+    pub input: str
+}
+
+@derive(std.Json)
+pub struct Corpus {
+    pub cases: Vec<Case>
+}
+
+@derive(std.Json)
+pub struct CaseOut {
+    pub name: str
+    pub text: str
+    pub cursor: Vec<u64>
+    pub alt: bool
+}
+
+/// Screen rows joined with `\n`, each right-trimmed (mirrors tadd-vt's `Screen::text`).
+pub fn render_rows(t: vt.Terminal, rows: u64) -> str {
+    let out = ""
+    for r in 0..rows {
+        if r > 0 {
+            out.push("\n")
+        }
+        out.push(std.text.trim_end(t.row_text(r)))
+    }
+    out
+}
+
+/// Run one case through pkg/vt.
+pub fn run_case(c: Case) -> CaseOut {
+    let t = vt.Terminal.new(c.rows, c.cols)
+    t.feed_str(c.input)
+    let cur = t.cursor()
+    let cursor = Vec.new<u64>()
+    cursor.push(cur.row)
+    cursor.push(cur.col)
+    CaseOut {
+        name: c.name.clone(),
+        text: render_rows(t, c.rows),
+        cursor: cursor,
+        alt: t.is_alt_screen(),
+    }
+}
+
+/// One case as a single compact JSON line.
+pub fn json_line(c: Case) -> str {
+    "${std.json.encode(run_case(c))}\n"
+}
+
+/// Parse the corpus JSON and return its cases.
+pub fn parse_corpus(text: str) -> Vec<Case> fails { std.json.Bad } {
+    let corpus = std.json.decode<Corpus>(text)?
+    corpus.cases
+}
+
+/// Usage: sanguis-blood-vt <corpus.json>. Loads the file, dumps one JSON line per case.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.sys.Env.arg(0)
+    if args.is_none() {
+        std.sys.Stdio.eprintln("usage: sanguis-blood-vt <corpus.json>")
+        return 2
+    }
+    let path = args.unwrap_or("q")
+    try {
+        let text = std.sys.Fs.read_text(path)?
+        let cases = parse_corpus(text)?
+        let out = ""
+        for c in cases {
+            out.push(json_line(c))
+        }
+        std.sys.Stdio.write_out(out)?
+        0
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("sanguis-blood-vt: cannot read $path")
+            1
+        }
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("sanguis-blood-vt: bad JSON in $path")
+            1
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("sanguis-blood-vt: $path is not valid UTF-8")
+            1
+        }
+    }
+}
