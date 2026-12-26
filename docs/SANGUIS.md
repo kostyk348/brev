@@ -58,11 +58,11 @@
 `bash sanguis/check.sh` → rc=0, сводка:
 
 ```
-sanguis summary: total=65 pass=59 classified_diff=6 fail=0
+sanguis summary: total=65 pass=62 classified_diff=3 fail=0
 ```
 
-- **59 PASS** — `text`, `cursor`, `alt` совпали байт-в-байт (после парсинга JSON).
-- **6 DIFF*** — расхождения, все 6 классифицированы в `expected-diffs.json`: 3 — `pkg/vt` полнее xterm-семантики, 3 — найденные баги/отклонения `tadd-vt` (см. §3).
+- **62 PASS** — `text`, `cursor`, `alt` совпали байт-в-байт (после парсинга JSON).
+- **3 DIFF*** — расхождения, все классифицированы в `expected-diffs.json`: `pkg/vt` полнее xterm-семантики (DEC graphics, HTS, graphemes). Три отклонения `tadd-vt`, найденные пилотом (ED 3, курсор 47/1047, ICH на широком), исправлены в `tadd-vt` — их кейсы теперь PASS (см. §3).
 - **0 FAIL** — неклассифицированных расхождений нет. Ни один кейс не показал ошибки `pkg/vt`.
 
 Полная таблица (статусы взяты из вывода `check.sh`):
@@ -117,8 +117,8 @@ sanguis summary: total=65 pass=59 classified_diff=6 fail=0
 | 46 | `can_cancels_csi` | 6×3 | CAN (0x18) отменяет CSI, следующий байт печатается | PASS |
 | 47 | `esc_inside_csi` | 6×3 | ESC внутри CSI начинает новую последовательность | PASS |
 | 48 | `c1_csi_single_byte` | 8×2 | однобайтовый C1 CSI (0x9b) как не-UTF-8 → U+FFFD | PASS |
-| 49 | `alt_1047_roundtrip` | 6×2 | 1047h/l: alt-экран и возврат | DIFF* — баг tadd-vt |
-| 50 | `ed3_clears_scrollback` | 6×2 | ED 3 (CSI 3J): очистка scrollback | DIFF* — баг tadd-vt |
+| 49 | `alt_1047_roundtrip` | 6×2 | 1047h/l: alt-экран и возврат | PASS (баг tadd-vt исправлен) |
+| 50 | `ed3_clears_scrollback` | 6×2 | ED 3 (CSI 3J): очистка scrollback | PASS (баг tadd-vt исправлен) |
 | 51 | `sgr_out_of_range_values` | 16×1 | SGR с параметрами >255 и неизвестный 38;9 — текст не теряется | PASS |
 | 52 | `wide_autowrap_off_fits` | 4×1 | широкий символ при DECAWM off, влезает ровно | PASS |
 | 53 | `wide_autowrap_off_last_col` | 3×1 | широкий символ при DECAWM off, не влезает в последнюю колонку | PASS |
@@ -126,7 +126,7 @@ sanguis summary: total=65 pass=59 classified_diff=6 fail=0
 | 55 | `cuu_cud_clamp_region` | 6×4 | CUU/CUD клампятся к границам scroll-региона | PASS |
 | 56 | `ri_at_region_top` | 4×4 | RI (ESC M) на верхней границе региона | PASS |
 | 57 | `wide_erase_partner` | 6×1 | ECH стирает вторую половину широкого символа | PASS |
-| 58 | `wide_ich` | 6×1 | ICH на широком символе: голова и хвост должны сдвигаться вместе | DIFF* — баг tadd-vt |
+| 58 | `wide_ich` | 6×1 | ICH на широком символе: голова и хвост должны сдвигаться вместе | PASS (баг tadd-vt исправлен) |
 | 59 | `wide_dch` | 6×1 | DCH на широком символе (голова) | PASS |
 | 60 | `emoji_four_byte` | 8×2 | 4-байтовый emoji (ширина 2) | PASS |
 | 61 | `ambiguous_width_arrows` | 4×2 | стрелки (ambiguous width) — ширина 1 | PASS |
@@ -136,7 +136,9 @@ sanguis summary: total=65 pass=59 classified_diff=6 fail=0
 | 65 | `wide_dch_at_tail` | 6×1 | DCH на широком символе (курсор на WIDE_CONT) | PASS |
 
 
-## 3. Разбор расхождений (6 DIFF*, 0 FAIL)
+## 3. Разбор расхождений (3 DIFF*, 0 FAIL; 3 бага tadd-vt исправлены после пилота)
+
+> **Upd:** после пилота все три бага `tadd-vt` исправлены в репозитории tadd (ED 3 чистит только scrollback; 47/1047 не сохраняют/восстанавливают курсор — только 1049; ICH сдвигает широкую пару целиком): кейсы `alt_1047_roundtrip`, `ed3_clears_scrollback`, `wide_ich` теперь PASS, в whitelist остались только 3 `pkg/vt`-superset.
 
 Все 6 записей продублированы в `expected-diffs.json` (`kind` + `why`); comparer печатает обоснование рядом со статусом и предупреждает (`WARN`), если запись whitelist'а перестала быть расхождением. Неисправленные баги `tadd-vt` не исправлялись: репозиторий `tadd` в этом пилоте не редактируется.
 
@@ -198,7 +200,7 @@ python3 compare.py corpus/cases.json out/rust.jsonl out/blood.jsonl expected-dif
 | `blood build` (blood-vt, после правки кода) | `ok: built sanguis_blood_vt.main -> sanguis-blood-vt` | 3.25 s; в `check.sh` без изменений — 0.056 s |
 | `cargo test --release` (rust-dump) | 5 passed; 0 failed | 0.27 s |
 | `cargo build --release` (rust-dump) | `Finished release` | 0.014 s (тёплый); первый — 1.61 s (сборка `tadd-vt` + `unicode-width` + `unicode-segmentation`) |
-| `check.sh` целиком | PASS 59 / DIFF* 6 / FAIL 0 | 0.13 s (тёплый); первый прогон — 1.03 s |
+| `check.sh` целиком | PASS 62 / DIFF* 3 / FAIL 0 | 0.13 s (тёплый); первый прогон — 1.03 s |
 | прогон `rust-dump` на 65 кейсов | 65 JSONL-строк | 0.003 s |
 | прогон `blood-vt` на 65 кейсов | 65 JSONL-строк | 0.004 s |
 | `compare.py` | дифф 65 кейсов | 0.027 s |
@@ -271,14 +273,14 @@ rc=1
 
 **Можно ли ставить `pkg/vt` на место `tadd-vt`?** По этому харнессу — да, это правдоподобная замена для ядра экрана, но доказательство пока узкое.
 
-- **Что доказано:** на 65 кейсах (текст/курсор/alt-экран, сетки 3×1…80×24) `pkg/vt` совпал с `tadd-vt` в 59 случаях; все 6 расхождений — в пользу `pkg/vt` (3 кейса, где он следует xterm, а `tadd-vt` нет) либо баги `tadd-vt` (3 кейса: `CSI 3J`, курсор 47/1047, `ICH` на широком символе). `pkg/vt` — pure Blood, `caps: []`, ноль FFI, бинарь 1.2 MB, линкуется только с libc; собирается и проверяется без единой правки кода. `pkg/vt` покрывает заметно больше заявленного (DEC graphics, HTS, graphemes, margins, reflow, prompt marks, Kitty, tmux -CC, HTML-экспорт, zstd-сжатие scrollback).
+- **Что доказано:** на 65 кейсах (текст/курсор/alt-экран, сетки 3×1…80×24) `pkg/vt` совпал с `tadd-vt` в 62 случаях; 3 оставшихся расхождения — в пользу `pkg/vt` (DEC graphics, HTS, graphemes); ещё 3 отклонения `tadd-vt` (`CSI 3J`, курсор 47/1047, `ICH` на широком символе) пилот нашёл и они исправлены в `tadd-vt`. `pkg/vt` — pure Blood, `caps: []`, ноль FFI, бинарь 1.2 MB, линкуется только с libc; собирается и проверяется без единой правки кода. `pkg/vt` покрывает заметно больше заявленного (DEC graphics, HTS, graphemes, margins, reflow, prompt marks, Kitty, tmux -CC, HTML-экспорт, zstd-сжатие scrollback).
 - **Что НЕ доказано (границы эксперимента):** схема сравнивает только `text`/`cursor`/`alt`. Не сравнивались: стили (`fg/bg/attrs/underline` — в `tadd-vt` это `Cell::{fg,bg,attrs}`, в `pkg/vt` — `style_at`/`cell`), содержимое scrollback, `resize`/reflow, байты ответов (`DA1/DA2/DSR/DECRQM` — `take_responses` vs `encode_*`/события), метаданные (`title`, `cwd` из OSC 7, `osc133` — у `tadd-vt` `last_osc133`/`take_osc133`, у `pkg/vt` `prompt_marks`), mouse/key-кодирование, Kitty graphics, tmux -CC, лимиты (OSC 16 KiB; scrollback 5000 у `tadd-vt` vs 10000/1 GiB у `pkg/vt`), инвариантность к разбиению потока (корпус подаётся одной строкой; у обоих есть свои chunk-split тесты), производительность и память на больших потоках, fuzz. Это следующий шаг, а не «зелёно навсегда».
 - **Цена замены в tadd:** `tadd-vt` — 1690 строк + 938 тестов; демон и `tadd-proto`/`tadterm` завязаны на `Screen` (feed, row_text, text, take_responses, take_osc133, scrollback, restore_lines, resize, alt/title/cwd, synchronized_output, kitty_*). У `pkg/vt` есть аналоги почти для всего (`feed`, `row_text`, `scrollback_row_text`, `prompt_marks`, `format_vt/format_plain`, `resize`, `encode_*`), но потребуется адаптер (cold-restore `restore_lines` ↔ `format_vt`/повторный `feed`; `take_responses` ↔ события/replies; `cursor_shape`/`kitty_flags` в `tadd-vt` появились в рабочем дереве, у `pkg/vt` — `modes()`/`kitty_flags()`). Ловушка API уже видна: `vt.Terminal.new(rows, cols)` против `tadd_vt::Screen::new(cols, rows)` (перепутанные порядки), и `row_text` у `pkg/vt` сам не обрезает хвост (в дампере добавлен `trim_end`).
 - **`taddctl` на Blood:** прототип `tadd-probe` (2 RPC, 219 строк + 85 тестов) работает с живым демоном без FFI. Полный `taddctl` — ~1.4k строк Rust, ~40 CLI-команд и ~20 RPC-методов (`session.list/new/kill`, `world.get`, `pane.*`, `blocks.list/block.get`, `recipe.apply`, `bookmark.*`, `broadcast.set`, `camera.set`, …). На Blood это механическая работа: `std.sys.Unix` + `std.json` (`@derive` для типов из `tadd-proto`, `Cursor` там, где гетерогенный payload), плюс ручной разбор CLI-аргументов; реалистичная оценка для `taddctl`-лайт (snapshot/send-line/split/focus/world/panes/blocks) — 1–1.5k строк, 1–2 недели, без принципиальных блокеров. Ограничение: нет `dyn Trait`-объектов, но для CLI-клиента это не нужно.
 - **`tadd-mcp` на Blood:** ~1.5k строк Rust, 13 tools, 943 строки тестов; `pkg/mcp` + `pkg/mcp/stdio` есть, но в `pkg/README.md` помечен **early**. Работа = те же RPC-обёртки + описания tools + conformance по фикстурам `crates/tadd-mcp/tests/mcp_stdio.rs`; главный риск — зрелость/API-churn `pkg/mcp`, а не протокол. Оценка пилота — 1–2 недели после VT-пилота.
 - **Чего НЕ делать:** переносить `tadterm` (нужен `pkg/ui` → Vulkan + `wgpu-native` v29 + dev-пакеты; CPU-рендера нет) и ядро brev (язык-мишень сам pre-alpha). Ядро brev остаётся Rust.
 
-**Итог:** `pkg/vt` — достойная база для пилота замены `tadd-vt` (59/65 PASS, 6 классифицированных DIFF* в пользу `pkg/vt`/багов `tadd-vt`, 0 FAIL). Следующие шаги перед решением: (1) расширить схему сравнения на стили, ответы, scrollback, `resize`/reflow и метаданные; (2) прогнать ≥100 кейсов, включая записанные PTY-потоки и разбиение на чанки; (3) пилот-адаптер `tadd-vt` → `pkg/vt` на ветке `tadd` и живой демон с `cargo test` tadd; (4) затем `taddctl`-лайт на Blood и, опционально, `tadd-mcp`.
+**Итог:** `pkg/vt` — достойная база для пилота замены `tadd-vt` (62/65 PASS, 3 классифицированных DIFF* в пользу `pkg/vt`, 0 FAIL; 3 бага `tadd-vt` найдены и исправлены). Следующие шаги перед решением: (1) расширить схему сравнения на стили, ответы, scrollback, `resize`/reflow и метаданные; (2) прогнать ≥100 кейсов, включая записанные PTY-потоки и разбиение на чанки; (3) пилот-адаптер `tadd-vt` → `pkg/vt` на ветке `tadd` и живой демон с `cargo test` tadd; (4) затем `taddctl`-лайт на Blood и, опционально, `tadd-mcp`.
 
 ## 8. Воспроизведение
 
@@ -286,6 +288,6 @@ rc=1
 export PATH="$HOME/.local/bin:$PATH"   # blood 0.0.23
 cd /home/lain/.hermes/profiles/libraressa/workspace/repos/brev-sanguis/sanguis
 bash check.sh
-# ожидаемо: sanguis summary: total=65 pass=59 classified_diff=6 fail=0
+# ожидаемо: sanguis summary: total=65 pass=62 classified_diff=3 fail=0
 #           exit code 0
 ```
