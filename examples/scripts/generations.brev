@@ -1,0 +1,26 @@
+caps(:fs :env).
+gn_is_num(name) = matches?("^[0-9][0-9]*$" name).
+gn_ids(root) = sort(map(\(n) int(n) filter(gn_is_num ls(root)))).
+gn_dir(root id) = root + "/" + str(id).
+gn_files(root id) = filter(\(f) is_file?(f) glob(gn_dir(root id) + "/**/*")).
+gn_bytes(files) = files|reduce(\(acc f) acc + size(f) 0).
+gn_current_raw(root) = gn_current_done(attempt(\() read(root + "/current"))).
+gn_current_done(r) = gn_current_parse(get("ok" r)) when has("ok" r).
+gn_current_done(r) = nil.
+gn_current_parse(text) = int(trim(text)) when gn_is_num(trim(text)).
+gn_current_parse(text) = nil.
+gn_gen(root id current) = gn_stats_of(root id current gn_files(root id)).
+gn_stats_of(root id current files) = dict("id" id "files" len(files) "bytes" gn_bytes(files) "current" id = current).
+gn_report(root) = gn_report_done(root attempt(\() ls(root))).
+gn_report_done(root lsr) = gn_report_err(root get("err" lsr)) when not has("ok" lsr).
+gn_report_done(root lsr) = gn_report_ids(root gn_ids(root) gn_current_raw(root)).
+gn_report_ids(root ids current) = dict("root" root "current" current "latest" gn_latest(ids) "generations" ids|map(\(id) gn_gen(root id current)) "total_bytes" ids|reduce(\(acc id) acc + get("bytes" gn_gen(root id current)) 0) "errors" list()).
+gn_latest(ids) = nth(ids len(ids) - 1) when len(ids) > 0.
+gn_latest(ids) = nil.
+gn_report_err(root err) = dict("root" root "current" nil "latest" nil "generations" list() "total_bytes" 0 "errors" list(dict("path" root "error" err))).
+gn_emit(ls) = ls|reduce(\(acc l) println(l) nil).
+gn_summary(rep) = concat(list("generations: root=" + get("root" rep) + " current=" + str(get("current" rep)) + " latest=" + str(get("latest" rep)) + " total_bytes=" + str(get("total_bytes" rep))) map(\(g) "gen " + str(get("id" g)) + " files=" + str(get("files" g)) + " bytes=" + str(get("bytes" g)) + " current=" + str(get("current" g)) get("generations" rep))).
+gn_run(path) = gn_emit(concat(gn_summary(gn_report(path)) list(json_print(gn_report(path))))).
+gn_main(argv) = nil when len(argv) = 0.
+gn_main(argv) = gn_run(nth(argv 0)).
+gn_main(args()).

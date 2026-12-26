@@ -68,7 +68,18 @@ pub struct Vm {
     pub contracts: HashMap<String, ContractSpec>,
     /// W4 `--assert`: 0 выкл, 1 needs, 2 ensures, 3 оба (уровни Eiffel).
     pub assert_mode: u8,
+    /// W7: детерминированный бюджет аллокаций в байтах. `--fuel` ограничивает
+    /// шаги, но не кучу; `max_alloc = 0` — без лимита (только для отладки).
+    /// Считаются байты значений, созданных встроенными, списками и записями
+    /// (мелко: Rc-разделяемые части не считается дважды). Это не живой размер
+    /// кучи и не GC — циклы `Rc` по-прежнему не собираются.
+    pub max_alloc: u64,
+    /// Сколько байт бюджета уже израсходовано (монотонно, детерминированно).
+    pub alloc_used: u64,
 }
+
+/// Потолок аллокаций по умолчанию: 64 МиБ на один прогон/VM.
+pub const DEFAULT_MAX_ALLOC: u64 = 64 * 1024 * 1024;
 
 /// Контракт функции в рантайме: имена параметров (из головы первой клаузы)
 /// и формулы `needs`/`ensures` в виде данных.
@@ -109,6 +120,11 @@ impl Vm {
             rng: 0x2545_F491_4F6C_DD1D,
             contracts: HashMap::new(),
             assert_mode: 0,
+            max_alloc: std::env::var("BREV_MAX_ALLOC")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(DEFAULT_MAX_ALLOC),
+            alloc_used: 0,
         }
     }
 
@@ -211,6 +227,46 @@ impl Vm {
             self.fuel -= 1;
         }
         Ok(())
+    }
+
+    /// Проверить, поместится ли ещё `bytes` в бюджет аллокаций, не списывая их.
+    pub fn check_alloc(&self, bytes: u64) -> Result<(), Error> {
+        if self.max_alloc == 0 {
+            return Ok(());
+        }
+        if self.alloc_used.saturating_add(bytes) > self.max_alloc {
+            return Err(Error::new(
+                ErrKind::Limit,
+                format!(
+                    "memory budget exceeded: {} + {} byte(s) > cap {} bytes",
+                    self.alloc_used, bytes, self.max_alloc
+                ),
+            )
+            .hint(
+                "raise `--max-alloc N` (0 = unlimited) or BREV_MAX_ALLOC, or build smaller values",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Списать `bytes` из бюджета аллокаций (E-LIMIT при превышении).
+    pub fn charge(&mut self, bytes: u64) -> Result<(), Error> {
+        self.check_alloc(bytes)?;
+        self.alloc_used = self.alloc_used.saturating_add(bytes);
+        Ok(())
+    }
+
+    /// Списать оценку памяти только что созданного значения: строки — длина,
+    /// списки — `len * size_of::<Val>()`, словари — `len * size_of::<(Val, Val)>()`.
+    /// Мелко: Rc-разделяемые части не считаются дважды.
+    pub fn charge_value(&mut self, value: &Val) -> Result<(), Error> {
+        let bytes = match value {
+            Val::Str(s) | Val::Sym(s) | Val::Key(s) => s.len() as u64,
+            Val::List(items) => (items.len() * std::mem::size_of::<Val>()) as u64,
+            Val::Map(pairs) => (pairs.len() * std::mem::size_of::<(Val, Val)>()) as u64,
+            _ => 0,
+        };
+        self.charge(bytes)
     }
 }
 
@@ -533,55 +589,14 @@ pub fn eval(vm: &mut Vm, form: &Val, env: &Env) -> Result<Val, Error> {
                 // Конструктор варианта: `some(3)` → `(some 3)`, нулевой `none`
                 // остаётся символом. Проверяется по таблице вариантов образа.
                 if let Some((sum, arity)) = vm.variant_ctor(name) {
-                    if arity == 0 && items.len() == 1 {
-                        return Ok(Val::Sym(name.clone()));
-                    }
-                    if items.len() - 1 != arity {
-                        return Err(Error::new(
-                            ErrKind::Arity,
-                            format!(
-                                "constructor `{}` of {} expects {} argument(s), got {}",
-                                name,
-                                sum,
-                                arity,
-                                items.len() - 1
-                            ),
-                        )
-                        .hint(format!(
-                            "variant {}: {}(x) — one argument per field",
-                            sum, name
-                        )));
-                    }
-                    let mut out = Vec::with_capacity(items.len());
-                    out.push(Val::Sym(name.clone()));
-                    for form in &items[1..] {
-                        out.push(eval(vm, form, env)?);
-                    }
-                    return Ok(Val::list(out));
+                    return eval_variant_ctor(vm, name, &sum, arity, items, env);
                 }
             }
             if let Val::Sym(name) = &items[0] {
                 // `Point(1 2)` — конструктор записи: словарь с полями по порядку.
                 if let Some(index) = vm.records.iter().position(|(r, _)| r == &**name) {
                     let (_, fields) = vm.records[index].clone();
-                    if items.len() - 1 != fields.len() {
-                        return Err(Error::new(
-                            ErrKind::Arity,
-                            format!(
-                                "record `{}` expects {} field(s), got {}",
-                                name,
-                                fields.len(),
-                                items.len() - 1
-                            ),
-                        )
-                        .hint("record Point(x y). → Point(1 2)"));
-                    }
-                    let mut pairs: Vec<(Val, Val)> = Vec::with_capacity(fields.len());
-                    for (field, form) in fields.iter().zip(items[1..].iter()) {
-                        let value = eval(vm, form, env)?;
-                        pairs.push((Val::key(field), value));
-                    }
-                    return Ok(Val::Map(std::rc::Rc::new(pairs)));
+                    return eval_record_ctor(vm, name, fields, items, env);
                 }
             }
             let f = eval(vm, &items[0], env)?;
@@ -593,6 +608,75 @@ pub fn eval(vm: &mut Vm, form: &Val, env: &Env) -> Result<Val, Error> {
         }
         v => Ok(v.clone()),
     }
+}
+
+/// Конструктор варианта в дереве: `some(3)` → `(some 3)` (W7: список списывается
+/// из бюджета аллокаций). Вынесено из `eval`, чтобы не растить кадр рекурсии.
+fn eval_variant_ctor(
+    vm: &mut Vm,
+    name: &Rc<str>,
+    sum: &str,
+    arity: usize,
+    items: &[Val],
+    env: &Env,
+) -> Result<Val, Error> {
+    if arity == 0 && items.len() == 1 {
+        return Ok(Val::Sym(name.clone()));
+    }
+    if items.len() - 1 != arity {
+        return Err(Error::new(
+            ErrKind::Arity,
+            format!(
+                "constructor `{}` of {} expects {} argument(s), got {}",
+                name,
+                sum,
+                arity,
+                items.len() - 1
+            ),
+        )
+        .hint(format!(
+            "variant {}: {}(x) — one argument per field",
+            sum, name
+        )));
+    }
+    let mut out = Vec::with_capacity(items.len());
+    out.push(Val::Sym(name.clone()));
+    for form in &items[1..] {
+        out.push(eval(vm, form, env)?);
+    }
+    let value = Val::list(out);
+    vm.charge_value(&value)?;
+    Ok(value)
+}
+
+/// Конструктор записи в дереве: `Point(1 2)` → словарь полей по порядку.
+fn eval_record_ctor(
+    vm: &mut Vm,
+    name: &Rc<str>,
+    fields: Vec<String>,
+    items: &[Val],
+    env: &Env,
+) -> Result<Val, Error> {
+    if items.len() - 1 != fields.len() {
+        return Err(Error::new(
+            ErrKind::Arity,
+            format!(
+                "record `{}` expects {} field(s), got {}",
+                name,
+                fields.len(),
+                items.len() - 1
+            ),
+        )
+        .hint("record Point(x y). → Point(1 2)"));
+    }
+    let mut pairs: Vec<(Val, Val)> = Vec::with_capacity(fields.len());
+    for (field, form) in fields.iter().zip(items[1..].iter()) {
+        let value = eval(vm, form, env)?;
+        pairs.push((Val::key(field), value));
+    }
+    let value = Val::Map(std::rc::Rc::new(pairs));
+    vm.charge_value(&value)?;
+    Ok(value)
 }
 
 /// Special forms are recognised by head name *before* arguments are evaluated.
@@ -637,7 +721,9 @@ fn quasi_value(vm: &mut Vm, form: &Val, env: &Env) -> Result<Val, Error> {
             for item in items.iter() {
                 out.push(quasi_value(vm, item, env)?);
             }
-            Ok(Val::list(out))
+            let value = Val::list(out);
+            vm.charge_value(&value)?;
+            Ok(value)
         }
         other => Ok(other.clone()),
     }
@@ -1748,7 +1834,7 @@ pub fn apply(vm: &mut Vm, f: Val, args: Vec<Val>, env: &Env) -> Result<Val, Erro
             if let Some(err) = vm.cap_denial(def) {
                 return Err(err);
             }
-            call_builtin(vm, def.name, &args, env)
+            call_builtin_charged(vm, def.name, &args, env)
         }
         other => Err(Error::new(
             ErrKind::Type,
@@ -1918,7 +2004,9 @@ pub(crate) fn call_builtin_public(
         return Err(err);
     }
     let name = def.name;
-    call_builtin(vm, name, &args, env)
+    let value = call_builtin(vm, name, &args, env)?;
+    vm.charge_value(&value)?;
+    Ok(value)
 }
 
 /// Суперинструкции вызывают встроенную функцию ровно с двумя аргументами,
@@ -1944,7 +2032,15 @@ pub(crate) fn call_builtin_pair(
     if let Some(err) = vm.cap_denial(def) {
         return Err(err);
     }
-    call_builtin(vm, def.name, &[a, b], env)
+    let value = call_builtin(vm, def.name, &[a, b], env)?;
+    vm.charge_value(&value)?;
+    Ok(value)
+}
+
+fn call_builtin_charged(vm: &mut Vm, name: &str, args: &[Val], env: &Env) -> Result<Val, Error> {
+    let value = call_builtin(vm, name, args, env)?;
+    vm.charge_value(&value)?;
+    Ok(value)
 }
 
 fn call_builtin(vm: &mut Vm, name: &str, args: &[Val], env: &Env) -> Result<Val, Error> {
@@ -1967,6 +2063,15 @@ fn call_builtin(vm: &mut Vm, name: &str, args: &[Val], env: &Env) -> Result<Val,
         "+" => {
             // Strings concatenate: in a glue language `"a" + b` is not a typo.
             if !args.is_empty() && args.iter().all(|v| matches!(v, Val::Str(_))) {
+                // W7: charge before building so a doubling loop (`s = s + s`)
+                // hits E-LIMIT before it asks the allocator for the big buffer.
+                let mut total: u64 = 0;
+                for a in args {
+                    if let Val::Str(x) = a {
+                        total = total.saturating_add(x.len() as u64);
+                    }
+                }
+                vm.check_alloc(total)?;
                 let mut s = String::new();
                 for a in args {
                     if let Val::Str(x) = a {
@@ -2109,12 +2214,15 @@ fn call_builtin(vm: &mut Vm, name: &str, args: &[Val], env: &Env) -> Result<Val,
             Ok(items[i as usize].clone())
         }
         "push" => {
-            let mut items = need_list("push", &args[0])?.to_vec();
+            let base = need_list("push", &args[0])?;
+            vm.check_alloc(((base.len() as u64) + 1) * std::mem::size_of::<Val>() as u64)?;
+            let mut items = base.to_vec();
             items.push(args[1].clone());
             Ok(Val::list(items))
         }
         "cons" => {
             let tail = need_list("cons", &args[1])?;
+            vm.check_alloc(((tail.len() as u64) + 1) * std::mem::size_of::<Val>() as u64)?;
             let mut items = Vec::with_capacity(tail.len() + 1);
             items.push(args[0].clone());
             items.extend_from_slice(tail);
@@ -2123,6 +2231,9 @@ fn call_builtin(vm: &mut Vm, name: &str, args: &[Val], env: &Env) -> Result<Val,
         "concat" => {
             let a = need_list("concat", &args[0])?;
             let b = need_list("concat", &args[1])?;
+            vm.check_alloc(
+                ((a.len() as u64) + (b.len() as u64)) * std::mem::size_of::<Val>() as u64,
+            )?;
             let mut out = Vec::with_capacity(a.len() + b.len());
             out.extend_from_slice(a);
             out.extend_from_slice(b);
@@ -2151,11 +2262,14 @@ fn call_builtin(vm: &mut Vm, name: &str, args: &[Val], env: &Env) -> Result<Val,
                 )
                 .hint("build big sequences with recursion and an accumulator"));
             }
+            vm.check_alloc((n as u64) * std::mem::size_of::<Val>() as u64)?;
             Ok(Val::list((a..b).map(Val::Int).collect()))
         }
         "map" => {
             let f = args[0].clone();
-            let items = need_list("map", &args[1])?.to_vec();
+            let items = need_list("map", &args[1])?;
+            vm.check_alloc((items.len() as u64) * std::mem::size_of::<Val>() as u64)?;
+            let items = items.to_vec();
             let mut out = Vec::with_capacity(items.len());
             // HOF-мост без Vec на элемент (PERF §6.1): для быстрой формы замыкания
             // аргументы едут в одном переиспользуемом буфере на весь конвейер.
@@ -2179,7 +2293,9 @@ fn call_builtin(vm: &mut Vm, name: &str, args: &[Val], env: &Env) -> Result<Val,
         }
         "filter" => {
             let f = args[0].clone();
-            let items = need_list("filter", &args[1])?.to_vec();
+            let items = need_list("filter", &args[1])?;
+            vm.check_alloc((items.len() as u64) * std::mem::size_of::<Val>() as u64)?;
+            let items = items.to_vec();
             let mut out = Vec::new();
             if let Val::Fn(c) = &f {
                 if vm.assert_mode == 0 {
@@ -2696,6 +2812,7 @@ fn call_builtin(vm: &mut Vm, name: &str, args: &[Val], env: &Env) -> Result<Val,
                     a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal)
                 }
             });
+            vm.check_alloc((sorted.len() as u64) * std::mem::size_of::<Val>() as u64)?;
             Ok(Val::list(sorted))
         }
         "contains?" => Ok(match (&args[1], &args[0]) {
@@ -2744,6 +2861,26 @@ fn call_builtin(vm: &mut Vm, name: &str, args: &[Val], env: &Env) -> Result<Val,
         }
         "repeat" => {
             let count = num_of(&args[1])? as usize;
+            let bytes = match &args[0] {
+                Val::Str(text) => (text.len() as u64).checked_mul(count as u64),
+                Val::List(items) => (items.len() as u64)
+                    .checked_mul(count as u64)
+                    .and_then(|n| n.checked_mul(std::mem::size_of::<Val>() as u64)),
+                other => {
+                    return Err(Error::new(
+                        ErrKind::Type,
+                        format!("repeat: не строка и не список: {:?}", other),
+                    ))
+                }
+            };
+            let bytes = bytes.ok_or_else(|| {
+                Error::new(
+                    ErrKind::Limit,
+                    "memory budget exceeded: repeat size overflows address space",
+                )
+                .hint("lower the repeat count or raise `--max-alloc N` (0 = unlimited)")
+            })?;
+            vm.check_alloc(bytes)?;
             Ok(match &args[0] {
                 Val::Str(text) => Val::string(text.repeat(count)),
                 Val::List(items) => {
@@ -2753,12 +2890,7 @@ fn call_builtin(vm: &mut Vm, name: &str, args: &[Val], env: &Env) -> Result<Val,
                     }
                     Val::list(out)
                 }
-                other => {
-                    return Err(Error::new(
-                        ErrKind::Type,
-                        format!("repeat: не строка и не список: {:?}", other),
-                    ))
-                }
+                _ => unreachable!("repeat type checked above"),
             })
         }
         "index_of" => match (&args[1], &args[0]) {

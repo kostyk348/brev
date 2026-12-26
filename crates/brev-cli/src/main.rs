@@ -21,7 +21,7 @@ fn usage() {
         "brev {v} — clause syntax, agent-native, hot reload\n\
          \n\
          USAGE\n\
-         \x20 brev run <file.brev> [--fuel N] [--max-depth N] [--trace] [--print] [--json] [--assert[=pre|post|all]] [-- args...]\n\
+         \x20 brev run <file.brev> [--fuel N] [--max-depth N] [--max-alloc N] [--trace] [--print] [--json] [--assert[=pre|post|all]] [-- args...]\n\
          \x20 brev eval \"<source>\"          source may omit the final `.`\n\
          \x20 brev repl                     live image: clauses redefined in place\n\
          \x20 brev watch <file.brev>         reload on save, keep the image\n\
@@ -47,6 +47,7 @@ fn usage() {
 struct Opts {
     fuel: Option<u64>,
     max_depth: Option<u32>,
+    max_alloc: Option<u64>,
     trace: bool,
     print: bool,
     json: bool,
@@ -68,6 +69,7 @@ fn parse_opts(args: &[String]) -> Opts {
     let mut o = Opts {
         fuel: None,
         max_depth: None,
+        max_alloc: None,
         trace: false,
         print: false,
         json: false,
@@ -100,6 +102,12 @@ fn parse_opts(args: &[String]) -> Opts {
             "--max-depth" => {
                 if let Some(v) = args.get(i + 1).and_then(|s| s.parse::<u32>().ok()) {
                     o.max_depth = Some(v);
+                    i += 1;
+                }
+            }
+            "--max-alloc" => {
+                if let Some(v) = args.get(i + 1).and_then(|s| s.parse::<u64>().ok()) {
+                    o.max_alloc = Some(v);
                     i += 1;
                 }
             }
@@ -145,6 +153,9 @@ fn make_vm(o: &Opts) -> Vm {
     vm.host = Some(host::native_host());
     if let Some(f) = o.fuel {
         vm.fuel = f;
+    }
+    if let Some(a) = o.max_alloc {
+        vm.max_alloc = a;
     }
     if o.no_vm {
         vm.vm_disabled = true;
@@ -296,11 +307,13 @@ fn can_auto_dot(src: &str) -> bool {
 /// budget is restored on failure, and the caller prompts again.
 fn repl_submit(vm: &mut Vm, env: &Env, src: &str) {
     let fuel = vm.fuel;
+    let alloc_used = vm.alloc_used;
     let program = match parse::parse(src) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("{}", e);
             vm.fuel = fuel;
+            vm.alloc_used = alloc_used;
             return;
         }
     };
@@ -321,6 +334,7 @@ fn repl_submit(vm: &mut Vm, env: &Env, src: &str) {
         Err(e) => {
             eprintln!("{}", e);
             vm.fuel = fuel; // one exhausted budget must not poison the session
+            vm.alloc_used = alloc_used;
         }
     }
 }
@@ -468,6 +482,7 @@ fn cmd_watch(args: &[String]) -> i32 {
         }
         stamp = s;
         vm.fuel = 10_000_000; // fresh budget per reload
+        vm.alloc_used = 0;
         let (new_names, r) = load_file(&mut vm, &env);
         match r {
             Ok(_) => {
@@ -829,6 +844,7 @@ fn cmd_test(args: &[String]) -> i32 {
             brev_core::test::RunOpts {
                 fuel: o.fuel,
                 max_depth: o.max_depth,
+                max_alloc: o.max_alloc,
                 host: Some(host::native_host()),
             },
         ) {

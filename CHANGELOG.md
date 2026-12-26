@@ -1,5 +1,48 @@
 # Changelog
 
+## 0.23.0 (W7) — бюджет памяти, eikon-скрипты, позиция по конкурентности
+
+- **Бюджет аллокаций `--max-alloc` (W7).** `--fuel` ограничивал шаги, но не кучу; теперь у
+  `Vm` есть детерминированный бюджет `max_alloc`/`alloc_used` (по умолчанию **64 МиБ**;
+  `0` — без лимита; источники: флаг `--max-alloc N`, env `BREV_MAX_ALLOC`, поле
+  `BrevCtx.max_alloc` в `brev_eval_ctx`, а также `--max-alloc` у `brev test`). Встроенные
+  функции, списки, записи и строки списывают байты значений; для известных размеров
+  (`+`, `repeat`, `range`, `push`, `cons`, `concat`, `map`/`filter`, `sort`) проверка идёт
+  **до** аллокации, поэтому `grow(s) = grow(s + s)` и `repeat("x" 100000000)` падают
+  чисто. Превышение — новый код **`E-LIMIT`** (`memory budget exceeded: … > cap … bytes`),
+  он **не** ловится `attempt`/`try`. Дерево и байткод-VM списывают одинаково (общая
+  обёртка встроенных + `MakeList`/конструктор записи в байткоде); `brev test` и REPL
+  сбрасывают бюджет на кейс/ввод. Честная граница: это накопительный поверхностный бюджет
+  аллокационного трафика, а не живая куча и не GC — циклы `Rc` по-прежнему не собираются.
+- **5 eikon-скриптов на существующих хуках `brev_eval_ctx` (W7).** `examples/scripts/`:
+  `eikon_init.brev` (init.conf → проверка ключей/монтирований/сервисов и план загрузки),
+  `fstab_gen.brev` (манифест → канонический fstab с pass 0/1/2, дубликаты/ошибки),
+  `generations.brev` (поколения ФС: файлы/байты/current/latest через `ls`/`glob`/`size`),
+  `proc_view.brev` (ps-подобный обзор `/proc`: pid/name/state/ppid/rss, топ по памяти),
+  `net_conf.brev` (разбор/валидация IPv4/CIDR/маршрутов и канонический формат). Только
+  `caps(:fs :env)` и существующие хуки `fs_read/fs_ls/fs_stat/fs_canonicalize` — новых
+  хост-хуков нет. Фикстуры в `examples/scripts/fixtures/eikon/`, **79 кейсов** в
+  `examples/tests/eikon_scripts_test.brev` (итого 260 кейсов в 10 файлах); каждый скрипт
+  даёт одинаковый вывод с `BREV_NO_VM=1`; `brev_eval_ctx` с виртуальной ФС исполняет
+  `eikon_init.brev` через C ABI (Rust-тест в `brev-embed` + строка `max_alloc` в
+  `examples/embed.c`), `docs/SCRIPTS.md` дополнен разделами S8–S12.
+- **Конкурентность — названная позиция (W7).** Язык однопоточный: потоков, каналов,
+  async-задач и акторов нет, `Vm` не `Send`/`Sync`. Конкурентность даёт хост: eikon
+  запускает несколько изолированных `brev_eval_ctx` (свежий VM/среда/caps/бюджеты) в своих
+  потоках. Записано в README (EN/RU) и `docs/ARCHITECTURE.md`; в язык ничего не добавлено.
+- **Пакеты/self-hosting — сознательно не в W7.** Манифеста и менеджера пакетов нет:
+  синтаксис без спеки не выдумывался; остаётся в W8.
+- **Релиз:** версия 0.23.0 (`Cargo.toml` + `Cargo.lock`), README.md/README.ru.md обновлены
+  (W7, честные пределы: бюджет аллокаций вместо «нет лимита памяти», однопоточность и
+  конкурентность через хост, 12 скриптов, нет пакетов), `docs/SCRIPTS.md` (12 скриптов,
+  80+79 кейсов), `docs/ARCHITECTURE.md` (память/бюджет, конкурентность), `docs/SPEC.md`.
+- **Гейты:** `cargo test` → `212 core + 11 семантика + 12 embed + 3 REPL + 3 limits =
+  241 passed; 0 failed`; `brev test examples/tests/*.brev` → `260 passed (10 файлов)`;
+  `python3 tests/vm_diff.py` → `21 файлов, 0 расхождений` ×3; `brev check examples/*.brev`
+  — диагностики только в `broken.brev` (`E-UNBOUND` + `E-EFFECT`, exit 3);
+  `brev fmt examples/*.brev --check` → exit 0; C-пример (`cc … -lbrev`) печатает
+  `brev version: 0.23.0` и `E-LIMIT` для `max_alloc`.
+
 ## 0.22.0 (W1–W6 закрыты) — полировка и релиз
 
 Версия догоняет волны W1–W5 (они вышли без отдельной записи в CHANGELOG) и добавляет W6:

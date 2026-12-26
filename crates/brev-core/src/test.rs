@@ -615,6 +615,8 @@ pub struct RunOpts {
     /// Per-case recursion depth override (library callers on small native
     /// stacks, e.g. cargo test threads, should cap it).
     pub max_depth: Option<u32>,
+    /// W7: per-case allocation budget override (default: VM default, 64 MiB).
+    pub max_alloc: Option<u64>,
     /// W5: host effect vtable for tests that exercise effects (`:net` etc.).
     pub host: Option<crate::host::HostHandle>,
 }
@@ -658,6 +660,9 @@ pub fn run_source(file: &str, src: &str, opts: RunOpts) -> Result<Vec<CaseResult
         }
         if let Some(d) = opts.max_depth {
             vm.max_depth = d;
+        }
+        if let Some(a) = opts.max_alloc {
+            vm.max_alloc = a;
         }
         // The template image contributes what a fresh VM cannot inherit from
         // the environment: capabilities, macros and records.

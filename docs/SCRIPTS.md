@@ -1,19 +1,23 @@
-# examples/scripts — 7 реальных скриптов вместо Bash-клея
+# examples/scripts — 12 реальных скриптов вместо Bash-клея
 
 Срез «реальной пользы» из `docs/RESEARCH-ecosystem.md` §3: каждый скрипт заменяет
 связку `grep`/`awk`/`sed`/`sort`/`uniq`/`find` и возвращает структуру (JSON), а не
 только текст. Без аргументов скрипт — тихая библиотека: `main(args())` — no-op,
 поэтому его безопасно `load()`-ить из тестов и вызывать функции напрямую.
 
-Все 7 скриптов проходят `brev check` без диагностик и `brev fmt --check` (exit 0).
-Тесты: `examples/tests/scripts_test.brev` — **80 сценарных кейсов**; фикстуры —
-`examples/scripts/fixtures/`.
+Все 12 скриптов проходят `brev check` без диагностик и `brev fmt --check` (exit 0)
+(тестовые файлы `examples/tests/*` намеренно не канонизируются `fmt`: раннеру нужны
+запятые в `test_got("имя", got, want)`).
+Тесты: `examples/tests/scripts_test.brev` — **80 сценарных кейсов** (7 клеевых
+скриптов) и `examples/tests/eikon_scripts_test.brev` — **79 кейсов** (5 eikon-скриптов);
+фикстуры — `examples/scripts/fixtures/` и `examples/scripts/fixtures/eikon/`.
 
 ```
 brev test examples/tests/scripts_test.brev            # 80 passed
+brev test examples/tests/eikon_scripts_test.brev      # 79 passed
 brev test examples/tests/scripts_test.brev --json     # машиночитаемый отчёт
 brev test examples/tests/scripts_test.brev --filter fs_sweep
-cargo build --release && ./target/release/brev test examples/tests/*.brev  # 181 passed
+cargo build --release && ./target/release/brev test examples/tests/*.brev  # 260 passed
 ```
 
 ## Сводка
@@ -27,6 +31,11 @@ cargo build --release && ./target/release/brev test examples/tests/*.brev  # 181
 | `pkg_check.brev` | CI-аудит: LICENSE/README, `brev check` всех `.brev`, `cargo check`, exit 1 при провале | `:proc :fs :env` | 11 |
 | `diff_lines.brev` | построчное сравнение двух файлов: `changed/missing/extra`, номер строки, JSON | `:fs :env` | 9 |
 | `api_health.brev` | HTTP GET по списку URL: `{url code ms status}`; мост через curl до `:net` | `:proc :env` | 11 |
+| `eikon_init.brev` | boot/init-конфиг eikon → проверка ключей, монтирования, сервисы, план загрузки | `:fs :env` | 16 |
+| `fstab_gen.brev` | манифест монтирований → канонические строки fstab (pass 0/1/2), дубликаты/ошибки | `:fs :env` | 16 |
+| `generations.brev` | ФС по поколениям через хук-ФС: id, файлы, байты, current/latest, итог | `:fs :env` | 13 |
+| `proc_view.brev` | ps-подобный обзор `/proc` через хуки: pid, name, state, ppid, rss, топ по памяти | `:fs :env` | 12 |
+| `net_conf.brev` | разбор/валидация/канонический формат сетевой конфигурации (iface/route) | `:fs :env` | 22 |
 
 Общие свойства: детерминированный вывод (нет времени/случайностей; `json_print`
 сохраняет порядок вставки), ошибки чтения/процессов — значения в отчёте
@@ -175,6 +184,98 @@ fail http://127.0.0.1:7892/nope code=404 ms=0
 - Проверено живьём на локальном `brev serve`: `GET /` → 200 ok, `/nope` → 404 fail,
   недоступный порт → error с текстом curl.
 
+## Eikon-скрипты (W7): только существующие хуки `brev_eval_ctx`
+
+Пять скриптов ниже — сценарии для eikon (загрузка, таблица монтирования, поколения ФС,
+`/proc`, сеть). Они используют **только** `caps(:fs :env)` и существующие хуки
+`fs_read/fs_ls/fs_stat/fs_canonicalize` из `BrevVtable`: новых хост-хуков не добавлено,
+поэтому те же скрипты работают и в CLI, и под `brev_eval_ctx` с виртуальной ФС
+(тест `ctx_runs_an_eikon_script_through_virtual_fs_hooks` в `crates/brev-embed` гоняет
+`eikon_init.brev` из Rust/C ABI). Каждый скрипт даёт одинаковый вывод с `BREV_NO_VM=1`
+(дерево = VM), проходит `brev check` и `brev fmt --check`.
+
+### S8. `eikon_init.brev`
+
+```
+brev run examples/scripts/eikon_init.brev -- examples/scripts/fixtures/eikon/init.conf
+```
+```
+eikon_init: hostname=eikon mounts=2 services=2 ok=true
+{"ok":true,"hostname":"eikon","root":"/dev/vda2","mounts":[...],"services":[...],"missing":[],"errors":[],"steps":["mount /boot vfat /dev/vda1","mount / btrfs /dev/vda2","hostname eikon","start sshd","start netd"]}
+```
+- Конфиг: `key=value`, `mount <device> <path> <fstype> [opts]`, `service <name> [after=<svc>]`.
+- Обязательные ключи `hostname`, `root`; отсутствие → `missing` и `ok=false`. Битые строки —
+  в `errors` (`unrecognised line`, `mount needs device path fstype`, …), разбор не падает.
+- `steps` детерминирован: монтирования в порядке файла, `hostname`, затем сервисы в порядке файла.
+
+### S9. `fstab_gen.brev`
+
+```
+brev run examples/scripts/fstab_gen.brev -- examples/scripts/fixtures/eikon/mounts.tsv
+```
+```
+fstab_gen: entries=3 duplicates=0 errors=0 ok=true
+{..., "lines":["/dev/vda1 / btrfs defaults,compress 0 1","/dev/vda2 /home ext4 defaults,noatime 0 2","/dev/vda3 none swap sw 0 0"], "fstab":"# generated ...\n..."}
+```
+- Вход: `<device> <mount> <fstype> [options]`; options по умолчанию `defaults`.
+- `pass`: 1 для `/`, 0 для `swap`/`none`, 2 для остальных; `dump` всегда 0.
+- Дубликаты точек монтирования → `duplicates` и `ok=false`; относительный путь (не `/` и не
+  `none`) и короткая строка → `errors`. Пустой вход → пустой `fstab`.
+
+### S10. `generations.brev`
+
+```
+brev run examples/scripts/generations.brev -- examples/scripts/fixtures/eikon/gen
+```
+```
+generations: root=examples/scripts/fixtures/eikon/gen current=2 latest=2 total_bytes=47
+gen 1 files=2 bytes=22 current=false
+gen 2 files=2 bytes=25 current=true
+```
+- `<root>/<N>/...` — поколения (только числовые имена, сортировка по числу, не по строке);
+  `<root>/current` (если есть) — номер текущего поколения; нечисловые записи игнорируются.
+- Обход файлов через `glob`/`is_file?`/`size`/`ls` — под `brev_eval_ctx` это хуки
+  `fs_ls`/`fs_stat`. Отсутствующий корень → `errors` с сообщением, не падение.
+
+### S11. `proc_view.brev`
+
+```
+brev run examples/scripts/proc_view.brev -- examples/scripts/fixtures/eikon/proc
+```
+```
+proc_view: root=examples/scripts/fixtures/eikon/proc count=3 total_rss_kb=3584 errors=0
+pid=1 name=init state=S ppid=0 rss_kb=1024
+pid=42 name=sh state=R ppid=1 rss_kb=512
+pid=128 name=netd state=S ppid=1 rss_kb=2048
+```
+- `<root>/<pid>/status` в формате `/proc` (`Key: value`); нужны `Name`, `State`, `Pid`,
+  `PPid`, `VmRSS` (значение `1024 kB` → `rss_kb=1024`). Нечисловые записи (`uptime`) пропускаются.
+- `pv_sorted`/`pv_top` — порядок по `rss_kb` desc, при равенстве `pid` asc; отсутствующий
+  `status` попадает в `errors`, остальные процессы остаются.
+
+### S12. `net_conf.brev`
+
+```
+brev run examples/scripts/net_conf.brev -- examples/scripts/fixtures/eikon/net.conf
+```
+```
+net_conf: interfaces=2 routes=1 errors=0 ok=true
+# generated by net_conf.brev
+[eth0]
+mode = dhcp
+[eth1]
+mode = static
+address = 10.0.0.2/24
+gateway = 10.0.0.1
+dns = 1.1.1.1,8.8.8.8
+[route]
+default via 10.0.0.1 dev eth1
+```
+- Формат: `iface <name> dhcp` | `iface <name> static <addr>/<prefix> [gw <ip>] [dns <ip>...]`,
+  `route <dest> via <gw> dev <iface>`.
+- IPv4 проверяется по октетам 0..255 (split/числа), CIDR — префикс 0..32; битый адрес/шлюз/
+  строка маршрута и неизвестный режим → `errors` (`ok=false`), дубликаты имён → `duplicates`.
+
 ## Фикстуры
 
 `examples/scripts/fixtures/`:
@@ -186,7 +287,11 @@ fail http://127.0.0.1:7892/nope code=404 ms=0
 - `pkg_ok/` (LICENSE + README.md + good.brev), `pkg_bad/` (без LICENSE/README +
   broken.brev);
 - `diff_a.txt` / `diff_b.txt` (известное отличие на строке 2 и missing на 4),
-  `diff_same_*`, `diff_empty_*`.
+  `diff_same_*`, `diff_empty_*`;
+- `eikon/init.conf` (hostname/root, 2 mount, 2 service), `eikon/mounts.tsv` (корень, /home, swap),
+  `eikon/net.conf` (dhcp + static с dns, 1 route);
+- `eikon/gen/` — поколения `1` (2 файла, 22 байта), `2` (2 файла, 25 байт), `current`=`2`,
+  `notes.txt` (не поколение); `eikon/proc/` — `1/status`, `42/status`, `128/status`, `uptime`.
 
 ## Границы и честные замечания
 
@@ -200,3 +305,9 @@ fail http://127.0.0.1:7892/nope code=404 ms=0
   появлении примитивов (`:net`, rename/delete) заменяется.
 - Тестовый кейс `fs_sweep` с `--apply` пишет в `/tmp/brev_scripts_sweep_test` и
   сбрасывает его в setup, поэтому повторный прогон `brev test` идемпотентен.
+- Eikon-скрипты (W7) — это **не** новые хост-хуки: только `:fs`/`:env` и существующий
+  vtable (`fs_read/fs_ls/fs_stat/fs_canonicalize`). Всё остальное — чистые функции над
+  строками/списками; `load()` в тесте через `brev_eval_ctx` тоже идёт через хук `fs_read`.
+- Для eikon-скриптов вход/выход — обычный текст (`status`, `fstab`, `net.conf`), а не
+  бинарный формат: так их можно проверить фикстурами и глазами; тяжёлые данные
+  (списки файлов, процессы) остаются структурами в JSON-отчёте.

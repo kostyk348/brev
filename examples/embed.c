@@ -114,5 +114,12 @@ int main(void) {
     printf("argv: %s\n", answer);
     brev_free(answer);
 
+    /* 6) W7: бюджет аллокаций в контексте хоста — E-LIMIT вместо роста RAM */
+    BrevCtx tight = { .vtable = &virt_vtable, .user = &calls, .caps = BREV_CAP_ALL,
+                      .fuel = 0, .max_depth = 0, .max_alloc = 4096 };
+    answer = run_ctx(&tight, "grow(s) = grow(s + s). grow(\"x\").");
+    printf("max_alloc: %s\n", answer);
+    brev_free(answer);
+
     return 0;
 }

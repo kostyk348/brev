@@ -7,7 +7,7 @@
 `fact(n) = 1 when n <= 1.` · `fact(n) = n * fact(n - 1).` · hot reload · capability-gated effects · deterministic budgets
 
 [![CI](https://github.com/kostyk348/brev/actions/workflows/ci.yml/badge.svg)](https://github.com/kostyk348/brev/actions/workflows/ci.yml)
-[![tests](https://img.shields.io/badge/tests-231%20passing-22c55e)](#proofs)
+[![tests](https://img.shields.io/badge/tests-241%20passing-22c55e)](#proofs)
 [![Rust](https://img.shields.io/badge/rust-2021%2C%20zero%20deps-orange)](https://www.rust-lang.org)
 [![License: MITPA-1.3](https://img.shields.io/badge/license-MITPA--1.3-red.svg)](LICENSE)
 
@@ -29,7 +29,7 @@ An LLM writes `f(a, b)` and `a + b * c` reliably. It loses **closing brackets**,
 | `when` guards and `cond` instead of `if/else` ladders | each branch is one patchable line; only the taken branch is evaluated |
 | `\|` pipes with a value-last rule | `xs\|filter(even?)\|map(sq)` instead of nested calls |
 | `_` placeholder | `map(_ * 2)` — a closure in five tokens, no braces |
-| `--fuel`, `--max-depth`, `--stack-mb`, `caps(...)` | an agent cannot hang the process or touch the disk uninvited |
+| `--fuel`, `--max-depth`, `--max-alloc`, `--stack-mb`, `caps(...)` | an agent cannot hang the process, blow up the heap or touch the disk uninvited |
 | `dict`, `json_parse`, `json_print`, `try` | glue scripts: JSON in, dict out, failures as values — zero dependencies |
 | `matches?`/`find`/`find_all`/`replace` | a regex engine in the language: log and `/proc` parsing without a second runtime |
 | `load("lib.brev")` | modules: a library of functions shared between scripts, cycle-safe |
@@ -119,6 +119,8 @@ chmod +x report.brev && ./report.brev      # runs directly, exit codes 0/1/2/3
 | `brev caps` | list capabilities |
 
 Global flags: `--fuel N` (step budget), `--max-depth N` (recursion budget),
+`--max-alloc N` (allocation budget in bytes, default 64 MiB; `0` = unlimited; also
+`BREV_MAX_ALLOC` and `BrevCtx::max_alloc`; exceeding it is `E-LIMIT`),
 `--stack-mb N` (interpreter stack; raises the depth ceiling — see [Limits](#limits)).
 Exit codes: `0` ok · `1` runtime/read error · `2` usage · `3` static problems found.
 
@@ -165,17 +167,18 @@ installs a `std::net` host behind the same vtable, so VM and tree walker share o
 Real run from C (`examples/embed.c`, compiled with `cc … -lbrev`):
 
 ```
-brev version: 0.22.0
+brev version: 0.23.0
 program 0: {"ok":true,"value":"5050"}
 program 1: {"ok":true,"value":"7"}                       ← records work through the ABI
-program 2: {"ok":false,"error":"clause is not terminated","kind":"parse","line":1}
-program 3: {"ok":false,"error":"recursion depth 512 exceeded","kind":"runtime","code":"E-DEPTH"}
+program 2: {"ok":false,"error":"clause is not terminated: expected `.`, found Eof","kind":"parse","line":1}
+program 3: {"ok":false,"error":"recursion depth 512 exceeded (--max-depth 512)","kind":"runtime","code":"E-DEPTH"}
 null source: {"ok":false,"error":"источник не читается как UTF-8 или равен NULL"}
 virtual read: {"ok":true,"value":"\"virtual hello\""} (hook calls=1)
 without caps: {"ok":false,"error":"`read` requires capability :fs","kind":"runtime","code":"E-CAP"} (hook calls delta=0)
 no fs hook: {"ok":false,"error":"`read` is not provided by this host (missing `fs_read` hook for :fs)","kind":"runtime","code":"E-CAP"}
 host mask denies: {"ok":false,"error":"capability :fs is not granted by the host context (`read`)","kind":"runtime","code":"E-CAP"}
 argv: {"ok":true,"value":"(\"alpha\" \"beta\")"}
+max_alloc: {"ok":false,"error":"memory budget exceeded: 4094 + 4096 byte(s) > cap 4096 bytes","kind":"runtime","code":"E-LIMIT"}
 ```
 
 Errors are **values**, never surprises: the host gets JSON and decides. `println` writes to the
@@ -320,7 +323,7 @@ checks|map(line).
 Paths always use `/` as the canonical separator: `glob`, `dirname`, `basename` and `path_join`
 accept `\` as well and return `/`, so one script runs unchanged on Linux and Windows.
 
-## Since 0.20: waves W1–W6 (0.22.0)
+## Since 0.20: waves W1–W7 (0.23.0)
 
 - **W1** — `brev test` in the language; `check` follows `load()`; `fmt --check` canonical on
   all examples; perf P2 (monomorphic call-site inline cache, superinstructions): 2.28× on
@@ -340,6 +343,14 @@ accept `\` as well and return `/`, so one script runs unchanged on Linux and Win
 - **W6** — REPL keeps its image across parse/type/eval errors and prints diagnostics; `export`
   / `undef` top-level forms in parse/fmt/check/VM/LSP; LSP publishes `W-PARTIAL`, `W-TERM`,
   `E-CONTRACT` and shows effect profiles in hover; version 0.22.0 and these honest limits.
+- **W7** — deterministic allocation budget (`--max-alloc N`, `BREV_MAX_ALLOC`, `BrevCtx.max_alloc`;
+  default 64 MiB, `0` = unlimited) with `E-LIMIT` charged before/at value creation and enforced
+  identically on the tree walker and the bytecode VM (not catchable by `attempt`/`try`);
+  5 eikon-facing scripts on existing `brev_eval_ctx` hooks — `eikon_init.brev`, `fstab_gen.brev`,
+  `generations.brev`, `proc_view.brev`, `net_conf.brev` — with fixtures and 79 new in-language
+  cases (`examples/tests` is now 260 cases across 10 files), one of them run through the C ABI
+  with a virtual FS; explicit single-threaded concurrency stance (host runs isolated
+  `brev_eval_ctx` calls); version 0.23.0.
 
 Modules live in `examples/lib` (`str`, `list`, `map`, `math`, `test`, `fmt`) and are plain
 BREV files loaded with `load("lib/stats.brev")`.
@@ -351,8 +362,10 @@ rustc 1.99.0, release profile. CI runs the same suite on `ubuntu-latest` and `wi
 
 | Claim | Evidence |
 |---|---|
-| 231 tests, all green | `cargo test` → `212 core + 6 semantics + 10 embed + 3 REPL = 231 passed; 0 failed` |
-| in-language test suite | `target/release/brev test examples/tests/*.brev` → `total: 181 passed, 0 failed (9 file(s))` |
+| 241 tests, all green | `cargo test` → `212 core + 11 semantics + 12 embed + 3 REPL + 3 limits = 241 passed; 0 failed` |
+| in-language test suite | `target/release/brev test examples/tests/*.brev` → `total: 260 passed, 0 failed (10 file(s))` |
+| heap growth is capped with a clean error | `brev eval --max-alloc 4096 'grow(s) = grow(s + s). grow("x").'` → `E-LIMIT: memory budget exceeded: 4094 + 4096 byte(s) > cap 4096 bytes`, exit 1; `grow(xs) = grow(push(xs "x")). grow(list()).` hits `E-LIMIT` on both tree and VM; `attempt` cannot catch it; `--max-alloc 0` and `--max-alloc 1048576` override `BREV_MAX_ALLOC=4096`; `BrevCtx.max_alloc` does the same from C |
+| eikon scripts run on host hooks | 5 scripts in `examples/scripts/` (`eikon_init`, `fstab_gen`, `generations`, `proc_view`, `net_conf`) + fixtures; 79 cases in `examples/tests/eikon_scripts_test.brev`; each runs identically with `BREV_NO_VM=1`; `brev_eval_ctx` with a virtual FS runs `eikon_init.brev` from Rust (and C ABI) |
 | REPL survives bad input | piped session: `1 / 0.` → `E-RUNTIME`, `bad = ).` → `E-READ`, `z = upper(42).` → `[check E-TYPE:1] repl`, prior `x`/`y` still evaluate, exit 0 (3 integration tests) |
 | `export`/`undef` | `check` on `export g.` with no `g` → `E-EXPORT`; module `export pub.` hides `hidden` from the importer (`E-UNBOUND`); `undef f.` makes `f(1).` → `E-UNBOUND` on tree and VM, redefinition works |
 | LSP publishes W4 diagnostics | `analyse`/`didOpen`: `W-PARTIAL` (witness `f(0)`), `W-TERM` (`spin`), `E-CONTRACT` (`g`); hover on `spin` contains `div: maybe` and `effects:` |
@@ -418,18 +431,30 @@ Named, measured, not hidden:
   predicates are **opaque**: the analysis answers "unknown" and stays silent. There is no
   SMT solver, no model checker, and all of it is opt-in (`--totality`, `--contracts`); the
   checker never blocks execution.
-- **No GC and no memory cap.** Values are `Rc`-shared; reference cycles are never collected
-  (the image lives until the process exits), and `--fuel`/`--max-depth` bound time and stack,
-  not heap. A program can still allocate until the OS refuses.
-- **Single-threaded.** There are no threads, channels, async tasks or actors: `brev` runs one
-  image on one OS thread (the CLI spawns a worker only to get a 32 MB stack).
+- **No GC, but a deterministic allocation budget caps heap growth.** Values are `Rc`-shared and
+  reference cycles are never collected (the image lives until the process exits). Since W7,
+  `--max-alloc N` / `BREV_MAX_ALLOC` / `BrevCtx::max_alloc` bound the cumulative bytes of values
+  produced by strings, lists, dicts, records and builtins (default **64 MiB**; `0` = unlimited).
+  The check runs before a known-size allocation (`+`, `repeat`, `range`, `push`) and is charged
+  on every produced value; exceeding it is `E-LIMIT`, enforced identically by the tree walker
+  and the bytecode VM and **not** catchable by `attempt`/`try`. Honest limits: this is an
+  allocation-*traffic* budget, not a live-heap/GC measurement — it is shallow (Rc-shared parts
+  are not counted twice), cumulative (repeated copies count each time) and does not reclaim
+  Rc cycles; `--fuel`/`--max-depth` still bound steps and stack.
+- **Single-threaded by design; concurrency belongs to the host.** There are no threads, channels,
+  async tasks or actors: `brev` runs one image on one OS thread (the CLI spawns a worker only to
+  get a 32 MB stack). The eikon path is the concurrency story: a host runs several isolated
+  `brev_eval_ctx` calls (each with its own fresh VM, env, caps mask and budget) on its own
+  threads/schedulers. There is no shared image or in-language synchronisation — `Vm` is not
+  `Send`/`Sync`; one call is one program.
 - **No namespaces.** The runtime image is flat. `export names…` is a static visibility
   contract for `check`/`LSP` only — `load()` still defines every name in the image, so a
   module cannot truly hide a private helper from another script. `undef` removes a name
   from the image at runtime.
 - **Small standard library, no packages.** `examples/lib` (`str`, `list`, `map`, `math`,
-  `test`, `fmt`) and the seven `examples/scripts` are the whole library story; there is no
-  package manager, registry, versioning or dependency resolution.
+  `test`, `fmt`) and the twelve `examples/scripts` (7 glue scripts + 5 eikon scripts) are the
+  whole library story; there is no package manager, registry, versioning, manifest or
+  dependency resolution (W7 deliberately did not invent a package syntax).
 - **REPL is plain stdin**: no line editing, history or completion; a multi-clause definition
   is submitted by a blank line, and buffered input at EOF is executed once before exit.
 - **The LSP has no signature help or type-aware completion**; completion is a flat name list;
@@ -449,8 +474,8 @@ Named, measured, not hidden:
 - **Network is a minimal client**: plain `http://` only (no TLS/`https`, redirects, proxy,
   chunked trailers), TCP client only (no `listen/accept`, so `brev serve` is still Rust), and
   `:net` needs a host vtable — the CLI installs one, bare `brev_eval` does not.
-- **Not yet**: AOT codegen, an incremental embedding image, threads/concurrency, packages,
-  hygienic macros, a GC or a memory cap.
+- **Not yet**: AOT codegen, an incremental embedding image, in-language threads/channels,
+  packages, hygienic macros, a GC (the allocation budget is not a collector).
 - Python is not replaced wholesale: no standard library to speak of, no ecosystem. What is
   replaced is the file/text/JSON glue where a shell script or a Python one-liner used to be.
 
@@ -470,8 +495,10 @@ Named, measured, not hidden:
 - [x] **W4** effect profiles, `W-PARTIAL`/`W-TERM` with witnesses, `needs`/`ensures` contracts
 - [x] **W5** `brev_eval_ctx` effect vtable, `:net` client, `examples/lib` and 7 real scripts
 - [x] **W6** REPL error recovery, `export`/`undef`, LSP over W4/W5, 0.22.0 release polish
-- [ ] **W7 (proposed)** threads/concurrency, packages, more scripts on `brev_eval_ctx` (eikon),
-  self-hosting experiment
+- [x] **W7** `--max-alloc` heap budget with `E-LIMIT` (tree+VM, CLI/env/`BrevCtx`), 5 eikon scripts on
+  `brev_eval_ctx` hooks + 79 cases, explicit single-threaded concurrency stance, 0.23.0 release polish
+- [ ] **W8 (proposed)** packages/manifest, one-shot/self-hosting experiment, in-language concurrency
+  (only if it can keep determinism and zero dependencies)
 
 ## Files
 

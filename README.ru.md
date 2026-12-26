@@ -7,7 +7,7 @@
 `fact(n) = 1 when n <= 1.` · `fact(n) = n * fact(n - 1).` · hot reload · эффекты под capabilities · детерминированные бюджеты
 
 [![CI](https://github.com/kostyk348/brev/actions/workflows/ci.yml/badge.svg)](https://github.com/kostyk348/brev/actions/workflows/ci.yml)
-[![tests](https://img.shields.io/badge/tests-231%20passing-22c55e)](#пруфы)
+[![tests](https://img.shields.io/badge/tests-241%20passing-22c55e)](#пруфы)
 [![Rust](https://img.shields.io/badge/rust-2021%2C%20zero%20deps-orange)](https://www.rust-lang.org)
 [![License: MITPA-1.3](https://img.shields.io/badge/license-MITPA--1.3-red.svg)](LICENSE)
 
@@ -29,7 +29,7 @@ LLM надёжно пишет `f(a, b)` и `a + b * c`. Ломается он н
 | `when` и `cond` вместо лестницы `if/else` | каждая ветка — отдельная правимая строка; считается только выбранная |
 | конвейер `\|` (значение последним аргументом) | `xs\|filter(even?)\|map(sq)` вместо вложенных вызовов |
 | заготовка `_` | `map(_ * 2)` — замыкание в пяти токенах, без `{}` |
-| `--fuel`, `--max-depth`, `--stack-mb`, `caps(...)` | агент не может подвесить процесс или молча полезть на диск |
+| `--fuel`, `--max-depth`, `--max-alloc`, `--stack-mb`, `caps(...)` | агент не может подвесить процесс, раздуть кучу или молча полезть на диск |
 | `dict`, `json_parse`, `json_print`, `try` | клей-скрипты: JSON на входе, словарь на выходе, ошибки как значения |
 | `matches?`/`find`/`find_all`/`replace` | regex внутри языка: разбор логов и `/proc` без второго рантайма |
 | `load("lib.brev")` | модули: библиотека функций на несколько скриптов, с защитой от циклов |
@@ -119,6 +119,8 @@ chmod +x report.brev && ./report.brev      # запускается напрям
 | `brev caps` | список возможностей |
 
 Глобальные флаги: `--fuel N` (бюджет шагов), `--max-depth N` (бюджет рекурсии),
+`--max-alloc N` (бюджет аллокаций в байтах, по умолчанию 64 МиБ; `0` — без лимита; также
+`BREV_MAX_ALLOC` и `BrevCtx::max_alloc`; превышение — `E-LIMIT`),
 `--stack-mb N` (стек интерпретатора — поднимает потолок глубины, см. [Пределы](#пределы)).
 Коды выхода: `0` ок · `1` ошибка исполнения/чтения · `2` использование · `3` найдены статические проблемы.
 
@@ -165,17 +167,18 @@ extern void        brev_free(char *text);
 Реальный прогон из C (`examples/embed.c`, сборка `cc … -lbrev`):
 
 ```
-brev version: 0.22.0
+brev version: 0.23.0
 program 0: {"ok":true,"value":"5050"}
 program 1: {"ok":true,"value":"7"}                       ← записи работают через ABI
-program 2: {"ok":false,"error":"clause is not terminated","kind":"parse","line":1}
-program 3: {"ok":false,"error":"recursion depth 512 exceeded","kind":"runtime","code":"E-DEPTH"}
+program 2: {"ok":false,"error":"clause is not terminated: expected `.`, found Eof","kind":"parse","line":1}
+program 3: {"ok":false,"error":"recursion depth 512 exceeded (--max-depth 512)","kind":"runtime","code":"E-DEPTH"}
 null source: {"ok":false,"error":"источник не читается как UTF-8 или равен NULL"}
 virtual read: {"ok":true,"value":"\"virtual hello\""} (hook calls=1)
 without caps: {"ok":false,"error":"`read` requires capability :fs","kind":"runtime","code":"E-CAP"} (hook calls delta=0)
 no fs hook: {"ok":false,"error":"`read` is not provided by this host (missing `fs_read` hook for :fs)","kind":"runtime","code":"E-CAP"}
 host mask denies: {"ok":false,"error":"capability :fs is not granted by the host context (`read`)","kind":"runtime","code":"E-CAP"}
 argv: {"ok":true,"value":"(\"alpha\" \"beta\")"}
+max_alloc: {"ok":false,"error":"memory budget exceeded: 4094 + 4096 byte(s) > cap 4096 bytes","kind":"runtime","code":"E-LIMIT"}
 ```
 
 Ошибки — это **значения**, а не сюрпризы: хост получает JSON и сам решает. `println` пишет в
@@ -320,7 +323,7 @@ checks|map(line).
 Канонический разделитель пути — `/`: `glob`, `dirname`, `basename` и `path_join` принимают и `\`,
 но возвращают `/`, поэтому один скрипт работает и на Linux, и на Windows.
 
-## Что вошло с 0.20: волны W1–W6 (0.22.0)
+## Что вошло с 0.20: волны W1–W7 (0.23.0)
 
 - **W1** — `brev test` в языке; `check` следует за `load()`; `fmt --check` каноничен на всех
   примерах; perf P2 (inline-кеш вызова, суперинструкции): 2.28× на пайплайне, 1.57× на `fib`.
@@ -339,6 +342,14 @@ checks|map(line).
   верхнеуровневые `export`/`undef` в parse/fmt/check/VM/LSP; LSP публикует `W-PARTIAL`,
   `W-TERM`, `E-CONTRACT` и показывает профили эффектов в hover; версия 0.22.0 и честные
   границы.
+- **W7** — детерминированный бюджет аллокаций (`--max-alloc N`, `BREV_MAX_ALLOC`,
+  `BrevCtx.max_alloc`; по умолчанию 64 МиБ, `0` — без лимита) с `E-LIMIT`, который списывается
+  до/при создании значения и одинаков на дереве и байткод-VM (не ловится `attempt`/`try`);
+  5 eikon-скриптов на существующих хуках `brev_eval_ctx` — `eikon_init.brev`, `fstab_gen.brev`,
+  `generations.brev`, `proc_view.brev`, `net_conf.brev` — с фикстурами и 79 новыми кейсами
+  (`examples/tests` — 260 кейсов в 10 файлах), один из них гоняется через C ABI с виртуальной ФС;
+  явная позиция по конкурентности: язык однопоточный, хост запускает изолированные вызовы
+  `brev_eval_ctx`; версия 0.23.0.
 
 Модули лежат в `examples/lib` (`str`, `list`, `map`, `math`, `test`, `fmt`) и подключаются
 обычным `load("lib/stats.brev")`.
@@ -350,8 +361,10 @@ rustc 1.99.0, release. CI гоняет тот же набор на `ubuntu-lates
 
 | Утверждение | Доказательство |
 |---|---|
-| 231 тест зелёные | `cargo test` → `212 core + 6 семантика + 10 embed + 3 REPL = 231 passed; 0 failed` |
-| тест-фреймворк в языке | `target/release/brev test examples/tests/*.brev` → `total: 181 passed, 0 failed (9 file(s))` |
+| 241 тест зелёные | `cargo test` → `212 core + 11 семантика + 12 embed + 3 REPL + 3 limits = 241 passed; 0 failed` |
+| тест-фреймворк в языке | `target/release/brev test examples/tests/*.brev` → `total: 260 passed, 0 failed (10 file(s))` |
+| рост кучи ограничен и падает чисто | `brev eval --max-alloc 4096 'grow(s) = grow(s + s). grow("x").'` → `E-LIMIT: memory budget exceeded: 4094 + 4096 byte(s) > cap 4096 bytes`, exit 1; `grow(xs) = grow(push(xs "x")). grow(list()).` даёт `E-LIMIT` и на дереве, и на VM; `attempt` не ловит; `--max-alloc 0` и `--max-alloc 1048576` перекрывают `BREV_MAX_ALLOC=4096`; `BrevCtx.max_alloc` делает то же из C |
+| eikon-скрипты работают на хуках хоста | 5 скриптов в `examples/scripts/` (`eikon_init`, `fstab_gen`, `generations`, `proc_view`, `net_conf`) + фикстуры; 79 кейсов в `examples/tests/eikon_scripts_test.brev`; каждый даёт одинаковый вывод с `BREV_NO_VM=1`; `brev_eval_ctx` с виртуальной ФС исполняет `eikon_init.brev` из Rust (и C ABI) |
 | REPL переживает плохой ввод | pipe-сессия: `1 / 0.` → `E-RUNTIME`, `bad = ).` → `E-READ`, `z = upper(42).` → `[check E-TYPE:1] repl`, прежние `x`/`y` считаются, exit 0 (3 интеграционных теста) |
 | `export`/`undef` | `check` на `export g.` без `g` → `E-EXPORT`; модуль `export pub.` скрывает `hidden` от импортёра (`E-UNBOUND`); `undef f.` → `f(1).` даёт `E-UNBOUND` на дереве и VM, повторное определение работает |
 | LSP публикует W4-диагностики | `analyse`/`didOpen`: `W-PARTIAL` (свидетель `f(0)`), `W-TERM` (`spin`), `E-CONTRACT` (`g`); hover на `spin` содержит `div: maybe` и `effects:` |
@@ -416,18 +429,30 @@ rustc 1.99.0, release. CI гоняет тот же набор на `ubuntu-lates
   форм. Нелинейная арифметика (`x * x`), `%`, строковые/списочные условия и пользовательские
   предикаты **непрозрачны**: анализ отвечает «unknown» и молчит. SMT-решателя и модел-чекера нет;
   всё это по флагам (`--totality`, `--contracts`), и чекер никогда не блокирует исполнение.
-- **Нет GC и лимита памяти.** Значения — `Rc`-разделяемые; циклы ссылок не собираются (образ живёт
-  до конца процесса), `--fuel`/`--max-depth` ограничивают время и стек, а не кучу. Программа
-  может аллоцировать, пока ОС не откажет.
-- **Однопоточность.** Потоков, каналов, async-задач и акторов нет: `brev` исполняет один образ
-  в одном потоке ОС (CLI поднимает рабочий поток только ради 32 МБ стека).
+- **Нет GC, но рост кучи ограничен детерминированным бюджетом аллокаций.** Значения —
+  `Rc`-разделяемые, циклы ссылок не собираются (образ живёт до конца процесса). С W7
+  `--max-alloc N` / `BREV_MAX_ALLOC` / `BrevCtx::max_alloc` ограничивают суммарные байты
+  значений, созданных строками, списками, словарями, записями и встроенными функциями
+  (по умолчанию **64 МиБ**; `0` — без лимита). Проверка идёт до аллокации известного размера
+  (`+`, `repeat`, `range`, `push`) и списывается за каждое созданное значение; превышение —
+  `E-LIMIT`, одинаково на дереве и байткод-VM и **не** ловится `attempt`/`try`. Честные
+  границы: это бюджет аллокационного *трафика*, а не измерение живой кучи/GC — он поверхностный
+  (Rc-разделяемые части не считаются дважды), накопительный (копии считаются каждый раз) и не
+  освобождает циклы `Rc`; `--fuel`/`--max-depth` по-прежнему ограничивают шаги и стек.
+- **Однопоточность по замыслу; конкурентность — забота хоста.** Потоков, каналов, async-задач и
+  акторов нет: `brev` исполняет один образ в одном потоке ОС (CLI поднимает рабочий поток только
+  ради 32 МБ стека). История конкурентности для eikon: хост запускает несколько изолированных
+  вызовов `brev_eval_ctx` (у каждого свежий VM, среда, маска caps и бюджет) в своих потоках или
+  планировщике. Общего образа и внутриязыковой синхронизации нет — `Vm` не `Send`/`Sync`; один
+  вызов — одна программа.
 - **Нет пространств имён.** Рантайм-образ плоский. `export имена…` — статический контракт
   видимости только для `check`/`LSP`: `load()` по-прежнему определяет все имена, поэтому модуль
   не может по-настоящему спрятать приватного помощника от другого скрипта. `undef` удаляет имя
   из образа в рантайме.
 - **Маленькая стандартная библиотека, нет пакетов.** `examples/lib` (`str`, `list`, `map`, `math`,
-  `test`, `fmt`) и семь скриптов `examples/scripts` — это вся история библиотеки; менеджера
-  пакетов, реестра, версионирования и разрешения зависимостей нет.
+  `test`, `fmt`) и двенадцать скриптов `examples/scripts` (7 клеевых + 5 eikon) — это вся история
+  библиотеки; менеджера пакетов, реестра, версионирования, манифеста и разрешения зависимостей нет
+  (W7 сознательно не выдумывал синтаксис пакетов).
 - **REPL — обычный stdin**: нет редактирования строки, истории и автодополнения; многострочное
   определение отправляется пустой строкой, накопленный к EOF буфер исполняется один раз перед
   выходом.
@@ -449,8 +474,8 @@ rustc 1.99.0, release. CI гоняет тот же набор на `ubuntu-lates
 - **Сеть — минимальный клиент**: только `http://` (без TLS/`https`, редиректов, прокси, chunked trailers),
   только TCP-клиент (без `listen/accept`, поэтому `brev serve` всё ещё на Rust), и `:net` требует хост-vtable —
   CLI её ставит, голый `brev_eval` — нет.
-- **Пока нет**: AOT-кодогенерации, инкрементального embedding-образа, потоков/конкурентности,
-  пакетов, гигиенических макросов, GC и лимита памяти.
+- **Пока нет**: AOT-кодогенерации, инкрементального embedding-образа, внутриязыковых
+  потоков/каналов, пакетов, гигиенических макросов, GC (бюджет аллокаций — не сборщик мусора).
 - Python не заменяется целиком: нет мало-мальски полной стандартной библиотеки и экосистемы.
   Заменяется клей для файлов, текста и JSON — то, где раньше был shell-скрипт или однострочник
   на Python.
@@ -471,8 +496,10 @@ rustc 1.99.0, release. CI гоняет тот же набор на `ubuntu-lates
 - [x] **W4** профили эффектов, `W-PARTIAL`/`W-TERM` со свидетелями, контракты `needs`/`ensures`
 - [x] **W5** `brev_eval_ctx` vtable эффектов, `:net`-клиент, `examples/lib` и 7 реальных скриптов
 - [x] **W6** восстановление REPL после ошибок, `export`/`undef`, LSP поверх W4/W5, релиз 0.22.0
-- [ ] **W7 (предложение)** потоки/конкурентность, пакеты, больше скриптов на `brev_eval_ctx`
-  (eikon), эксперимент с self-hosting
+- [x] **W7** бюджет кучи `--max-alloc` с `E-LIMIT` (дерево+VM, CLI/env/`BrevCtx`), 5 eikon-скриптов
+  на хуках `brev_eval_ctx` + 79 кейсов, явная однопоточная позиция по конкурентности, релиз 0.23.0
+- [ ] **W8 (предложение)** пакеты/манифест, эксперимент с one-shot/self-hosting, внутриязыковая
+  конкурентность (только если сохраняется детерминизм и ноль зависимостей)
 
 ## Файлы
 

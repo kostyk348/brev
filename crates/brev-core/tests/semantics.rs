@@ -126,3 +126,62 @@ fn attempt_symmetric_target_contract() {
     let code = run("r = attempt(\\() 1 / 0).\nget(\"code\" r).").unwrap();
     assert_eq!(as_str(&code), Some("E-RUNTIME"));
 }
+
+// ---------------------------------------------------------------- W7: memory cap
+
+fn run_capped(src: &str, max_alloc: u64, tree: bool) -> Result<Val, Error> {
+    let mut vm = Vm::new();
+    vm.max_alloc = max_alloc;
+    vm.vm_disabled = tree;
+    let env = Scope::child(None);
+    run_source(&mut vm, src, &env)
+}
+
+fn assert_e_limit_both_paths(src: &str) {
+    for tree in [false, true] {
+        let e = run_capped(src, 4096, tree).expect_err("должен быть E-LIMIT");
+        assert_eq!(e.kind.code(), "E-LIMIT", "tree={tree}: {e}");
+        assert!(
+            e.msg.contains("memory budget exceeded"),
+            "tree={tree}: {}",
+            e.msg
+        );
+        assert!(e.hint.as_deref().unwrap_or("").contains("--max-alloc"));
+    }
+}
+
+#[test]
+fn alloc_cap_stops_string_doubling_on_vm_and_tree() {
+    // Fuel alone would let this run for millions of steps while the string
+    // doubles; the allocation budget fires cleanly on both execution paths.
+    assert_e_limit_both_paths("grow(s) = grow(s + s). grow(\"x\").");
+}
+
+#[test]
+fn alloc_cap_stops_list_growth_on_vm_and_tree() {
+    assert_e_limit_both_paths("grow(xs) = grow(push(xs \"x\")). grow(list()).");
+}
+
+#[test]
+fn alloc_cap_rejects_a_single_huge_request_before_allocating() {
+    assert_e_limit_both_paths("repeat(\"x\" 100000000).");
+    assert_e_limit_both_paths("range(0 1000000).");
+    assert_e_limit_both_paths("s = \"0123456789\". repeat(s 1000000).");
+}
+
+#[test]
+fn alloc_cap_is_not_catchable_by_attempt() {
+    for tree in [false, true] {
+        let src = "grow(xs) = grow(push(xs \"x\")). g = attempt(\\() grow(list())). g.";
+        let e = run_capped(src, 4096, tree).expect_err("E-LIMIT не ловится");
+        assert_eq!(e.kind.code(), "E-LIMIT", "tree={tree}: {e}");
+    }
+}
+
+#[test]
+fn alloc_cap_zero_means_unlimited() {
+    let ok = run_capped("len(repeat(\"x\" 100000)).", 0, false).unwrap();
+    assert_eq!(as_int(&ok), Some(100000));
+    let tiny = run_capped("len(repeat(\"x\" 100000)).", 4096, false).unwrap_err();
+    assert_eq!(tiny.kind.code(), "E-LIMIT");
+}

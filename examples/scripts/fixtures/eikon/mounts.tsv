@@ -1,0 +1,4 @@
+# device mount fstype options
+/dev/vda1 / btrfs defaults,compress
+/dev/vda2 /home ext4 defaults,noatime
+/dev/vda3 none swap sw

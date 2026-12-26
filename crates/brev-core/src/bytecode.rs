@@ -358,7 +358,9 @@ fn record_ctor(vm: &mut Vm, name: &str, call_args: Vec<Val>) -> Result<Option<Va
         .zip(call_args.iter())
         .map(|(field, value)| (Val::key(field), value.clone()))
         .collect();
-    Ok(Some(Val::Map(std::rc::Rc::new(pairs))))
+    let map = Val::Map(std::rc::Rc::new(pairs));
+    vm.charge_value(&map)?;
+    Ok(Some(map))
 }
 
 /// Значение параметра по индексу кадра.
@@ -485,6 +487,7 @@ pub fn run(vm: &mut Vm, code: &[Instr], args: &[Val], env: &value::Env) -> Resul
             }
             Instr::MakeList(count) => {
                 let count = *count as usize;
+                vm.charge((count as u64) * std::mem::size_of::<Val>() as u64)?;
                 let at = stack.len() - count;
                 let items = stack.split_off(at);
                 stack.push(Val::list(items));

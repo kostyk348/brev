@@ -82,6 +82,7 @@ typedef struct BrevCtx {
     uint32_t caps;            /* маска BREV_CAP_*; 0 = никаких */
     int64_t fuel;             /* 0 = по умолчанию (10 000 000) */
     int32_t max_depth;        /* 0 = по умолчанию (512) */
+    int64_t max_alloc;        /* W7: бюджет аллокаций в байтах; 0 = 64 МиБ */
 } BrevCtx;
 
 const char *brev_version(void);

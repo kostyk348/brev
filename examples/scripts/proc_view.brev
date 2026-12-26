@@ -1,0 +1,57 @@
+caps(:fs :env).
+pv_is_num(name) = matches?("^[0-9][0-9]*$" name).
+pv_pids(root) = sort(map(\(n) int(n) filter(pv_is_num ls(root)))).
+pv_drop_nl(text) = slice(text 0 len(text) - 1) when ends?("\n" text).
+pv_drop_nl(text) = text.
+pv_lines(text) = list() when trim(text) = "".
+pv_lines(text) = split("\n" pv_drop_nl(text)).
+pv_clean(line) = trim(replace("\r" "" line)).
+pv_blank(line) = pv_clean(line) = "".
+pv_kv(line) = pv_kv_split(split(":" pv_clean(line))).
+pv_kv_split(ps) = dict("k" trim(nth(ps 0)) "v" trim(join(":" slice(ps 1 len(ps))))) when len(ps) >= 2.
+pv_kv_split(ps) = dict("k" "" "v" "").
+pv_add_kv(acc line) = acc when pv_blank(line).
+pv_add_kv(acc line) = pv_put(acc pv_kv(line)).
+pv_put(acc kv) = set(get("k" kv) get("v" kv) acc) when not (get("k" kv) = "").
+pv_put(acc kv) = acc.
+pv_parse_status(text) = reduce(\(acc line) pv_add_kv(acc line) dict() pv_lines(text)).
+pv_field(status key def) = get(key status) when has(key status).
+pv_field(status key def) = def.
+pv_rss_kb(status) = pv_rss_of(pv_field(status "VmRSS" "")).
+pv_rss_of(v) = int(nth(split(" " trim(v)) 0)) when matches?("^[0-9][0-9]*" trim(v)).
+pv_rss_of(v) = 0.
+pv_int(status key def) = int(pv_field(status key str(def))) when matches?("^[0-9][0-9]*$" pv_field(status key str(def))).
+pv_int(status key def) = def.
+pv_proc_entry(root pid) = pv_entry_from(root pid attempt(\() read(root + "/" + str(pid) + "/status"))).
+pv_entry_from(root pid r) = dict("pid" pid "name" "" "state" "?" "ppid" 0 "rss_kb" 0 "ok" false "error" get("err" r)) when not has("ok" r).
+pv_entry_from(root pid r) = pv_entry_parse(pid pv_parse_status(get("ok" r))).
+pv_entry_parse(pid st) = dict("pid" pid "name" pv_field(st "Name" "?") "state" pv_field(st "State" "?") "ppid" pv_int(st "PPid" 0) "rss_kb" pv_rss_kb(st) "ok" true "error" "").
+pv_table(root) = map(\(pid) pv_proc_entry(root pid) pv_pids(root)).
+pv_ok(table) = table|filter(\(p) get("ok" p)).
+pv_errors(root table) = table|filter(\(p) not get("ok" p))|map(\(p) dict("pid" get("pid" p) "error" get("error" p))).
+pv_total_rss(table) = reduce(\(acc p) acc + get("rss_kb" p) 0 pv_ok(table)).
+pv_better(a b) = true when get("rss_kb" b) > get("rss_kb" a).
+pv_better(a b) = true when get("rss_kb" b) = get("rss_kb" a) and get("pid" b) < get("pid" a).
+pv_better(a b) = false.
+pv_pick_step(acc p) = p when pv_better(acc p).
+pv_pick_step(acc p) = acc.
+pv_pick(table) = table|reduce(pv_pick_step nth(table 0)).
+pv_remove(table pid) = table|filter(\(p) not (get("pid" p) = pid)).
+pv_order(table acc) = acc when len(table) = 0.
+pv_order(table acc) = pv_order_step(table acc pv_pick(table)).
+pv_order_step(table acc pick) = pv_order(pv_remove(table get("pid" pick)) concat(acc list(pick))).
+pv_sorted(table) = pv_order(pv_ok(table) list()).
+pv_top(table n) = slice(pv_sorted(table) 0 n) when n < len(pv_sorted(table)).
+pv_top(table n) = pv_sorted(table).
+pv_report(root) = pv_report_done(root attempt(\() ls(root))).
+pv_report_done(root lsr) = pv_report_err(root get("err" lsr)) when not has("ok" lsr).
+pv_report_done(root lsr) = pv_report_from(root pv_table(root)).
+pv_report_err(root err) = dict("root" root "procs" list() "errors" list(dict("pid" 0 "error" err)) "total_rss_kb" 0 "count" 0).
+pv_report_from(root table) = dict("root" root "procs" pv_ok(table) "errors" pv_errors(root table) "total_rss_kb" pv_total_rss(table) "count" len(pv_ok(table))).
+pv_emit(ls) = ls|reduce(\(acc l) println(l) nil).
+pv_row(p) = "pid=" + str(get("pid" p)) + " name=" + get("name" p) + " state=" + get("state" p) + " ppid=" + str(get("ppid" p)) + " rss_kb=" + str(get("rss_kb" p)).
+pv_summary(rep) = concat(list("proc_view: root=" + get("root" rep) + " count=" + str(get("count" rep)) + " total_rss_kb=" + str(get("total_rss_kb" rep)) + " errors=" + str(len(get("errors" rep)))) map(pv_row get("procs" rep))).
+pv_run(path) = pv_emit(concat(concat(pv_summary(pv_report(path)) list(json_print(pv_report(path)))) list())).
+pv_main(argv) = nil when len(argv) = 0.
+pv_main(argv) = pv_run(nth(argv 0)).
+pv_main(args()).

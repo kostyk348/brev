@@ -42,6 +42,8 @@ pub struct BrevCtx {
     pub fuel: i64,
     /// Потолок глубины; `0` — по умолчанию (512).
     pub max_depth: i32,
+    /// Бюджет аллокаций в байтах (W7); `0` — по умолчанию (64 МиБ).
+    pub max_alloc: i64,
 }
 
 /// Версия языка — та же, что печатает `brev --help`.
@@ -57,7 +59,7 @@ pub extern "C" fn brev_version() -> *const c_char {
 /// `NULL` на входе — `{"ok":false,"error":"null source"}`.
 #[no_mangle]
 pub extern "C" fn brev_eval(source: *const c_char) -> *mut c_char {
-    eval_common(source, None, &[], None, None)
+    eval_common(source, None, &[], None, None, None)
 }
 
 /// Исполнить программу с хост-контекстом: vtable-хуки эффектов, маска caps,
@@ -81,7 +83,7 @@ pub unsafe extern "C" fn brev_eval_ctx(
 ) -> *mut c_char {
     let args = collect_args(argv, argc);
     if ctx.is_null() {
-        return eval_common(source, None, &args, None, None);
+        return eval_common(source, None, &args, None, None, None);
     }
     let ctx = &*ctx;
     let host = HostHandle::new(ctx.vtable, ctx.user, ctx.caps);
@@ -95,7 +97,12 @@ pub unsafe extern "C" fn brev_eval_ctx(
     } else {
         None
     };
-    eval_common(source, Some(host), &args, fuel, max_depth)
+    let max_alloc = if ctx.max_alloc > 0 {
+        Some(ctx.max_alloc as u64)
+    } else {
+        None
+    };
+    eval_common(source, Some(host), &args, fuel, max_depth, max_alloc)
 }
 
 /// Освободить строку, полученную из [`brev_eval`] / [`brev_eval_ctx`].
@@ -135,6 +142,7 @@ fn eval_common(
     args: &[String],
     fuel: Option<u64>,
     max_depth: Option<u32>,
+    max_alloc: Option<u64>,
 ) -> *mut c_char {
     let text = if source.is_null() {
         None
@@ -154,6 +162,7 @@ fn eval_common(
                 args: args.to_vec(),
                 fuel,
                 max_depth,
+                max_alloc,
             };
             run_on_worker(job)
         }
@@ -174,6 +183,7 @@ struct Job {
     args: Vec<String>,
     fuel: Option<u64>,
     max_depth: Option<u32>,
+    max_alloc: Option<u64>,
 }
 
 fn run_on_worker(job: Job) -> String {
@@ -216,6 +226,9 @@ fn run(job: &Job) -> String {
     }
     if let Some(depth) = job.max_depth {
         vm.max_depth = depth;
+    }
+    if let Some(alloc) = job.max_alloc {
+        vm.max_alloc = alloc;
     }
     let env = brev_core::value::Scope::child(None);
     match brev_core::eval::load(&mut vm, &program, &env) {
@@ -358,6 +371,7 @@ mod tests {
             caps,
             fuel: 0,
             max_depth: 0,
+            max_alloc: 0,
         }
     }
 
@@ -444,6 +458,101 @@ mod tests {
             &[],
         );
         assert!(answer.contains("E-FUEL"), "resp: {answer}");
+    }
+
+    #[test]
+    fn ctx_max_alloc_caps_the_heap_with_e_limit() {
+        let mut tight = ctx_with(&VTABLE, brev_core::host::CAP_ALL);
+        tight.max_alloc = 4096;
+        let answer = ctx_call(&tight, "grow(s) = grow(s + s). grow(\"x\").", &[]);
+        assert!(answer.contains("\"ok\":false"), "resp: {answer}");
+        assert!(answer.contains("E-LIMIT"), "resp: {answer}");
+        // 0 = default (64 MiB), a small program still works
+        let answer = ctx_call(
+            &ctx_with(&VTABLE, brev_core::host::CAP_ALL),
+            "repeat(\"ab\" 3).",
+            &[],
+        );
+        assert!(answer.contains("\"ok\":true"), "resp: {answer}");
+        assert!(answer.contains("ababab"), "resp: {answer}");
+    }
+
+    // ---- W7: eikon-facing script through brev_eval_ctx virtual FS ----
+
+    fn leak_bytes(data: &[u8]) -> (*mut c_char, usize) {
+        let boxed: Box<[u8]> = data.to_vec().into_boxed_slice();
+        let len = boxed.len();
+        (Box::into_raw(boxed) as *mut u8 as *mut c_char, len)
+    }
+
+    unsafe extern "C" fn vfs_read(
+        _user: *mut c_void,
+        path: *const c_char,
+        out: *mut *mut c_char,
+        out_len: *mut usize,
+        err: *mut *mut c_char,
+    ) -> c_int {
+        let p = CStr::from_ptr(path).to_string_lossy();
+        let data: &[u8] = match p.as_ref() {
+            "/eikon/init.brev" => {
+                include_str!("../../../examples/scripts/eikon_init.brev").as_bytes()
+            }
+            "/etc/eikon/init.conf" => {
+                include_str!("../../../examples/scripts/fixtures/eikon/init.conf").as_bytes()
+            }
+            _ => {
+                let msg = CString::new("no such virtual file").unwrap();
+                *err = msg.into_raw();
+                return 1;
+            }
+        };
+        let (buf, len) = leak_bytes(data);
+        *out = buf;
+        *out_len = len;
+        0
+    }
+
+    unsafe extern "C" fn vfs_canonicalize(
+        _user: *mut c_void,
+        path: *const c_char,
+        out: *mut *mut c_char,
+        out_len: *mut usize,
+        _err: *mut *mut c_char,
+    ) -> c_int {
+        let p = CStr::from_ptr(path).to_bytes();
+        let (buf, len) = leak_bytes(p);
+        *out = buf;
+        *out_len = len;
+        0
+    }
+
+    const VFS_VTABLE: HostVtable = HostVtable {
+        release: Some(test_release),
+        fs_read: Some(vfs_read),
+        fs_canonicalize: Some(vfs_canonicalize),
+        ..HostVtable::empty()
+    };
+
+    #[test]
+    fn ctx_runs_an_eikon_script_through_virtual_fs_hooks() {
+        let ctx = ctx_with(&VFS_VTABLE, brev_core::host::CAP_ALL);
+        let answer = ctx_call(
+            &ctx,
+            "caps(:fs :env). load(\"/eikon/init.brev\"). ei_plan(read(\"/etc/eikon/init.conf\")).",
+            &[],
+        );
+        assert!(answer.contains("\"ok\":true"), "resp: {answer}");
+        assert!(answer.contains("eikon"), "resp: {answer}");
+        assert!(answer.contains("start sshd"), "resp: {answer}");
+        assert!(answer.contains("hostname eikon"), "resp: {answer}");
+        // the same script through the tree walker (BREV_NO_VM is per-process;
+        // here we just check the VM result and that a missing path is E-IO)
+        let missing = ctx_call(
+            &ctx,
+            "caps(:fs :env). load(\"/eikon/init.brev\"). ei_plan(read(\"/etc/eikon/missing\")).",
+            &[],
+        );
+        assert!(missing.contains("\"ok\":false"), "resp: {missing}");
     }
 
     #[test]

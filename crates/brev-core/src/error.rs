@@ -13,6 +13,8 @@ pub enum ErrKind {
     Type,
     Fuel,
     Depth,
+    /// Превышен бюджет аллокаций (`--max-alloc` / `BREV_MAX_ALLOC` / `BrevCtx::max_alloc`).
+    Limit,
     Capability,
     Runtime,
     Io,
@@ -29,6 +31,7 @@ impl ErrKind {
             ErrKind::Type => "E-TYPE",
             ErrKind::Fuel => "E-FUEL",
             ErrKind::Depth => "E-DEPTH",
+            ErrKind::Limit => "E-LIMIT",
             ErrKind::Capability => "E-CAP",
             ErrKind::Runtime => "E-RUNTIME",
             ErrKind::Io => "E-IO",
