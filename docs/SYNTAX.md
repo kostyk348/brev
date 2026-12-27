@@ -362,6 +362,18 @@ is_some(none) = false.
    долга — поле `"debt"` в `check --json`. `--relaxed` отключает только `E-DYN`.
 5. Эскейп-хатч на клаузу: `f(x :any) = ...` — клауза вне строгой линзы.
 
+## Self-hosted парсер и `brev ast` (W9)
+
+`brev ast FILE` печатает канонический s-expr AST (по одному элементу на строку) для
+подмножества, которое разбирает `examples/selfhost/parser.brev` на BREV:
+`(clause f (x) nil (+ x 1))`, `(bind x (map sq (filter even? xs)))`,
+`(record Point (x y))`, `(expr (caps :fs))`. Вне подмножества (макросы, варианты/`case`,
+контракты/`is`, `export`/`undef`, цитата, placeholder `_` в выражении, variadic-головы,
+конструкторные паттерны, стадия конвейера не-имя) команда завершается `E-AST: FILE: outside
+AST subset: <причина>` (exit 1). Покрытое подмножество, честные границы и цифры покрытия —
+`docs/SELFHOST.md`; новых синтаксических форм и примитивов W9 не добавляла. Дифф-раннер
+`tests/selfhost_parser_diff.py` сравнивает Rust-дамп с BREV-парсером и проверяет VM == дерево.
+
 ## Верификация: эффекты, тотальность, контракты (W4)
 
 Профиль каждой функции публикуется в `brev check --json`:

@@ -1,0 +1,368 @@
+# parser.brev — W9 self-hosting experiment: a BREV parser written in BREV.
+#
+# Pure library (no caps), loaded with `load("examples/selfhost/parser.brev")`.
+# Input is the token stream produced by examples/selfhost/tokenizer.brev
+# (same shapes as `brev tokens --lex`). Output is an AST as tagged lists:
+#   ("program" item...)               item:
+#   ("clause" NAME (PAT...) GUARD BODY)   GUARD is `nil` when absent
+#   ("bind" NAME BODY)
+#   ("expr" BODY)
+#   ("record" NAME (FIELD...))
+# `ast_program_text(ast)` prints the canonical s-expression checked against
+# `brev ast FILE` by tests/selfhost_parser_diff.py.
+#
+# Covered subset (docs/SELFHOST.md):
+#   literals int/float/str/true/false/nil/key, names, unary -/not,
+#   calls f(a b) with `)` or arity closing at a clause/group delimiter, field access
+#   p:x -> (get :x p), binary precedence `| pipe` < or < and < comparison
+#   (= < <= > >=) < +- < */% , parenthesised groups, `if/then/else`, `cond`,
+#   lambdas `\(x y) body`, clauses `f(pat...) = body [when guard]`,
+#   bindings, top-level expressions (caps/load are ordinary calls),
+#   `record Name(fields).`, head patterns: names, _, literals, `[p ... | tail]`,
+#   `{x y}`, alternatives `p | q`, `:any` annotation accepted/ignored.
+# Not parsed (documented limits): macros/quasiquote/quote, variant/case and
+# constructor patterns, contracts/`is`, export/undef, placeholder `_` in
+# expressions, pipe stages that are not name heads, variadic heads `...`.
+# W9 adds no syntax/builtins: tokens+pos are function parameters and the
+# top-level driver is reduce over token indices (see docs/SELFHOST.md).
+
+p_cmp_ops = list("=" "<" "<=" ">" ">=").
+p_pipe_excluded = list("if" "then" "else" "when" "and" "or" "not" "true" "false" "nil" "quote" "lambda" "caps" "dbg").
+
+p_eof = dict("kind" "eof" "lexeme" "" "line" 0).
+
+# ——— parser state and small helpers ———
+
+p_pos(t s) = s.
+p_toks(t s) = t.
+p_adv(t s) = s + 1.
+p_at(t s k) = nth(p_toks(t s) p_pos(t s) + k) when p_pos(t s) + k < len(p_toks(t s)).
+p_at(t s k) = p_eof.
+p_peek(t s) = p_at(t s 0).
+p_kind(t tk) = get("kind" tk).
+p_lex(t tk) = get("lexeme" tk).
+p_ka(t s k) = p_kind(t p_at(t s k)).
+p_la(t s k) = p_lex(t p_at(t s k)).
+p_pk(t s) = p_kind(t p_peek(t s)).
+p_pl(t s) = p_lex(t p_peek(t s)).
+p_sh(t tk) = "end of input" when p_kind(t tk) = "eof".
+p_sh(t tk) = p_kind(t tk) + " `" + p_lex(t tk) + "`".
+
+p_res(t s nd) = list(s nd).
+p_st(t r) = nth(r 0).
+p_node(t r) = nth(r 1).
+
+p_is_kw?(t s w) = p_pk(t s) = "kw" and p_pl(t s) = w.
+p_is_op?(t s o) = p_pk(t s) = "op" and p_pl(t s) = o.
+p_is_name?(t s n) = p_pk(t s) = "name" and p_pl(t s) = n.
+
+p_ek(t s k what) = p_adv(t s) when p_pk(t s) = k.
+p_ek(t s k what) = error("parse: expected " + what + ", found " + p_sh(t p_peek(t s))).
+p_ew(t s w) = p_adv(t s) when p_pk(t s) = "kw" and p_pl(t s) = w.
+p_ew(t s w) = error("parse: expected `" + w + "`, found " + p_sh(t p_peek(t s))).
+p_eo(t s o) = p_adv(t s) when p_pk(t s) = "op" and p_pl(t s) = o.
+p_eo(t s o) = error("parse: expected `" + o + "`, found " + p_sh(t p_peek(t s))).
+
+p_tn(t s) = p_res(t p_adv(t s) p_lex(t p_peek(t s))) when p_pk(t s) = "name".
+p_tn(t s) = error("parse: expected a name, found " + p_sh(t p_peek(t s))).
+
+p_sc(t s) = p_sc(t p_adv(t s)) when p_pk(t s) = "comma".
+p_sc(t s) = s.
+
+p_ss(t s) = p_ss(t p_adv(t s)) when p_pk(t s) = "dot" or p_pk(t s) = "comma".
+p_ss(t s) = s.
+
+# ——— AST constructors and printer ———
+a_sym(s) = list("sym" s).
+a_key(s) = list("key" s).
+a_bool(s) = list("bool" s).
+a_nil_node() = list("nil").
+a_str_node(s) = list("str" s).
+a_int_lex(lex) = list("int" str(int(lex))).
+a_float_lex(lex) = list("float" str(float(lex))).
+a_form(items) = cons("form" items).
+
+a_tag(nd) = nth(nd 0).
+a_args(nd) = slice(nd 1 len(nd)).
+
+a_esc_char(c) = "\\\"" when c = "\"".
+a_esc_char(c) = "\\\\" when c = "\\".
+a_esc_char(c) = "\\n" when c = "\n".
+a_esc_char(c) = "\\t" when c = "\t".
+a_esc_char(c) = "\\r" when c = "\r".
+a_esc_char(c) = c.
+
+a_quote(s) = "\"" + join("" map(\(i) a_esc_char(slice(s i i + 1)) range(0 len(s)))) + "\"".
+
+a_render(nd) = a_rt(a_tag(nd) nd).
+a_rt(tg nd) = nth(nd 1) when tg = "int".
+a_rt(tg nd) = nth(nd 1) when tg = "float".
+a_rt(tg nd) = nth(nd 1) when tg = "bool".
+a_rt(tg nd) = nth(nd 1) when tg = "sym".
+a_rt(tg nd) = a_quote(nth(nd 1)) when tg = "str".
+a_rt(tg nd) = "nil" when tg = "nil".
+a_rt(tg nd) = ":" + nth(nd 1) when tg = "key".
+a_rt(tg nd) = "(" + join(" " map(a_render a_args(nd))) + ")" when tg = "form".
+a_rt(tg nd) = join(" | " map(a_render a_args(nd))) when tg = "pat-or".
+a_rt(tg nd) = "{" + join(" " slice(nd 1 len(nd))) + "}" when tg = "pat-map".
+a_rt(tg nd) = a_pat_list_text(nth(nd 1) nth(nd 2)) when tg = "pat-list".
+a_rt(tg nd) = a_clause_text(nd) when tg = "clause".
+a_rt(tg nd) = "(bind " + nth(nd 1) + " " + a_render(nth(nd 2)) + ")" when tg = "bind".
+a_rt(tg nd) = "(record " + nth(nd 1) + " (" + join(" " nth(nd 2)) + "))" when tg = "record".
+a_rt(tg nd) = "(expr " + a_render(nth(nd 1)) + ")" when tg = "expr".
+a_rt(tg nd) = join("\n" map(a_render a_args(nd))) when tg = "program".
+a_rt(tg nd) = error("ast: unknown node tag `" + tg + "`").
+
+a_clause_text(nd) = "(clause " + nth(nd 1) + " (" + join(" " map(a_render nth(nd 2))) + ") " + a_render(nth(nd 3)) + " " + a_render(nth(nd 4)) + ")".
+a_pat_list_text(el tail) = "[" + join(" " map(a_render el)) + a_pat_tail_text(tail) + "]".
+a_pat_tail_text(tail) = "" when a_tag(tail) = "nil".
+a_pat_tail_text(tail) = " | " + a_render(tail).
+
+ast_program_text(ast) = a_render(ast).
+
+# ——— program / items ———
+# Top-level driver is a reduce over token indices (like the W8 tokenizer):
+# recursion depth stays bounded by expression nesting instead of growing with
+# the number of clauses in a file.
+parse_tokens(t) = p_program(t).
+
+p_program(t :any) = p_pf(t reduce(\(ac i) p_ps(t ac i) list(0 list()) range(0 len(t)))).
+p_pf(t ac :any) = cons("program" nth(ac 1)).
+p_ps(t ac i) = ac when i < nth(ac 0).
+p_ps(t ac i) = p_pp(t ac) when i = nth(ac 0).
+p_ps(t ac i) = ac.
+p_pp(t ac) = p_pg(t ac p_pk(t nth(ac 0))).
+p_pg(t ac kind) = list(nth(ac 0) + 1 nth(ac 1)) when kind = "dot" or kind = "comma".
+p_pg(t ac kind) = ac when kind = "eof".
+p_pg(t ac kind) = p_pa(t ac p_it0(t nth(ac 0))).
+p_pa(t ac r :any) = list(p_st(t r) push(nth(ac 1) p_node(t r))).
+
+p_it0(t s) = error("parse: `macro` is outside the W9 parser subset") when p_is_name?(t s "macro") and p_ka(t s 1) = "name" and p_ka(t s 2) = "lparen".
+p_it0(t s) = error("parse: `variant` is outside the W9 parser subset") when p_is_name?(t s "variant") and p_ka(t s 1) = "name" and p_ka(t s 2) = "lparen".
+p_it0(t s) = error("parse: `contract` is outside the W9 parser subset") when p_is_name?(t s "contract") and p_ka(t s 1) = "name" and p_ka(t s 2) = "name".
+p_it0(t s) = error("parse: `export` is outside the W9 parser subset") when p_is_name?(t s "export").
+p_it0(t s) = error("parse: `undef` is outside the W9 parser subset") when p_is_name?(t s "undef").
+p_it0(t s) = p_record(t s) when p_is_name?(t s "record") and p_ka(t s 1) = "name" and p_ka(t s 2) = "lparen".
+p_it0(t s) = p_binding(t s) when p_pk(t s) = "name" and p_ka(t s 1) = "op" and p_la(t s 1) = "=".
+p_it0(t s) = p_clause(t s) when p_pk(t s) = "name" and p_ka(t s 1) = "lparen" and p_ha?(t s).
+p_it0(t s) = p_xi(t s).
+
+p_ha?(t s) = p_hs(t s 1 0).
+p_hs(t s k depth) = false when p_ka(t s k) = "eof".
+p_hs(t s k depth) = p_hs(t s k + 1 depth + 1) when p_ka(t s k) = "lparen" or p_ka(t s k) = "lbracket" or p_ka(t s k) = "lbrace".
+p_hs(t s k depth) = p_head_eq?(t s k + 1) when (p_ka(t s k) = "rparen" or p_ka(t s k) = "rbracket" or p_ka(t s k) = "rbrace") and depth - 1 = 0.
+p_hs(t s k depth) = p_hs(t s k + 1 depth - 1) when p_ka(t s k) = "rparen" or p_ka(t s k) = "rbracket" or p_ka(t s k) = "rbrace".
+p_hs(t s k depth) = p_hs(t s k + 1 depth).
+p_head_eq?(t s k) = p_ka(t s k) = "op" and p_la(t s k) = "=".
+
+p_record(t s) = p_rm(t p_tn(t p_adv(t s))).
+p_rm(t r :any) = p_rf(t p_node(t r) p_ek(t p_st(t r) "lparen" "`(`")).
+p_rf(t nm s) = p_rl(t nm s list()).
+p_rl(t nm s ac) = p_re(t nm p_sc(t s) ac).
+p_re(t nm s ac :any) = p_res(t p_ek(t p_adv(t s) "dot" "`.`") list("record" nm ac)) when p_pk(t s) = "rparen".
+p_re(t nm s ac :any) = error("parse: unclosed record declaration") when p_pk(t s) = "eof".
+p_re(t nm s ac :any) = p_rn(t nm p_tn(t s) ac).
+p_rn(t nm r ac :any) = p_rl(t nm p_st(t r) push(ac p_node(t r))).
+
+p_binding(t s) = p_bn(t p_tn(t s)).
+p_bn(t r :any) = p_be(t p_node(t r) p_eo(t p_st(t r) "=")).
+p_be(t nm s) = p_bb(t nm p_expr(t s)).
+p_bb(t nm r :any) = p_res(t p_ek(t p_st(t r) "dot" "`.`") list("bind" nm p_node(t r))).
+
+p_clause(t s) = p_clause_name(t p_tn(t s)).
+p_clause_name(t r :any) = p_clause_params(t p_node(t r) p_ek(t p_st(t r) "lparen" "`(`")).
+p_clause_params(t nm s) = p_cl(t nm s list()).
+p_cl(t nm s ac) = p_ce(t nm p_sc(t s) ac).
+p_ce(t nm s ac) = p_cq(t nm ac p_eo(t p_adv(t s) "=")) when p_pk(t s) = "rparen".
+p_ce(t nm s ac) = error("parse: unclosed clause head") when p_pk(t s) = "eof".
+p_ce(t nm s ac) = error("parse: variadic clause heads `...` are outside the W9 parser subset") when p_pk(t s) = "ellipsis".
+p_ce(t nm s ac) = p_cp(t nm p_q(t s) ac).
+p_cp(t nm r ac) = p_csa(t nm p_st(t r) push(ac p_node(t r))).
+p_csa(t nm s ac :any) = p_cl(t nm p_adv(t s) ac) when p_pk(t s) = "key" and p_pl(t s) = ":any".
+p_csa(t nm s ac :any) = p_cl(t nm s ac).
+p_cq(t nm pr s) = p_cx(t nm pr p_expr(t s)).
+p_cx(t nm pr r :any) = p_cge(t nm pr p_st(t r) a_nil_node() p_node(t r)) when not p_is_kw?(t p_st(t r) "when").
+p_cx(t nm pr r :any) = p_cgt(t nm pr p_adv(t p_st(t r)) p_node(t r)).
+p_cgt(t nm pr s bd) = p_cgd(t nm pr bd p_expr(t s)).
+p_cgd(t nm pr bd r :any) = p_res(t p_ek(t p_st(t r) "dot" "`.`") list("clause" nm pr p_node(t r) bd)).
+p_cge(t nm pr s gd bd :any) = p_res(t p_ek(t s "dot" "`.`") list("clause" nm pr gd bd)).
+
+p_xi(t s) = p_xid(t p_expr(t s)).
+p_xid(t r :any) = p_res(t p_ek(t p_st(t r) "dot" "`.`") list("expr" p_node(t r))).
+
+# ——— patterns ———
+p_q(t s) = p_qol(t list() p_qa(t s)).
+p_qol(t br r :any) = p_qon(t push(br p_node(t r)) p_st(t r)) when not p_is_op?(t p_st(t r) "|").
+p_qol(t br r :any) = p_qol(t push(br p_node(t r)) p_qa(t p_adv(t p_st(t r)))).
+p_qon(t br s :any) = p_res(t s p_qow(t br)).
+p_qow(t br :any) = nth(br 0) when len(br) = 1.
+p_qow(t br :any) = cons("pat-or" br).
+
+p_qa(t s) = p_qat(t p_peek(t s) s).
+p_qat(t tk s :any) = p_res(t p_adv(t s) a_sym("_")) when p_kind(t tk) = "underscore".
+p_qat(t tk s :any) = p_res(t p_adv(t s) a_int_lex(p_lex(t tk))) when p_kind(t tk) = "int".
+p_qat(t tk s :any) = p_res(t p_adv(t s) a_float_lex(p_lex(t tk))) when p_kind(t tk) = "float".
+p_qat(t tk s :any) = p_res(t p_adv(t s) a_str_node(get("value" tk))) when p_kind(t tk) = "str".
+p_qat(t tk s :any) = p_res(t p_adv(t s) a_key(slice(p_lex(t tk) 1 len(p_lex(t tk))))) when p_kind(t tk) = "key".
+p_qat(t tk s :any) = p_res(t p_adv(t s) a_bool("true")) when p_kind(t tk) = "kw" and p_lex(t tk) = "true".
+p_qat(t tk s :any) = p_res(t p_adv(t s) a_bool("false")) when p_kind(t tk) = "kw" and p_lex(t tk) = "false".
+p_qat(t tk s :any) = p_res(t p_adv(t s) a_nil_node()) when p_kind(t tk) = "kw" and p_lex(t tk) = "nil".
+p_qat(t tk s :any) = error("parse: constructor patterns are outside the W9 parser subset") when p_kind(t tk) = "name" and p_ka(t s 1) = "lparen".
+p_qat(t tk s :any) = p_res(t p_adv(t s) a_sym(p_lex(t tk))) when p_kind(t tk) = "name".
+p_qat(t tk s :any) = p_pat_map(t s) when p_kind(t tk) = "lbrace".
+p_qat(t tk s :any) = p_pat_list(t s) when p_kind(t tk) = "lbracket".
+p_qat(t tk s :any) = p_pat_group(t s) when p_kind(t tk) = "lparen".
+p_qat(t tk s :any) = error("parse: unexpected " + p_sh(t tk) + " in a pattern").
+
+p_pat_map(t s) = p_qml(t p_adv(t s) list()).
+p_qml(t s ac) = p_qme(t p_sc(t s) ac).
+p_qme(t s ac :any) = p_res(t p_adv(t s) cons("pat-map" ac)) when p_pk(t s) = "rbrace".
+p_qme(t s ac :any) = error("parse: unclosed map pattern `{`") when p_pk(t s) = "eof".
+p_qme(t s ac :any) = p_qmn(t p_tn(t s) ac).
+p_qmn(t r ac :any) = p_qml(t p_st(t r) push(ac p_node(t r))).
+
+p_pat_list(t s) = p_qll(t p_adv(t s) list()).
+p_qll(t s el) = p_qle(t p_sc(t s) el).
+p_qle(t s el :any) = p_res(t p_adv(t s) list("pat-list" el a_nil_node())) when p_pk(t s) = "rbracket".
+p_qle(t s el :any) = p_qlt2(t p_adv(t s) el) when p_is_op?(t s "|").
+p_qle(t s el :any) = error("parse: unclosed list pattern `[`") when p_pk(t s) = "eof".
+p_qle(t s el :any) = p_qli(t p_qa(t s) el).
+p_qli(t r el :any) = p_qll(t p_st(t r) push(el p_node(t r))).
+p_qlt2(t s el) = p_qlt(t p_peek(t s) p_adv(t s) el).
+p_qlt(t tk s el) = p_qlc(t p_sc(t s) el a_sym(p_lex(t tk))) when p_kind(t tk) = "name" or p_kind(t tk) = "underscore".
+p_qlt(t tk s el) = error("parse: list tail after `|` must be a name or `_`").
+p_qlc(t s el tail :any) = p_res(t p_adv(t s) list("pat-list" el tail)) when p_pk(t s) = "rbracket".
+p_qlc(t s el tail :any) = error("parse: expected `]` after list pattern tail").
+
+p_pat_group(t s) = p_qgd(t p_q(t p_adv(t s))).
+p_qgd(t r :any) = p_res(t p_ek(t p_st(t r) "rparen" "`)`") p_node(t r)).
+
+# ——— expressions: precedence ladder ———
+p_expr(t s) = p_or(t s).
+
+p_or(t s) = p_ol(t p_and(t s)).
+p_ol(t r :any) = p_ol(t p_bp(t "or" p_node(t r) p_and(t p_adv(t p_st(t r))))) when p_is_kw?(t p_st(t r) "or").
+p_ol(t r :any) = r.
+
+p_and(t s) = p_anl(t p_cmp(t s)).
+p_anl(t r :any) = p_anl(t p_bp(t "and" p_node(t r) p_cmp(t p_adv(t p_st(t r))))) when p_is_kw?(t p_st(t r) "and").
+p_anl(t r :any) = r.
+
+p_bp(t op lf r :any) = p_res(t p_st(t r) a_form(list(a_sym(op) lf p_node(t r)))).
+
+p_cmp(t s) = p_ca(t p_pipe(t s)).
+p_ca(t r :any) = error("parse: `is` operator is outside the W9 parser subset") when p_is_name?(t p_st(t r) "is").
+p_ca(t r :any) = p_cap(t r) when p_co?(t p_st(t r)).
+p_ca(t r :any) = r.
+p_co?(t s :any) = p_pk(t s) = "op" and contains?(p_pl(t s) p_cmp_ops).
+p_cap(t r :any) = p_bp(t p_pl(t p_st(t r)) p_node(t r) p_pipe(t p_adv(t p_st(t r)))).
+
+p_pipe(t s) = p_pil(t p_add(t s)).
+p_pil(t r :any) = p_pis(t p_node(t r) p_adv(t p_st(t r))) when p_is_op?(t p_st(t r) "|").
+p_pil(t r :any) = r.
+p_pis(t lf s) = p_pa2(t lf p_add(t s)).
+p_pa2(t lf r :any) = p_pil(t p_res(t p_st(t r) p_an(t lf p_node(t r)))).
+
+p_hs?(t nd nm) = nth(nd 1) = nm when a_tag(nd) = "sym".
+p_hs?(t nd nm) = p_any_sym?(t slice(nd 1 len(nd)) nm) when a_tag(nd) = "form".
+p_hs?(t nd nm) = false.
+p_any_sym?(t nodes nm) = false when len(nodes) = 0.
+p_any_sym?(t nodes nm) = true when p_hs?(t nth(nodes 0) nm).
+p_any_sym?(t nodes nm) = p_any_sym?(t slice(nodes 1 len(nodes)) nm).
+
+p_head_name_start?(t s) = len(s) > 0 and contains?(slice(s 0 1) "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_").
+p_head_name?(t s) = p_head_name_start?(t s) and not contains?(s p_pipe_excluded).
+
+p_an(t lf sg :any) = error("parse: placeholder `_` in a pipe stage is outside the W9 parser subset") when p_hs?(t sg "_").
+p_an(t lf sg :any) = p_af(t lf sg) when a_tag(sg) = "form".
+p_an(t lf sg :any) = a_form(list(sg lf)) when a_tag(sg) = "sym".
+p_an(t lf sg :any) = error("parse: only name calls are supported as pipe stages").
+p_af(t lf sg :any) = p_afh(t lf sg nth(sg 1)).
+p_afh(t lf sg head) = p_afo(t lf sg head) when a_tag(head) = "sym" and p_head_name?(t nth(head 1)).
+p_afh(t lf sg head) = error("parse: pipe stage head `" + a_render(head) + "` is outside the W9 parser subset").
+p_afo(t lf sg head :any) = a_form(push(slice(sg 1 len(sg)) lf)).
+
+p_add(t s) = p_al(t p_mul(t s)).
+p_al(t r :any) = p_al(t p_bp(t p_pl(t p_st(t r)) p_node(t r) p_mul(t p_adv(t p_st(t r))))) when p_is_op?(t p_st(t r) "+") or p_is_op?(t p_st(t r) "-").
+p_al(t r :any) = r.
+
+p_mul(t s) = p_ml(t p_unary(t s)).
+p_ml(t r :any) = p_ml(t p_bp(t p_pl(t p_st(t r)) p_node(t r) p_unary(t p_adv(t p_st(t r))))) when p_mo?(t p_st(t r)).
+p_ml(t r :any) = r.
+p_mo?(t s :any) = p_pk(t s) = "op" and contains?(p_pl(t s) list("*" "/" "%")).
+
+p_unary(t s) = p_uf(t "-" p_unary(t p_adv(t s))) when p_is_op?(t s "-").
+p_unary(t s) = p_uf(t "not" p_unary(t p_adv(t s))) when p_is_kw?(t s "not").
+p_unary(t s) = p_primary(t s).
+p_uf(t op r :any) = p_res(t p_st(t r) a_form(list(a_sym(op) p_node(t r)))).
+
+p_primary(t s) = p_pt(t p_peek(t s) s).
+p_pt(t tk s :any) = p_res(t p_adv(t s) a_int_lex(p_lex(t tk))) when p_kind(t tk) = "int".
+p_pt(t tk s :any) = p_res(t p_adv(t s) a_float_lex(p_lex(t tk))) when p_kind(t tk) = "float".
+p_pt(t tk s :any) = p_res(t p_adv(t s) a_str_node(get("value" tk))) when p_kind(t tk) = "str".
+p_pt(t tk s :any) = p_res(t p_adv(t s) a_key(slice(p_lex(t tk) 1 len(p_lex(t tk))))) when p_kind(t tk) = "key".
+p_pt(t tk s :any) = error("parse: placeholder `_` in an expression is outside the W9 parser subset") when p_kind(t tk) = "underscore".
+p_pt(t tk s :any) = p_pw(t tk s) when p_kind(t tk) = "kw".
+p_pt(t tk s :any) = p_group(t s) when p_kind(t tk) = "lparen".
+p_pt(t tk s :any) = p_lambda(t p_adv(t s)) when p_kind(t tk) = "backslash".
+p_pt(t tk s :any) = p_primary_name(t tk s) when p_kind(t tk) = "name".
+p_pt(t tk s :any) = error("parse: quote `'` is outside the W9 parser subset") when p_kind(t tk) = "quote".
+p_pt(t tk s :any) = error("parse: quasiquote `` ` `` is outside the W9 parser subset") when p_kind(t tk) = "backtick".
+p_pt(t tk s :any) = error("parse: tokenizer error token: " + p_lex(t tk)) when p_kind(t tk) = "error".
+p_pt(t tk s :any) = error("parse: unexpected token " + p_sh(t tk)).
+
+p_pw(t tk s :any) = p_res(t p_adv(t s) a_bool("true")) when p_lex(t tk) = "true".
+p_pw(t tk s :any) = p_res(t p_adv(t s) a_bool("false")) when p_lex(t tk) = "false".
+p_pw(t tk s :any) = p_res(t p_adv(t s) a_nil_node()) when p_lex(t tk) = "nil".
+p_pw(t tk s :any) = p_if(t p_adv(t s)) when p_lex(t tk) = "if".
+p_pw(t tk s :any) = p_cond(t p_adv(t s) list(a_sym("cond"))) when p_lex(t tk) = "cond".
+p_pw(t tk s :any) = error("parse: unexpected keyword `" + p_lex(t tk) + "`").
+
+p_group(t s) = p_group_done(t p_expr(t p_adv(t s))).
+p_group_done(t r :any) = p_res(t p_ek(t p_st(t r) "rparen" "`)`") p_node(t r)).
+
+p_if(t s) = p_it(t p_expr(t s)).
+p_it(t r :any) = p_ib(t p_node(t r) p_ew(t p_st(t r) "then")).
+p_ib(t cnd s) = p_ie(t cnd p_expr(t s)).
+p_ie(t cnd r :any) = p_ifb(t cnd p_node(t r) p_ew(t p_st(t r) "else")).
+p_ifb(t cnd a s) = p_id(t cnd a p_expr(t s)).
+p_id(t cnd a r :any) = p_res(t p_st(t r) a_form(list(a_sym("if") cnd a p_node(t r)))).
+
+p_cond(t s pt :any) = p_cel(t p_adv(t s) pt) when p_is_kw?(t s "else").
+p_cond(t s pt :any) = p_res(t s a_form(pt)) when p_pk(t s) = "dot" or p_pk(t s) = "eof" or p_pk(t s) = "rparen".
+p_cond(t s pt :any) = p_cb(t p_expr(t s) pt).
+p_cel(t s pt) = p_cev(t pt p_expr(t s)).
+p_cev(t pt r :any) = p_res(t p_st(t r) a_form(push(pt p_node(t r)))).
+p_cb(t r pt :any) = p_ct(t push(pt p_node(t r)) p_ew(t p_st(t r) "then")).
+p_ct(t pt s) = p_cv(t pt p_expr(t s)).
+p_cv(t pt r :any) = p_cond(t p_st(t r) push(pt p_node(t r))).
+
+p_lambda(t s) = p_ll(t p_ek(t s "lparen" "`(`") list()).
+p_ll(t s ac) = p_le(t p_sc(t s) ac).
+p_le(t s ac) = p_lb(t p_adv(t s) ac) when p_pk(t s) = "rparen".
+p_le(t s ac) = error("parse: unclosed lambda parameter list") when p_pk(t s) = "eof".
+p_le(t s ac) = error("parse: `...` in lambda parameters is outside the W9 parser subset") when p_pk(t s) = "ellipsis".
+p_le(t s ac) = p_ln(t p_tn(t s) ac).
+p_ln(t r ac :any) = p_ll(t p_st(t r) push(ac p_node(t r))).
+p_lb(t s pr) = p_ld(t pr p_expr(t s)).
+p_ld(t pr r :any) = p_res(t p_st(t r) a_form(list(a_sym("lambda") a_form(p_sym_nodes(t pr)) p_node(t r)))).
+p_sym_nodes(t names :any) = map(a_sym names).
+
+p_primary_name(t tk s :any) = error("parse: `case` is outside the W9 parser subset") when p_lex(t tk) = "case".
+p_primary_name(t tk s :any) = p_fx(t p_call(t p_lex(t tk) p_adv(t s))) when p_ka(t s 1) = "lparen".
+p_primary_name(t tk s :any) = p_fx(t p_res(t p_adv(t s) a_sym(p_lex(t tk)))).
+
+p_call(t nm s) = p_cal(t nm p_adv(t s) list()).
+p_cal(t nm s args) = p_cae(t nm p_sc(t s) args).
+p_cae(t nm s args :any) = p_res(t p_adv(t s) a_form(cons(a_sym(nm) args))) when p_pk(t s) = "rparen".
+p_cae(t nm s args :any) = p_res(t s a_form(cons(a_sym(nm) args))) when p_cas?(t s).
+p_cae(t nm s args :any) = p_caa(t nm p_expr(t s) args).
+p_caa(t nm r args :any) = p_cal(t nm p_st(t r) push(args p_node(t r))).
+# Canonical `brev fmt` closes every call with `)`; real sources may rely on
+# arity closing, so a call may also stop at a clause/group delimiter.
+p_cas?(t s) = p_pk(t s) = "dot" or p_pk(t s) = "eof" or (p_pk(t s) = "kw" and contains?(p_pl(t s) list("when" "then" "else"))).
+
+p_fx(t r) = p_fl(t p_node(t r) p_st(t r)).
+p_fl(t nd s :any) = p_fs(t nd p_pl(t s) p_adv(t s)) when p_pk(t s) = "key".
+p_fl(t nd s :any) = p_res(t s nd).
+p_fs(t nd lex s :any) = p_fl(t a_form(list(a_sym("get") a_key(slice(lex 1 len(lex))) nd)) s).

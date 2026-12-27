@@ -76,6 +76,10 @@ pub struct Vm {
     pub max_alloc: u64,
     /// Сколько байт бюджета уже израсходовано (монотонно, детерминированно).
     pub alloc_used: u64,
+    /// W9: внутри отката байткод→дерево (макрос/имя позже). Пока флаг стоит,
+    /// вложенные вызовы идут деревом без повторного отката — иначе настоящая
+    /// ошибка на глубине d откатывалась бы на каждом уровне (2^d вызовов).
+    pub in_fallback: bool,
 }
 
 /// Потолок аллокаций по умолчанию: 64 МиБ на один прогон/VM.
@@ -125,6 +129,7 @@ impl Vm {
                 .and_then(|v| v.trim().parse::<u64>().ok())
                 .unwrap_or(DEFAULT_MAX_ALLOC),
             alloc_used: 0,
+            in_fallback: false,
         }
     }
 
@@ -1506,11 +1511,19 @@ fn build_rows(rows: &[Row], cols: usize) -> Tree {
 }
 
 fn run_clause(vm: &mut Vm, cl: &FnClause, args: &[Val], call_env: &Env) -> Result<Val, Error> {
+    if vm.in_fallback {
+        return eval(vm, &cl.body, call_env);
+    }
     match &cl.code {
         Some(code) => match crate::bytecode::run(vm, code, args, call_env) {
             // Макрос или имя, появившееся позже: безопасный откат на дерево.
-            Err(error) if matches!(error.kind, ErrKind::Unbound | ErrKind::Runtime) => {
-                eval(vm, &cl.body, call_env)
+            // Только Unbound: настоящая E-RUNTIME (error(), встроенная функция)
+            // деревом не исправится, а повтор на каждом уровне дал бы 2^d шагов.
+            Err(error) if matches!(error.kind, ErrKind::Unbound) => {
+                vm.in_fallback = true;
+                let out = eval(vm, &cl.body, call_env);
+                vm.in_fallback = false;
+                out
             }
             other => other,
         },
@@ -1713,13 +1726,23 @@ fn call_fast(vm: &mut Vm, c: &Rc<Closure>, cl: &FnClause, args: &[Val]) -> Resul
             args.len()
         );
     }
+    if vm.in_fallback {
+        let call_env = value::Scope::child(Some(c.env.clone()));
+        bind_clause(&call_env, cl, args);
+        let out = eval(vm, &cl.body, &call_env);
+        vm.depth -= 1;
+        return out;
+    }
     let r = crate::bytecode::run(vm, code, args, &c.env);
     vm.depth -= 1;
     match r {
-        Err(error) if matches!(error.kind, ErrKind::Unbound | ErrKind::Runtime) => {
+        Err(error) if matches!(error.kind, ErrKind::Unbound) => {
             let call_env = value::Scope::child(Some(c.env.clone()));
             bind_clause(&call_env, cl, args);
-            eval(vm, &cl.body, &call_env)
+            vm.in_fallback = true;
+            let out = eval(vm, &cl.body, &call_env);
+            vm.in_fallback = false;
+            out
         }
         other => other,
     }
@@ -3092,6 +3115,26 @@ mod tests {
                 with_tree.to_string(),
                 "расхождение на программе: {source}"
             );
+        }
+    }
+
+    #[test]
+    fn nested_runtime_error_is_not_retried_exponentially() {
+        // W9: раньше откат байткод→дерево на ErrKind::Runtime повторялся на
+        // каждом уровне (2^d вызовов): настоящая error() на глубине 20 давала
+        // E-FUEL вместо E-RUNTIME. Теперь откат только на Unbound и с флагом
+        // in_fallback, а Runtime всплывает как есть.
+        let mut src = String::from("e0(x) = error(\"bad\").\nwrap(r) = r.\n");
+        for i in 1..=20 {
+            src.push_str(&format!("e{i}(x) = e{}(x).\n", i - 1));
+        }
+        src.push_str("wrap(e20(1)).\n");
+        for vm_disabled in [false, true] {
+            let (mut vm, env) = fresh();
+            vm.vm_disabled = vm_disabled;
+            let err = run(&mut vm, &env, &src).expect_err("error");
+            assert_eq!(err.kind, ErrKind::Runtime, "no_vm={vm_disabled}: {err}");
+            assert_eq!(err.msg, "bad");
         }
     }
 

@@ -7,7 +7,7 @@
 `fact(n) = 1 when n <= 1.` · `fact(n) = n * fact(n - 1).` · hot reload · capability-gated effects · deterministic budgets
 
 [![CI](https://github.com/kostyk348/brev/actions/workflows/ci.yml/badge.svg)](https://github.com/kostyk348/brev/actions/workflows/ci.yml)
-[![tests](https://img.shields.io/badge/tests-248%20passing-22c55e)](#proofs)
+[![tests](https://img.shields.io/badge/tests-252%20passing-22c55e)](#proofs)
 [![Rust](https://img.shields.io/badge/rust-2021%2C%20zero%20deps-orange)](https://www.rust-lang.org)
 [![License: MITPA-1.3](https://img.shields.io/badge/license-MITPA--1.3-red.svg)](LICENSE)
 
@@ -113,6 +113,7 @@ chmod +x report.brev && ./report.brev      # runs directly, exit codes 0/1/2/3
 | `brev check <file> [--json] [--fix] [--types] [--relaxed] [--totality] [--contracts]` | static diagnostics + per-def effect profiles; strict types are on by default; `--fix` adds missing `caps(...)`; `--totality` emits `W-PARTIAL`/`W-TERM`; `--contracts` checks `needs`/`ensures` at call sites |
 | `brev test <file.brev>... [--json] [--fuel N]` | in-language test suite: `test name() = ...`, `test_got`/`test_eq`, fresh VM per case, exit 0/1/3 |
 | `brev tokens <file...> [--json] [--lex]` | token budget (chars, lines, lexemes, approximate subwords) or, with `--lex`, the lexeme stream as JSON |
+| `brev ast <file.brev>` | canonical s-expr AST for the W9 self-hosted-parser subset (`E-AST: ... outside AST subset` elsewhere) |
 | `brev install [--dir D]` | copy the binary to `~/.local/bin` (or `D`) for shebang scripts |
 | `brev pack <ENTRY.brev> [-o OUT.brev]` | strict single-file bundle: inline every literal `load(…)` recursively, dedupe by canonical path, **error** on a cycle (with chain), a missing module or a non-literal `load` |
 | `brev build <file> [-o out]` | lenient bundle (compatibility): cycles are cut silently |
@@ -168,7 +169,7 @@ installs a `std::net` host behind the same vtable, so VM and tree walker share o
 Real run from C (`examples/embed.c`, compiled with `cc … -lbrev`):
 
 ```
-brev version: 0.24.0
+brev version: 0.25.0
 program 0: {"ok":true,"value":"5050"}
 program 1: {"ok":true,"value":"7"}                       ← records work through the ABI
 program 2: {"ok":false,"error":"clause is not terminated: expected `.`, found Eof","kind":"parse","line":1}
@@ -329,7 +330,7 @@ checks|map(line).
 Paths always use `/` as the canonical separator: `glob`, `dirname`, `basename` and `path_join`
 accept `\` as well and return `/`, so one script runs unchanged on Linux and Windows.
 
-## Since 0.20: waves W1–W8 (0.24.0)
+## Since 0.20: waves W1–W9 (0.25.0)
 
 - **W1** — `brev test` in the language; `check` follows `load()`; `fmt --check` canonical on
   all examples; perf P2 (monomorphic call-site inline cache, superinstructions): 2.28× on
@@ -364,10 +365,27 @@ accept `\` as well and return `/`, so one script runs unchanged on Linux and Win
   with 24 in-language cases and `tests/selfhost_diff.py` (24 files, 6133 tokens, 0 diffs against
   the Rust lexer; honest limits in `docs/SELFHOST.md`). Deliberately **no** package manifest,
   registry or versioning; version 0.24.0.
+- **W9** — self-hosted **parser** in BREV (`examples/selfhost/parser.brev` + CLI `parse.brev`)
+  for the documented subset: literals int/float/str/bool/nil/key, names, unary `-`/`not`,
+  calls with optional arity closing, field access `p:x`, precedence ladder (`|` pipe,
+  `or`/`and`, comparisons, `+ -`, `* / %`), groups, `if`/`cond`, lambdas, clauses with `when`
+  guards, bindings, top-level calls, `record`, patterns (`_`, literals, `[p | tail]`, `{x y}`,
+  `p | q`, `:any` annotation ignored); **not** parsed: macros/quasiquote/quote, variants/case,
+  constructor patterns, contracts/`is`, `export`/`undef`, placeholder `_` in expressions,
+  variadic heads, non-name pipe stages. Rust reference `brev ast FILE` prints the same
+  canonical s-expr (cross-checked over 22 files, 12200 tokens, 609 AST items, 3 explained
+  skips — macro/variant/contract — 0 diffs, VM == tree) and `tests/selfhost_parser_diff.py`
+  drives it; 42 in-language cases. **Zero new syntax / no mutable buffers**: scale came from
+  passing tokens+pos as function arguments (instead of `get` charging the whole token list on
+  every peek) and a `reduce` driver for top-level items; parser.brev passes `check` (57 `:any`
+  clauses for the heterogeneous AST) and self-parses inside the default 64 MiB budget with only
+  ~0.65 MiB headroom (63.46 MiB measured). Fixed a bytecode-VM bug where runtime errors were
+  retried on the tree at every nesting level (now fallback only on `E-UNBOUND` with
+  `in_fallback`); version 0.25.0.
 
 Modules live in `examples/lib` (`str`, `list`, `map`, `math`, `test`, `fmt`) and are plain
-BREV files loaded with `load("lib/stats.brev")`. The self-hosting tokenizer lives in
-`examples/selfhost/` (see `docs/SELFHOST.md`).
+BREV files loaded with `load("lib/stats.brev")`. Self-hosting code lives in
+`examples/selfhost/` — tokenizer (W8) and subset parser (W9); see `docs/SELFHOST.md`.
 
 ## Proofs
 
@@ -376,8 +394,8 @@ rustc 1.99.0, release profile. CI runs the same suite on `ubuntu-latest` and `wi
 
 | Claim | Evidence |
 |---|---|
-| 248 tests, all green | `cargo test` → `217 core + 11 semantics + 12 embed + 3 REPL + 3 limits + 2 pack = 248 passed; 0 failed` |
-| in-language test suite | `target/release/brev test examples/tests/*.brev` → `total: 284 passed, 0 failed (11 file(s))` |
+| 252 tests, all green | `cargo test` → `219 core + 11 semantics + 12 embed + 3 REPL + 3 limits + 2 pack + 2 ast = 252 passed; 0 failed` |
+| in-language test suite | `target/release/brev test examples/tests/*.brev` → `total: 326 passed, 0 failed (12 file(s))` |
 | heap growth is capped with a clean error | `brev eval --max-alloc 4096 'grow(s) = grow(s + s). grow("x").'` → `E-LIMIT: memory budget exceeded: 4094 + 4096 byte(s) > cap 4096 bytes`, exit 1; `grow(xs) = grow(push(xs "x")). grow(list()).` hits `E-LIMIT` on both tree and VM; `attempt` cannot catch it; `--max-alloc 0` and `--max-alloc 1048576` override `BREV_MAX_ALLOC=4096`; `BrevCtx.max_alloc` does the same from C |
 | eikon scripts run on host hooks | 5 scripts in `examples/scripts/` (`eikon_init`, `fstab_gen`, `generations`, `proc_view`, `net_conf`) + fixtures; 79 cases in `examples/tests/eikon_scripts_test.brev`; each runs identically with `BREV_NO_VM=1`; `brev_eval_ctx` with a virtual FS runs `eikon_init.brev` from Rust (and C ABI) |
 | REPL survives bad input | piped session: `1 / 0.` → `E-RUNTIME`, `bad = ).` → `E-READ`, `z = upper(42).` → `[check E-TYPE:1] repl`, prior `x`/`y` still evaluate, exit 0 (3 integration tests) |
@@ -397,6 +415,7 @@ rustc 1.99.0, release profile. CI runs the same suite on `ubuntu-latest` and `wi
 | a bundle runs without module files | `brev pack examples/modules_demo.brev -o demo.brev` → `packed demo.brev: 11 line(s), no load(...) left`; unpacked and packed stdout are byte-identical on VM and `BREV_NO_VM=1`; a multi-module round-trip also deletes every module before running the packed file (CLI test `pack`) |
 | pack fails cleanly | cycle → `E-PACK: cycle in load(): …a.brev -> …b.brev -> …a.brev`, exit 1; missing → `cannot load module`, exit 1; no entry → `pack: missing <ENTRY.brev>`, exit 2; `load().` → parse `E-PACK` |
 | self-hosted tokenizer matches the Rust lexer | `brev tokens --lex` (Rust) vs `brev run examples/selfhost/tokenize.brev -- FILE` (BREV): `python3 tests/selfhost_diff.py` → 24 files, 6133 tokens, 0 differences; 24 cases in `examples/tests/selfhost_tokenizer_test.brev`; honest limits in `docs/SELFHOST.md` |
+| self-hosted parser matches `brev ast` | Rust `brev ast FILE` vs `brev run examples/selfhost/parse.brev -- FILE` (BREV): `python3 tests/selfhost_parser_diff.py` → 22 files, 12200 tokens, 609 AST items (42504 chars), 0 differences, VM == tree, 3 explained skips (`item macro`, `item variant`, `item contract`); 42 cases in `examples/tests/selfhost_parser_test.brev`; parser.brev passes `check` and self-parses (63.46 MiB min `--max-alloc` of 64 MiB) |
 | LSP answers a real editor session | scripted stdio run: `initialize` → capabilities, `didOpen` broken file → 2 × `E-TYPE` on lines 0 and 1, clean file → `[]`, protocol shutdown → `null`, exit 0 |
 | `check --types` catches real mistakes | a file with `"текст" + 5`, `upper(42)`, `len(3)`, `map(1 …)`, `"x" - 1`, `if 5 then …` → 6 × `E-TYPE` |
 | `check` (strict types) has no false positives | `brev check examples/*.brev` → diagnostics only in `broken.brev`; `health.brev` in tools is clean |
@@ -473,10 +492,12 @@ Named, measured, not hidden:
   dependency resolution (W7/W8 deliberately did not invent a package syntax). `brev pack` is a
   single-file module bundler, not a package system: it inlines literal top-level `load("…")`
   paths only — computed paths, conditional loads and dynamic `load(expr)` stay runtime-only
-  and are rejected by `pack`. The self-hosting experiment is one BREV program (a tokenizer),
-  not a self-hosted compiler: there is no parser/checker/VM in BREV yet, identifiers are
-  ASCII-only, and the lack of mutable collections forced chunked token lists to stay under
-  the allocation budget (`docs/SELFHOST.md`).
+  and are rejected by `pack`. The self-hosting experiment now has a BREV **tokenizer (W8) and a
+  subset parser (W9)** — not a self-hosted compiler: there is no checker/fmt/VM in BREV yet,
+  the parser handles no macros/variants/contracts/quote, identifiers are ASCII-only, and there
+  are still no mutable collections/strings (the parser works by passing tokens as arguments and
+  using a `reduce` driver; its own source needs 63.46 MiB of the default 64 MiB allocation
+  budget, so larger files would hit `E-LIMIT`). Details: `docs/SELFHOST.md`.
 - **REPL is plain stdin**: no line editing, history or completion; a multi-clause definition
   is submitted by a blank line, and buffered input at EOF is executed once before exit.
 - **The LSP has no signature help or type-aware completion**; completion is a flat name list;
@@ -498,7 +519,7 @@ Named, measured, not hidden:
   `:net` needs a host vtable — the CLI installs one, bare `brev_eval` does not.
 - **Not yet**: AOT codegen, an incremental embedding image, in-language threads/channels,
   packages/manifests, hygienic macros, a GC (the allocation budget is not a collector), mutable
-  collections/strings, and a self-hosted parser/checker/VM (only the tokenizer exists).
+  collections/strings, and a self-hosted checker/fmt/VM (the tokenizer and a subset parser exist).
 - Python is not replaced wholesale: no standard library to speak of, no ecosystem. What is
   replaced is the file/text/JSON glue where a shell script or a Python one-liner used to be.
 
@@ -523,8 +544,12 @@ Named, measured, not hidden:
 - [x] **W8** `brev pack` strict single-file bundler (cycle/missing/non-literal diagnostics, round-trip
   VM/tree test), `brev tokens --lex`, self-hosting tokenizer in BREV (24 cases + diff runner
   24 files/6133 tokens/0 diffs), `docs/SELFHOST.md`, 0.24.0 release polish; still **no** package manifest
-- [ ] **W9 (proposed)** mutable buffers/strings (or arenas) for self-hosting scale, parser/checker in
-  BREV, package manifest only with a written spec; in-language concurrency only if determinism holds
+- [x] **W9** self-hosted parser in BREV for a documented subset (42 cases), Rust `brev ast` reference
+  dump + `tests/selfhost_parser_diff.py` (22 files/12200 tokens/609 AST items/0 diffs, 3 explained
+  skips, VM == tree), zero new syntax (no mutable buffers needed for this scale), VM runtime-error
+  fallback fix, 0.25.0 release polish; still **no** self-hosted checker/fmt/VM and no package manifest
+- [ ] **W10 (proposed)** mutable buffers/strings (or arenas) for self-hosting scale, parser coverage
+  for macros/variants/contracts, checker/fmt in BREV, package manifest only with a written spec
 
 ## Files
 

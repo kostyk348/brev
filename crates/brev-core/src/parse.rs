@@ -403,6 +403,193 @@ fn escape_lexeme(s: &str) -> String {
     out
 }
 
+/// W9: канонический s-expr дамп AST для подмножества, которое разбирает
+/// самодельный парсер `examples/selfhost/parser.brev`. Формат совпадает с
+/// `ast_program_text(parse_tokens(tokenize(src)))`; файл вне подмножества
+/// отклоняется ошибкой с префиксом `outside AST subset:` (дифф-раннер
+/// считает такие файлы пропущенными и печатает причину).
+pub fn ast_dump(src: &str) -> Result<String, Error> {
+    let program = parse(src)?;
+    let mut lines = Vec::new();
+    for item in &program.items {
+        lines.push(ast_item(item)?);
+    }
+    Ok(lines.join("\n"))
+}
+
+fn ast_err(msg: impl Into<String>) -> Error {
+    Error::new(ErrKind::Read, format!("outside AST subset: {}", msg.into()))
+}
+
+fn ast_item(item: &Item) -> Result<String, Error> {
+    match item {
+        Item::Clause(c) => {
+            if c.variadic {
+                return Err(ast_err("variadic clause head `...`"));
+            }
+            let mut pats = Vec::new();
+            for p in &c.pats {
+                pats.push(ast_pat(p)?);
+            }
+            let guard = match &c.guard {
+                Some(g) => ast_expr(g)?,
+                None => "nil".to_string(),
+            };
+            Ok(format!(
+                "(clause {} ({}) {} {})",
+                c.name,
+                pats.join(" "),
+                guard,
+                ast_expr(&c.body)?
+            ))
+        }
+        Item::Binding { name, body, .. } => Ok(format!("(bind {} {})", name, ast_expr(body)?)),
+        Item::Expr(body) => Ok(format!("(expr {})", ast_expr(body)?)),
+        Item::Record { name, fields, .. } => {
+            Ok(format!("(record {} ({}))", name, fields.join(" ")))
+        }
+        Item::Macro { .. } => Err(ast_err("item `macro`")),
+        Item::Variant { .. } => Err(ast_err("item `variant`")),
+        Item::Contract { .. } => Err(ast_err("item `contract`")),
+        Item::Export { .. } => Err(ast_err("item `export`")),
+        Item::Undef { .. } => Err(ast_err("item `undef`")),
+    }
+}
+
+fn ast_pat(pat: &Pat) -> Result<String, Error> {
+    match pat {
+        Pat::Wild => Ok("_".into()),
+        Pat::Var(n) => Ok(n.to_string()),
+        Pat::Lit(v) => ast_atom(v),
+        Pat::Map(fields) => Ok(format!("{{{}}}", fields.join(" "))),
+        Pat::List(ps, tail) => {
+            let mut parts = Vec::new();
+            for p in ps {
+                parts.push(ast_pat(p)?);
+            }
+            let mut out = String::from("[");
+            out.push_str(&parts.join(" "));
+            if let Some(t) = tail {
+                if !ps.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str("| ");
+                out.push_str(&ast_pat(t)?);
+            }
+            out.push(']');
+            Ok(out)
+        }
+        Pat::Or(branches) => {
+            let mut parts = Vec::new();
+            for b in branches {
+                parts.push(ast_pat(b)?);
+            }
+            Ok(parts.join(" | "))
+        }
+        Pat::Ctor(name, _) => Err(ast_err(format!("constructor pattern `{}`", name))),
+    }
+}
+
+fn ast_atom(v: &Val) -> Result<String, Error> {
+    match v {
+        Val::Nil => Ok("nil".into()),
+        Val::Bool(true) => Ok("true".into()),
+        Val::Bool(false) => Ok("false".into()),
+        Val::Int(i) => Ok(i.to_string()),
+        Val::Flt(f) => Ok(ast_float(*f)),
+        Val::Str(s) => Ok(ast_quote(s)),
+        Val::Key(k) => Ok(format!(":{}", k)),
+        Val::Sym(s) => Ok(s.to_string()),
+        other => Err(ast_err(format!("literal {:?}", other.type_name()))),
+    }
+}
+
+fn ast_float(x: f64) -> String {
+    if x.fract() == 0.0 && x.is_finite() {
+        format!("{:.1}", x)
+    } else {
+        format!("{}", x)
+    }
+}
+
+fn ast_quote(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn ast_expr(v: &Val) -> Result<String, Error> {
+    match v {
+        Val::Nil | Val::Bool(_) | Val::Int(_) | Val::Flt(_) | Val::Str(_) | Val::Key(_) => {
+            ast_atom(v)
+        }
+        Val::Sym(s) => {
+            if &**s == "_" {
+                Err(ast_err("placeholder `_` in an expression"))
+            } else {
+                Ok(s.to_string())
+            }
+        }
+        Val::List(items) => ast_form(items),
+        other => Err(ast_err(format!("value {:?}", other.type_name()))),
+    }
+}
+
+fn ast_form(items: &[Val]) -> Result<String, Error> {
+    let Some(first) = items.first() else {
+        return Err(ast_err("empty list expression"));
+    };
+    let Val::Sym(head) = first else {
+        return Err(ast_err("non-symbol list head"));
+    };
+    if &**head == "_" {
+        return Err(ast_err("placeholder `_` in an expression"));
+    }
+    match &**head {
+        "quote" => Err(ast_err("quote `'`")),
+        "quasiquote" | "unquote" => Err(ast_err("quasiquote `` ` ``")),
+        "case" => Err(ast_err("`case`")),
+        "is" => Err(ast_err("`is` operator")),
+        "lambda" => {
+            if items.len() != 3 {
+                return Err(ast_err("malformed lambda"));
+            }
+            let Val::List(params) = &items[1] else {
+                return Err(ast_err("lambda parameter list"));
+            };
+            let mut names = Vec::new();
+            for p in params.iter() {
+                match p {
+                    Val::Sym(n) if &**n != "_" => names.push(n.to_string()),
+                    _ => return Err(ast_err("lambda parameter")),
+                }
+            }
+            Ok(format!(
+                "(lambda ({}) {})",
+                names.join(" "),
+                ast_expr(&items[2])?
+            ))
+        }
+        _ => {
+            let mut parts = vec![head.to_string()];
+            for it in &items[1..] {
+                parts.push(ast_expr(it)?);
+            }
+            Ok(format!("({})", parts.join(" ")))
+        }
+    }
+}
+
 // ---------------------------------------------------------------- AST
 
 /// A clause-head pattern (docs/RESEARCH-patterns.md §1).
@@ -2648,6 +2835,23 @@ mod tests {
         assert!(json.contains("\"kind\":\"str\""), "{json}");
         assert!(json.contains("\"value\":\"a\\n\""), "{json}");
         assert!(json.contains("\"line\":1"), "{json}");
+    }
+
+    #[test]
+    fn ast_dump_prints_the_shared_canonical_sexpr() {
+        let src = "fact(n) = 1 when n <= 1.\nx = xs|filter(even?)|map(sq).\nrecord Point(x y).\np = Point(3 4).\n";
+        let dump = ast_dump(src).expect("ast");
+        assert_eq!(
+            dump,
+            "(clause fact (n) (<= n 1) 1)\n\
+             (bind x (map sq (filter even? xs)))\n\
+             (record Point (x y))\n\
+             (bind p (Point 3 4))"
+        );
+        assert!(ast_dump("macro m(x) = `(+ ,x ,x).")
+            .expect_err("macro")
+            .msg
+            .contains("outside AST subset"));
     }
 
     // ——— макросы: шаблон и `,подстановка` ———

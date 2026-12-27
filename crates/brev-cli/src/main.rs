@@ -30,6 +30,7 @@ fn usage() {
          \x20 brev check <file.brev> [--json] [--fix] [--totality] [--contracts] static diagnostics + per-def profiles\n\
          \x20 brev test <file.brev>... [--json] [--fuel N]  in-language test suite\n\
          \x20 brev tokens <file...> [--json] [--lex]  token budget or lexeme stream (JSON)\n\
+         \x20 brev ast <file.brev>          canonical s-expr AST (W9 selfhost subset)\n\
          \x20 brev pack <ENTRY.brev> [-o OUT.brev]  strict bundle: inline load(...), errors on cycle/missing\n\
          \x20 brev build <ENTRY.brev> [-o OUT.brev]  lenient bundle (cycles cut silently)\n\
          \x20 brev caps                     list capabilities\n\
@@ -932,6 +933,32 @@ fn approx_subtokens(src: &str) -> usize {
     n
 }
 
+/// `brev ast <FILE>` — W9 canonical s-expr AST for the selfhost subset.
+/// Outside-subset files exit 1 with `E-AST: FILE: outside AST subset: ...`;
+/// tests/selfhost_parser_diff.py counts those as explained skips.
+fn cmd_ast(args: &[String]) -> i32 {
+    let o = parse_opts(args);
+    if o.positional.len() != 1 {
+        eprintln!("ast: missing <file.brev>");
+        return 2;
+    }
+    let path = &o.positional[0];
+    let src = match read_file(path) {
+        Ok(s) => s,
+        Err(e) => return fail(&e, o.json),
+    };
+    match parse::ast_dump(&src) {
+        Ok(text) => {
+            println!("{}", text);
+            0
+        }
+        Err(e) => {
+            eprintln!("E-AST: {}: {}", path, e.msg);
+            1
+        }
+    }
+}
+
 fn cmd_tokens(args: &[String]) -> i32 {
     let o = parse_opts(args);
     if o.positional.is_empty() {
@@ -1295,6 +1322,7 @@ fn real_main() -> i32 {
         "check" => cmd_check(&argv[1..]),
         "test" => cmd_test(&argv[1..]),
         "tokens" => cmd_tokens(&argv[1..]),
+        "ast" => cmd_ast(&argv[1..]),
         "caps" => cmd_caps(),
         "install" => cmd_install(&argv[1..]),
         "lsp" => cmd_lsp(),

@@ -1,5 +1,63 @@
 # Changelog
 
+## 0.25.0 (W9) — self-hosted парсер подмножества, `brev ast`, фикс отката VM, релиз
+
+- **Self-hosted парсер на BREV (`examples/selfhost/parser.brev`, W9).** Чистый модуль без
+  `caps`: `parse_tokens(toks)` принимает поток лексем `examples/selfhost/tokenizer.brev` и
+  строит AST из tagged lists, `ast_program_text(ast)` печатает канонический s-expr; CLI
+  `examples/selfhost/parse.brev` читает файл и печатает AST. Задокументированное подмножество:
+  литералы `int`/`float`/`str`/`true`/`false`/`nil`/`:key` (числа канонизируются, строки
+  `\\\" \\\\ \\n \\t \\r`), имена, `p:x` → `(get :x p)`, вызовы (опциональное
+  закрытие по арности на `.`/`when`/`then`/`else`), унарные `-`/`not`, приоритеты
+  `|` конвейер < `or` < `and` < сравнения (`= < <= > >=`) < `+ -` < `* / %`, группы,
+  `if`/`then`/`else`, `cond`, лямбды, клаузы `f(pat...) = body [when guard]`, привязки,
+  верхнеуровневые вызовы (`caps`/`load`), `record`, паттерны (имена, `_`, литералы,
+  `[p ...]`, `[p ... | tail]`, `{x y}`, `p | q`, аннотация `:any` принимается и
+  игнорируется). **Не разбираются**: макрос/квазицитата/цитата, `variant`/`case` и
+  конструкторные паттерны, `contract`/`is`, `export`/`undef`, placeholder `_` в выражении,
+  variadic-головы, стадия конвейера не-имя. **42 кейса** в
+  `examples/tests/selfhost_parser_test.brev` (успешные AST + ловимые ошибки через `attempt`).
+- **Rust-эталон `brev ast FILE` + дифф-раннер (`parse::ast_dump`, W9).** Новая команда
+  печатает тот же канонический s-expr для подмножества; файл вне подмножества отклоняется
+  `E-AST: FILE: outside AST subset: <причина>` (exit 1; нет аргумента — exit 2). Раннер
+  `tests/selfhost_parser_diff.py` сравнивает `brev ast` с BREV-парсером на selfhost-исходниках,
+  всех `examples/*.brev` и `examples/lib/*.brev`, плюс проверяет VM == дерево
+  (`BREV_NO_VM=1`) для BREV-парсера: **22 файла, 12200 токенов, 609 строк AST (42504
+  символа), 0 расхождений**, 3 пропуска с причиной (`item macro` ×1, `item variant` ×1,
+  `item contract` ×1); `parser.brev` разбирает собственный исходник. +1 unit-тест `ast_dump`,
+  +2 CLI-теста `crates/brev-cli/tests/ast.rs`.
+- **Ноль новых синтаксических форм / без mutable-буферов (честно).** Примитивы/синтаксис не
+  добавлялись: масштаб парсера достигнут передачей `toks` и целочисленной позиции явными
+  параметрами вместо `get("toks" st)` (встроенный `get` списывал в бюджет аллокаций размер
+  всего списка токенов на каждый peek — `E-LIMIT` на тысячах токенов) и `reduce`-драйвером
+  верхнего уровня по индексам токенов (глубина рекурсии не растёт с числом клауз). Цена:
+  `parser.brev` (161 определение) проходит `check` с 57 `:any`-клаузами (строгая линза пока не
+  типизирует рекурсивный гетерогенный AST) и разбирает свой исходник (20.4 КБ) при дефолтном
+  бюджете 64 МиБ с запасом ~0.65 МиБ (минимум `--max-alloc` 63.46 МиБ); для больших файлов
+  нужны mutable-структуры/GC. Детали — `docs/SELFHOST.md`.
+- **Фикс байткод-VM: экспоненциальный откат на runtime-ошибках (W9).** Откат
+  байткод→дерево (задуман для макросов/имён позже) срабатывал на `ErrKind::Runtime` на каждом
+  уровне вложенного вызова, поэтому настоящая `error(...)` на глубине 20 давала
+  `E-FUEL`/`E-LIMIT` вместо `E-RUNTIME` (найдено на ошибках BREV-парсера). Теперь откат только
+  на `ErrKind::Unbound` и под флагом `Vm.in_fallback` (вложенные вызовы во время отката идут
+  деревом без повторного отката); регрессионный тест
+  `nested_runtime_error_is_not_retried_exponentially`.
+- **Релиз:** версия 0.25.0 (`Cargo.toml` + `Cargo.lock`), README.md/README.ru.md обновлены
+  (команда `brev ast`, W9, честный статус self-hosting: токенизатор+парсер подмножества есть,
+  чекера/fmt/VM нет), `docs/SELFHOST.md` переписан (подмножество, что не парсится, покрытие,
+  бюджет 63.46/64 МиБ, 57 `:any`), `docs/SYNTAX.md` (`brev ast`/подмножество),
+  `docs/SPEC.md` (W9), `docs/ARCHITECTURE.md` (`ast_dump`, self-hosting, фикс VM),
+  `docs/SCRIPTS.md` (S14, 326 кейсов).
+- **Гейты:** `cargo fmt --all`; `cargo test` → `219 core + 11 семантика + 12 embed + 3 REPL +
+  3 limits + 2 pack + 2 ast = 252 passed; 0 failed`; `brev test examples/tests/*.brev` → `326
+  passed (12 файлов)`; `python3 tests/vm_diff.py` → `21 файлов, 0 расхождений` ×3; `python3
+  tests/selfhost_diff.py` → `24 файлов, 6133 токенов, 0 расхождений`; `python3
+  tests/selfhost_parser_diff.py` → `22 файлов, 12200 токенов, 609 строк AST, 0 расхождений,
+  3 пропуска (macro/variant/contract), VM == дерево`; `brev check examples/*.brev` —
+  диагностики только в `broken.brev` (exit 3); `brev check examples/selfhost/parser.brev` →
+  `ok (161 определение)`; `brev fmt examples/*.brev --check` → exit 0; `brev run engine.brev
+  render` в obeya-studio → exit 0.
+
 ## 0.24.0 (W8) — строгий `brev pack`, self-hosting токенизатор, релиз
 
 - **`brev pack ENTRY.brev -o OUT.brev` (W8).** Строгий бандлер модулей в один файл: рекурсивно

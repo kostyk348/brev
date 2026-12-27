@@ -1,0 +1,17 @@
+# parse.brev — CLI around the self-hosted BREV parser (W9).
+# Run from the repository root:
+#   brev run examples/selfhost/parse.brev -- examples/fact.brev
+# Without arguments it is a quiet library (main is a no-op), so tests can load it.
+caps(:fs :env).
+
+load("examples/selfhost/tokenizer.brev").
+load("examples/selfhost/parser.brev").
+
+pa_cli_emit_one(path) = pa_cli_emit_result(attempt(\() read(path))).
+pa_cli_emit_result(r) = println(ast_program_text(parse_tokens(tokenize(get("ok" r))))) when has("ok" r).
+pa_cli_emit_result(r) = error("parse: " + get("err" r)).
+
+pa_cli_main(argv) = nil when len(argv) = 0.
+pa_cli_main(argv) = pa_cli_emit_one(nth(argv 0)).
+
+pa_cli_main(args()).

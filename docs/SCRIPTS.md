@@ -12,15 +12,18 @@
 скриптов) и `examples/tests/eikon_scripts_test.brev` — **79 кейсов** (5 eikon-скриптов);
 фикстуры — `examples/scripts/fixtures/` и `examples/scripts/fixtures/eikon/`.
 Отдельно W8 добавляет **24 кейса** self-hosted токенизатора
-(`examples/tests/selfhost_tokenizer_test.brev`, `examples/selfhost/`, `docs/SELFHOST.md`).
+(`examples/tests/selfhost_tokenizer_test.brev`, `examples/selfhost/`, `docs/SELFHOST.md`),
+а W9 — **42 кейса** self-hosted парсера подмножества (`examples/tests/selfhost_parser_test.brev`,
+`examples/selfhost/parser.brev`, `examples/selfhost/parse.brev`).
 
 ```
 brev test examples/tests/scripts_test.brev            # 80 passed
 brev test examples/tests/eikon_scripts_test.brev      # 79 passed
 brev test examples/tests/selfhost_tokenizer_test.brev # 24 passed
+brev test examples/tests/selfhost_parser_test.brev    # 42 passed
 brev test examples/tests/scripts_test.brev --json     # машиночитаемый отчёт
 brev test examples/tests/scripts_test.brev --filter fs_sweep
-cargo build --release && ./target/release/brev test examples/tests/*.brev  # 284 passed
+cargo build --release && ./target/release/brev test examples/tests/*.brev  # 326 passed
 ```
 
 ## Сводка
@@ -304,6 +307,32 @@ python3 tests/selfhost_diff.py                            # 24 файла, 6133 
   токенов, только лексер) — в `docs/SELFHOST.md`.
 - Тесты: `examples/tests/selfhost_tokenizer_test.brev` — 24 кейса; CLI-тесты `pack` —
   `crates/brev-cli/tests/pack.rs` (2 теста, включая удаление всех модулей перед запуском).
+
+### S14. Self-hosted парсер подмножества (W9)
+
+```
+# Rust-эталон AST (канонический s-expr, по элементу на строку)
+brev ast examples/fact.brev
+# (clause fact (n) (<= n 1) 1)
+# (clause fact (n) nil (* n (fact (- n 1))))
+# (expr (println "6! =" (fact 6)))
+
+# тот же AST из парсера на BREV (лексер W8 + парсер W9)
+brev run examples/selfhost/parse.brev -- examples/fact.brev
+
+# 42 кейса в языке и дифференциальный раннер (22 файла, 12200 токенов, 0 расхождений,
+# 3 пропуска с причиной: macro/variant/contract; VM == дерево)
+brev test examples/tests/selfhost_parser_test.brev
+python3 tests/selfhost_parser_diff.py
+
+# файл вне подмножества — явный отказ Rust-дампа (exit 1)
+brev ast examples/macros.brev   # E-AST: ... outside AST subset: item `macro`
+```
+- Подмножество, границы и цифры покрытия — `docs/SELFHOST.md`; новые синтаксические формы
+  и примитивы в W9 не добавлялись. `parser.brev` проходит `check` (57 клауз с `:any`) и
+  разбирает свой исходник в дефолтном бюджете 64 МиБ (минимум 63.46 МиБ) — запас мал, это
+  названная граница; изменяемые буферы/GC всё ещё в списке следующих волн.
+- CLI-тесты `ast` — `crates/brev-cli/tests/ast.rs` (2 теста: s-expr и отказ/exit 2).
 
 ## Фикстуры
 
