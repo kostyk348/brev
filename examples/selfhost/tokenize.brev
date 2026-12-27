@@ -1,0 +1,16 @@
+# tokenize.brev — CLI around the self-hosted BREV tokenizer (W8).
+# Run from the repository root:
+#   brev run examples/selfhost/tokenize.brev -- examples/selfhost/fixtures/syntax.brev
+# Without arguments it is a quiet library (main is a no-op), so tests can load it.
+caps(:fs :env).
+
+load("examples/selfhost/tokenizer.brev").
+
+tk_emit_one(path) = tk_emit_result(attempt(\() read(path))).
+tk_emit_result(r) = println(tokenize_json(get("ok" r))) when has("ok" r).
+tk_emit_result(r) = error("tokenize: " + get("err" r)).
+
+tk_main(argv) = nil when len(argv) = 0.
+tk_main(argv) = tk_emit_one(nth(argv 0)).
+
+tk_main(args()).

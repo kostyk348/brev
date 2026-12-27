@@ -1,5 +1,53 @@
 # Changelog
 
+## 0.24.0 (W8) — строгий `brev pack`, self-hosting токенизатор, релиз
+
+- **`brev pack ENTRY.brev -o OUT.brev` (W8).** Строгий бандлер модулей в один файл: рекурсивно
+  встраивает верхнеуровневые литеральные `load("…")` в стабильном DFS-порядке, дедуплицирует
+  повторные загрузки по каноническому пути; на выходе канонический исходник без единого `load(`,
+  который исполняется так же, как исходный набор файлов. Диагностики под **`E-PACK`** (exit 1):
+  цикл с цепочкой (`cycle in load(): a.brev -> b.brev -> a.brev`), отсутствующий модуль
+  (`cannot load module`), верхнеуровневый `load(...)` без строкового литерала (включая `load()`)
+  и отсутствие `<ENTRY.brev>` (exit 2). `brev build` оставлен как мягкая команда совместимости
+  (циклы режутся молча). Это **не** менеджер пакетов: манифеста, реестра, версий и разрешения
+  зависимостей нет; вычисляемые пути (`load(expr)`) остаются рантаймовыми и `pack` их отклоняет.
+  Ядро — `parse::pack` (+ 4 unit-теста) и CLI `cmd_pack`; 2 интеграционных теста
+  `crates/brev-cli/tests/pack.rs`: multi-module сборка (общий модуль инлайнится один раз),
+  удаление всех модулей и побайтовое сравнение stdout распакованной и собранной программ на
+  VM и `BREV_NO_VM=1`, плюс ошибки цикла/модуля/`load()`/без аргумента.
+- **`brev tokens --lex FILE` (W8).** Новая ветка существующей команды печатает поток лексем
+  Rust-лексера в JSON (`{"file":…,"tokens":[{kind,lexeme,line[,value]}]}`) — эталон для
+  дифференциального теста самодельного токенизатора; `parse::lex_json` + unit-тест.
+- **Self-hosting эксперимент в `examples/selfhost/` (W8).** Токенизатор BREV, написанный на
+  BREV: `tokenizer.brev` (чистый модуль без caps, 63 определения, `tokenize(src)` /
+  `tokenize_json(src)`) и CLI `tokenize.brev`. Покрыто: числа (int/float), строки с
+  экранированием `\n \t \r \0 \\ \"` и многострочные (строка закрывающей кавычки — как в
+  Rust-лексере), ключевые слова, операторы/пунктуация, комментарии (пропускаются, счёт строк),
+  записи `{x y}`, конвейер `|`, атрибуты `:fs`/`p:x`, макросы (`` ` ``/`,`), `...`, `\(`,
+  ошибки-токены. **24 кейса** в `examples/tests/selfhost_tokenizer_test.brev`; фикстура
+  `examples/selfhost/fixtures/syntax.brev`; раннер `tests/selfhost_diff.py` сравнивает с
+  `brev tokens --lex` на 24 файлах (все `examples/*.brev`, `examples/lib/*.brev`, оба
+  selfhost-файла и фикстура): **6133 токена, 0 расхождений**. Честные пределы —
+  `docs/SELFHOST.md`: только лексер (не парсер/чекер/VM), ASCII-имена, нет изменяемых
+  коллекций (наивный список токенов ловил `E-LIMIT` на ~2400 токенах → чанкинг по 32),
+  ошибки лексера — токен `error` против `Err` у Rust, нет пакетов/манифеста. Токенизатор
+  проходит `brev check` без диагностик; оба прогона (`brev run` / `BREV_NO_VM=1`) совпадают,
+  `tokenizer.brev` (2518 токенов) токенизируется ~0.26 с.
+- **Релиз:** версия 0.24.0 (`Cargo.toml` + `Cargo.lock`), README.md/README.ru.md обновлены
+  (команды `pack`/`tokens --lex`, W8, proof-строки, честные пределы: `pack` — не пакетный
+  менеджер, selfhost — только токенизатор, нет изменяемых коллекций), `docs/SELFHOST.md`
+  (новый), `docs/SYNTAX.md` (строгий `pack` и его границы), `docs/SCRIPTS.md` (раздел S13,
+  284 кейса), `docs/ARCHITECTURE.md` (роль `parse` в сборке/`lex_json`), `docs/SPEC.md`
+  (M4 + W8).
+- **Гейты:** `cargo fmt --all`; `cargo test` → `217 core + 11 семантика + 12 embed + 3 REPL +
+  3 limits + 2 pack = 248 passed; 0 failed`; `brev test examples/tests/*.brev` → `284 passed
+  (11 файлов)`; `python3 tests/vm_diff.py` → `21 файлов, 0 расхождений` ×3; `python3
+  tests/selfhost_diff.py` → `24 файлов, 6133 токенов, 0 расхождений`; `brev check
+  examples/*.brev` — диагностики только в `broken.brev` (`E-UNBOUND` + `E-EFFECT`, exit 3);
+  `brev fmt examples/*.brev --check` → exit 0; `brev pack examples/modules_demo.brev` →
+  `packed …: 11 line(s), no load(...) left`, stdout исходника и сборки совпадает;
+  `brev run engine.brev render` в obeya-studio → exit 0.
+
 ## 0.23.0 (W7) — бюджет памяти, eikon-скрипты, позиция по конкурентности
 
 - **Бюджет аллокаций `--max-alloc` (W7).** `--fuel` ограничивал шаги, но не кучу; теперь у

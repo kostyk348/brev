@@ -1,0 +1,18 @@
+# syntax.brev — lexical fixture for tests/selfhost_diff.py (not parsed, only lexed).
+# numbers, strings with escapes, keywords, operators, comments, records, pipes, attributes
+x = 42.
+pi = 3.14.
+s = "line\n tab\t quote\" slash\\ nul\0".
+multi = "first
+second".
+if x <= 100 and not false then "ok" else nil.
+record Point(x y).
+p = Point(1 2).
+q = {x y}.
+xs|filter(even?)|map(_ * 2).
+caps(:fs :net).
+p:x.
+macro twice(v) = `(+ ,v ,v).
+f(a ...).
+g = \(a) a + 1.
+'sym

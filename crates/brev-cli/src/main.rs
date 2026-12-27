@@ -29,7 +29,9 @@ fn usage() {
          \x20 brev dump <file> [--out img]   live image back to source\n\
          \x20 brev check <file.brev> [--json] [--fix] [--totality] [--contracts] static diagnostics + per-def profiles\n\
          \x20 brev test <file.brev>... [--json] [--fuel N]  in-language test suite\n\
-         \x20 brev tokens <file...> [--json] token budget of a source\n\
+         \x20 brev tokens <file...> [--json] [--lex]  token budget or lexeme stream (JSON)\n\
+         \x20 brev pack <ENTRY.brev> [-o OUT.brev]  strict bundle: inline load(...), errors on cycle/missing\n\
+         \x20 brev build <ENTRY.brev> [-o OUT.brev]  lenient bundle (cycles cut silently)\n\
          \x20 brev caps                     list capabilities\n\
          \n\
          SYNTAX (the only closing symbol is `.`)\n\
@@ -59,6 +61,7 @@ struct Opts {
     no_vm: bool,
     totality: bool,
     contracts: bool,
+    lex: bool,
     assert_mode: Option<u8>,
     out: Option<String>,
     positional: Vec<String>,
@@ -81,6 +84,7 @@ fn parse_opts(args: &[String]) -> Opts {
         no_vm: false,
         totality: false,
         contracts: false,
+        lex: false,
         assert_mode: None,
         out: None,
         positional: Vec::new(),
@@ -130,6 +134,7 @@ fn parse_opts(args: &[String]) -> Opts {
             "--no-vm" => o.no_vm = true,
             "--totality" => o.totality = true,
             "--contracts" => o.contracts = true,
+            "--lex" => o.lex = true,
             "--assert" => o.assert_mode = Some(3),
             other if other.starts_with("--assert=") => {
                 let v = &other["--assert=".len()..];
@@ -933,6 +938,26 @@ fn cmd_tokens(args: &[String]) -> i32 {
         eprintln!("tokens: missing <file...>");
         return 2;
     }
+    if o.lex {
+        // W8: поток лексем в JSON (один объект на файл) — эталон для
+        // `examples/selfhost/tokenizer.brev`, сверяется tests/selfhost_diff.py.
+        for p in &o.positional {
+            let src = match read_file(p) {
+                Ok(s) => s,
+                Err(e) => return fail(&e, o.json),
+            };
+            match brev_core::parse::lex_json(&src) {
+                Ok(tokens) => {
+                    println!("{{\"file\":{},\"tokens\":{}}}", json_str(p), tokens);
+                }
+                Err(e) => {
+                    eprintln!("E-READ: {}: {}", p, e.msg);
+                    return 1;
+                }
+            }
+        }
+        return 0;
+    }
     let mut rows = Vec::new();
     for p in &o.positional {
         let src = match read_file(p) {
@@ -1056,6 +1081,48 @@ fn cmd_build(args: &[String]) -> i32 {
     } else {
         let lines = bundled.lines().count();
         println!("built {output}: {lines} line(s), no load(...) left");
+    }
+    0
+}
+
+/// `brev pack <ENTRY.brev> -o <OUT.brev>` — программа с `load(...)` в один
+/// файл (W8). Строгий вариант `build`: цикл, нелитеральный `load` и
+/// отсутствующий модуль — ошибки с диагностикой, а не молчаливый разрез.
+fn cmd_pack(args: &[String]) -> i32 {
+    let o = parse_opts(args);
+    let path = match o.positional.first() {
+        Some(p) => p.clone(),
+        None => {
+            eprintln!("pack: missing <ENTRY.brev>");
+            return 2;
+        }
+    };
+    let entry = std::path::PathBuf::from(&path);
+    let mut loader = |name: &str| -> Result<String, String> {
+        std::fs::read_to_string(name).map_err(|e| format!("{}", e))
+    };
+    let packed = match brev_core::parse::pack(&entry, &mut loader) {
+        Ok(text) => text,
+        Err(error) => {
+            eprintln!("E-PACK: {error}");
+            return 1;
+        }
+    };
+    let output = match &o.out {
+        Some(target) => {
+            if let Err(error) = std::fs::write(target, &packed) {
+                eprintln!("E-IO: {target}: {error}");
+                return 1;
+            }
+            target.clone()
+        }
+        None => String::from("-"),
+    };
+    if output == "-" {
+        println!("{packed}");
+    } else {
+        let lines = packed.lines().count();
+        println!("packed {output}: {lines} line(s), no load(...) left");
     }
     0
 }
@@ -1232,6 +1299,7 @@ fn real_main() -> i32 {
         "install" => cmd_install(&argv[1..]),
         "lsp" => cmd_lsp(),
         "build" => cmd_build(&argv[1..]),
+        "pack" => cmd_pack(&argv[1..]),
         "serve" => cmd_serve(&argv[1..]),
         "-h" | "--help" | "help" => {
             usage();

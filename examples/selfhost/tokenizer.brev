@@ -1,0 +1,183 @@
+# tokenizer.brev — W8 self-hosting experiment: a BREV lexer written in BREV.
+#
+# Pure library (no caps), loaded with `load("examples/selfhost/tokenizer.brev")`.
+# The covered subset mirrors crates/brev-core/src/parse.rs::lex for the syntax
+# breaks listed in docs/SELFHOST.md: ASCII identifiers, numbers, strings with
+# escapes, keywords, operators/punctuation, comments (skipped, like the Rust
+# lexer), record braces `{x y}`, pipe `|`, keys/attributes `:fs` and `p:x`.
+# Output: list of dicts {kind lexeme line} plus {value} for strings.
+# `brev tokens --lex FILE` prints the same shape from the Rust lexer;
+# tests/selfhost_diff.py diffs the two.
+
+tk_keywords = list("if" "cond" "then" "else" "when" "and" "or" "not" "true" "false" "nil").
+
+tk_name_start?(c) = len(c) = 1 and contains?(c "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_").
+tk_digit?(c) = len(c) = 1 and contains?(c "0123456789").
+tk_name_char?(c) = tk_name_start?(c) or tk_digit?(c) or c = "?" or c = "!".
+tk_space?(c) = c = " " or c = "\t" or c = "\r".
+tk_is_op?(c) = len(c) = 1 and contains?(c "+-*/%=|").
+
+tk_kind_of_name(w) = "kw" when contains?(w tk_keywords).
+tk_kind_of_name(w) = "underscore" when w = "_".
+tk_kind_of_name(w) = "name".
+
+tk_esc_ok?(c) = c = "n" or c = "t" or c = "r" or c = "0" or c = "\\" or c = "\"".
+tk_esc(c) = "\n" when c = "n".
+tk_esc(c) = "\t" when c = "t".
+tk_esc(c) = "\r" when c = "r".
+tk_esc(c) = "\0" when c = "0".
+tk_esc(c) = "\\" when c = "\\".
+tk_esc(c) = "\"".
+
+tk_tok(kind lexeme line) = dict("kind" kind "lexeme" lexeme "line" line).
+tk_tok_val(kind lexeme line value) = dict("kind" kind "lexeme" lexeme "line" line "value" value).
+
+tk_empty = dict(
+  "tokens" list()
+  "chunk" list()
+  "line" 1
+  "mode" "normal"
+  "buf" ""
+  "raw" ""
+  "cur" ""
+  "curline" 1
+  "strline" 1
+  "esc" false
+  "skip" 0).
+
+tk_add(st t) = tk_add_chunk(set("chunk" push(get("chunk" st) t) st)).
+# Tokens are batched in chunks of 32: a flat persistent list would copy O(n²)
+# entries and hit E-LIMIT on a ~2 300-token source (docs/SELFHOST.md).
+tk_add_chunk(st) = set("tokens" push(get("tokens" st) get("chunk" st)) set("chunk" list() st)) when len(get("chunk" st)) >= 32.
+tk_add_chunk(st) = st.
+tk_clear_token(st) = set("buf" "" set("raw" "" set("cur" "" st))).
+tk_clear_string(st) = set("buf" "" set("raw" "" set("cur" "" set("esc" false st)))).
+tk_fail(st line msg) = tk_add(set("mode" "dead" st) tk_tok("error" msg line)).
+tk_reprocess(st i src c) = st when get("mode" st) = "dead".
+tk_reprocess(st i src c) = tk_normal_fresh(st i src c).
+
+tk_push_tok(st kind lexeme line) = tk_add(st tk_tok(kind lexeme line)).
+tk_emit(st kind lexeme) = tk_push_tok(st kind lexeme get("line" st)).
+tk_emit_skip(st kind lexeme n) = tk_add(set("skip" n st) tk_tok(kind lexeme get("line" st))).
+
+tk_at(src i) = slice(src i i + 1) when i < len(src).
+tk_at(src i) = "".
+
+# ——— pending multi-character token: name, int, float, :key ———
+tk_flush(st) = tk_flush_named(st get("cur" st)).
+tk_flush_named(st "name") = tk_flush_emit(tk_clear_token(st) tk_kind_of_name(get("buf" st)) get("buf" st) get("curline" st)).
+tk_flush_named(st "int") = tk_flush_emit(tk_clear_token(st) "int" get("buf" st) get("curline" st)).
+tk_flush_named(st "float") = tk_flush_emit(tk_clear_token(st) "float" get("buf" st) get("curline" st)).
+tk_flush_named(st "key") = tk_flush_key(tk_clear_token(st) get("buf" st) get("curline" st)).
+tk_flush_emit(st kind lexeme line) = tk_push_tok(st kind lexeme line).
+tk_flush_key(st buf line) = tk_fail(st line "expected a keyword name after `:`") when buf = ":".
+tk_flush_key(st buf line) = tk_push_tok(st "key" buf line).
+tk_flush_named(st other) = st.
+
+tk_normal_fresh(st i src c) = tk_normal_nl(st) when c = "\n".
+tk_normal_fresh(st i src c) = tk_normal_ws(st) when tk_space?(c).
+tk_normal_fresh(st i src c) = tk_normal_comment(st) when c = "#".
+tk_normal_fresh(st i src c) = tk_normal_ident(st c) when tk_name_start?(c).
+tk_normal_fresh(st i src c) = tk_normal_num(st c) when tk_digit?(c).
+tk_normal_fresh(st i src c) = tk_open_string(st) when c = "\"".
+tk_normal_fresh(st i src c) = tk_dot(st i src) when c = ".".
+tk_normal_fresh(st i src c) = tk_op_lt(st i src) when c = "<".
+tk_normal_fresh(st i src c) = tk_op_gt(st i src) when c = ">".
+tk_normal_fresh(st i src c) = tk_emit(st "op" c) when tk_is_op?(c).
+tk_normal_fresh(st i src c) = tk_start_key(st) when c = ":".
+tk_normal_fresh(st i src c) = tk_emit(st tk_punct_kind(c) c) when not (tk_punct_kind(c) = "").
+tk_normal_fresh(st i src c) = tk_fail(st get("line" st) "unexpected character `" + c + "`").
+
+tk_normal_nl(st) = set("line" get("line" st) + 1 st).
+tk_normal_ws(st) = st.
+tk_normal_comment(st) = set("mode" "comment" st).
+tk_normal_ident(st c) = set("cur" "name" set("buf" c set("curline" get("line" st) st))).
+tk_normal_num(st c) = set("cur" "int" set("buf" c set("curline" get("line" st) st))).
+tk_start_key(st) = set("cur" "key" set("buf" ":" set("curline" get("line" st) st))).
+
+tk_punct_kind(c) = "lparen" when c = "(".
+tk_punct_kind(c) = "rparen" when c = ")".
+tk_punct_kind(c) = "lbracket" when c = "[".
+tk_punct_kind(c) = "rbracket" when c = "]".
+tk_punct_kind(c) = "lbrace" when c = "{".
+tk_punct_kind(c) = "rbrace" when c = "}".
+tk_punct_kind(c) = "comma" when c = ",".
+tk_punct_kind(c) = "backslash" when c = "\\".
+tk_punct_kind(c) = "quote" when c = "'".
+tk_punct_kind(c) = "backtick" when c = "`".
+tk_punct_kind(c) = "".
+
+tk_dot(st i src) = tk_emit_skip(st "ellipsis" "..." 2) when tk_at(src i + 1) = "." and tk_at(src i + 2) = ".".
+tk_dot(st i src) = tk_emit(st "dot" ".").
+
+tk_op_lt(st i src) = tk_emit_skip(st "op" "<=" 1) when tk_at(src i + 1) = "=".
+tk_op_lt(st i src) = tk_emit(st "op" "<").
+tk_op_gt(st i src) = tk_emit_skip(st "op" ">=" 1) when tk_at(src i + 1) = "=".
+tk_op_gt(st i src) = tk_emit(st "op" ">").
+
+# ——— strings with escapes ———
+tk_open_string(st) = set("mode" "string" set("strline" get("line" st) set("esc" false set("buf" "" set("raw" "" st))))).
+tk_append_str(st raw_piece :any decoded :any) = set("buf" get("buf" st) + decoded set("raw" get("raw" st) + raw_piece st)).
+tk_close_string(st) = tk_add(set("mode" "normal" tk_clear_string(st)) tk_tok_val("str" "\"" + get("raw" st) + "\"" get("line" st) get("buf" st))).
+tk_string_step(st i src c) = tk_string_esc(st i src c) when get("esc" st).
+tk_string_step(st i src c) = tk_close_string(st) when c = "\"".
+tk_string_step(st i src c) = set("esc" true st) when c = "\\".
+tk_string_step(st i src c) = tk_string_nl(st) when c = "\n".
+tk_string_step(st i src c) = tk_append_str(st c c).
+tk_string_nl(st) = set("line" get("line" st) + 1 tk_append_str(st "\n" "\n")).
+tk_string_esc(st i src c) = tk_string_esc_ok(st c) when tk_esc_ok?(c).
+tk_string_esc(st i src c) = tk_string_esc_bad(st c).
+tk_string_esc_ok(st c) = set("esc" false tk_append_str(st "\\" + c tk_esc(c))).
+tk_string_esc_bad(st c) = tk_fail(tk_clear_string(set("mode" "normal" st)) get("strline" st) "unknown escape `\\" + c + "`").
+
+tk_comment_step(st i src c) = set("line" get("line" st) + 1 set("mode" "normal" st)) when c = "\n".
+tk_comment_step(st i src c) = st.
+
+# ——— normal mode: pending runs and fresh tokens ———
+tk_normal_step(st i src c) = tk_normal_pending(st i src c) when not (get("cur" st) = "").
+tk_normal_step(st i src c) = tk_normal_fresh(st i src c).
+
+tk_normal_pending(st i src c) = tk_pending_name(st i src c) when get("cur" st) = "name".
+tk_normal_pending(st i src c) = tk_pending_int(st i src c) when get("cur" st) = "int".
+tk_normal_pending(st i src c) = tk_pending_float(st i src c) when get("cur" st) = "float".
+tk_normal_pending(st i src c) = tk_pending_key(st i src c) when get("cur" st) = "key".
+tk_normal_pending(st i src c) = st.
+
+tk_pending_name(st i src c) = set("buf" get("buf" st) + c st) when tk_name_char?(c).
+tk_pending_name(st i src c) = tk_reprocess(tk_flush(st) i src c).
+
+tk_pending_int(st i src c) = set("buf" get("buf" st) + c st) when tk_digit?(c).
+tk_pending_int(st i src c) = set("cur" "float" set("buf" get("buf" st) + "." st)) when c = "." and tk_digit?(tk_at(src i + 1)).
+tk_pending_int(st i src c) = tk_reprocess(tk_flush(st) i src c).
+
+tk_pending_float(st i src c) = set("buf" get("buf" st) + c st) when tk_digit?(c).
+tk_pending_float(st i src c) = tk_reprocess(tk_flush(st) i src c).
+
+tk_pending_key(st i src c) = tk_pending_key_first(st i src c) when get("buf" st) = ":".
+tk_pending_key(st i src c) = tk_pending_key_rest(st i src c).
+tk_pending_key_first(st i src c) = set("buf" ":" + c st) when tk_name_char?(c).
+tk_pending_key_first(st i src c) = tk_fail(tk_clear_token(st) get("curline" st) "expected a keyword name after `:`").
+tk_pending_key_rest(st i src c) = set("buf" get("buf" st) + c st) when tk_name_char?(c).
+tk_pending_key_rest(st i src c) = tk_reprocess(tk_flush(st) i src c).
+
+tk_skip_step(st) = set("skip" get("skip" st) - 1 st).
+
+# ——— driver: one reduce pass over character indices (no deep recursion) ———
+tk_step(st i src) = tk_skip_step(st) when get("skip" st) > 0.
+tk_step(st i src) = st when get("mode" st) = "dead".
+tk_step(st i src) = tk_comment_step(st i src tk_at(src i)) when get("mode" st) = "comment".
+tk_step(st i src) = tk_string_step(st i src tk_at(src i)) when get("mode" st) = "string".
+tk_step(st i src) = tk_normal_step(st i src tk_at(src i)).
+
+tk_finish(st) = tk_finish_pack(tk_finish_mode(st)).
+tk_finish_mode(st) = st when get("mode" st) = "dead".
+tk_finish_mode(st) = tk_finish_string(st) when get("mode" st) = "string".
+tk_finish_mode(st) = tk_flush(st) when not (get("cur" st) = "").
+tk_finish_mode(st) = st.
+tk_finish_string(st) = tk_add(set("mode" "normal" st) tk_tok("error" "unterminated string" get("strline" st))).
+tk_finish_pack(st) = tk_finish_all(set("tokens" push(get("tokens" st) get("chunk" st)) st)) when len(get("chunk" st)) > 0.
+tk_finish_pack(st) = tk_finish_all(st).
+tk_finish_all(st) = get("tokens" st)|reduce(\(acc c) concat(acc c) list()).
+
+tokenize(src) = tk_finish(reduce(\(st i) tk_step(st i src) tk_empty range(0 len(src)))).
+tokenize_json(src) = json_print(tokenize(src)).

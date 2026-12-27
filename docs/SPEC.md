@@ -113,12 +113,13 @@ hot reload и не может быть подвешен агентом. Даль
 | M2c ✅ | `ls`, `glob` (`*`, `?`, `**`, абсолютные пути, `..`), `exists?`, `is_dir?`, `is_file?`, `mkdir`, `size`, `basename`, `dirname`, `path_join`, `ext` — всё под `:fs`; канон разделителя — `/`, `\` принимается | 74 теста; `examples/fs_audit.brev` обходит дерево; CI зелёный на linux и windows |
 | M2b | типы (`--strict`, HM), records, арены/эпохи, байткод-VM | ошибка типа на ≤500 строк корпуса; ×2 скорость против tree-walk |
 | M2b (частично ✅) | `check --types`: унификация + инстанциация сигнатур (let-полиморфизм); записи `record` + `p:x`; байткод-VM | 111 тестов; 0 ложных на 15 реальных файлах; дифтест VM 15 примеров = 0 расхождений; 1.24–1.51× |
-| M4 (частично ✅) | `brev build` (один файл); embedding ABI `libbrev.so` с C-функциями `brev_eval`/`brev_free`/`brev_version` | 3 теста сборки + 4 теста ABI; C-пример собирается и запускается в CI |
+| M4 (частично ✅) | `brev build` (мягкая сборка) и `brev pack` (строгая сборка одного файла, W8); embedding ABI `libbrev.so` с C-функциями `brev_eval`/`brev_free`/`brev_version` | 3 теста сборки + 4 теста ABI + 2 CLI-теста `pack`; C-пример собирается и запускается в CI |
 | M5 ✅ | `brev lsp`: диагностика, автодополнение, переходы (вкл. `load(…)`), форматирование, hover; `brev serve`: HTTP live-образ с запретом эффектов | 19 тестов + скриптовые сессии; curl-проверка сервера |
 | M3 ✅ | regex ✅, `format` ✅, `load`-модули ✅, `cond` ✅, 13 повседневных примитивов ✅, install/shebang ✅, шаблонные макросы ✅ (квазицитата + `,подстановка`) | 80 тестов; макросы **не гигиенические** — подстановка форм, разрешение имён в области вызова |
 | M4 | AOT (cranelift) для «замороженных» модулей, FFI к Rust, рантайм приложений (`main`, сервисы) | холодный модуль исполняется нативно; `main` вызывается рантаймом |
 | M5 | сетевой live-образ, LSP | правка функции не рвёт соединения; LSP отдаёт диагностику `check` |
 | W1–W7 ✅ (0.23.0) | тест-фреймворк, паттерны, строгие типы, верификация, vtable эффектов + сеть + скрипты, REPL/export/undef/LSP, бюджет кучи `--max-alloc` (`E-LIMIT`), 5 eikon-скриптов; см. `docs/SYNTAX.md`, `docs/SCRIPTS.md` и `CHANGELOG.md` | 241 тест; `brev test examples/tests/*.brev` → 260 passed (10 файлов); дифтест 21/21 ×3; `check examples/*.brev` чист (кроме `broken.brev`) |
+| W8 ✅ (0.24.0) | `brev pack` (строгий бандлер с диагностиками), `brev tokens --lex`, self-hosting токенизатор на BREV (`examples/selfhost/`, `docs/SELFHOST.md`) — без манифеста пакетов | 248 тестов; `brev test examples/tests/*.brev` → 284 passed (11 файлов); `tests/selfhost_diff.py` → 24 файла/6133 токена/0 расхождений; `check examples/*.brev` чист (кроме `broken.brev`) |
 
 ## 8. Данные прогона
 

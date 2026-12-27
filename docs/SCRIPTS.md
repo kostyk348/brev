@@ -11,13 +11,16 @@
 Тесты: `examples/tests/scripts_test.brev` — **80 сценарных кейсов** (7 клеевых
 скриптов) и `examples/tests/eikon_scripts_test.brev` — **79 кейсов** (5 eikon-скриптов);
 фикстуры — `examples/scripts/fixtures/` и `examples/scripts/fixtures/eikon/`.
+Отдельно W8 добавляет **24 кейса** self-hosted токенизатора
+(`examples/tests/selfhost_tokenizer_test.brev`, `examples/selfhost/`, `docs/SELFHOST.md`).
 
 ```
 brev test examples/tests/scripts_test.brev            # 80 passed
 brev test examples/tests/eikon_scripts_test.brev      # 79 passed
+brev test examples/tests/selfhost_tokenizer_test.brev # 24 passed
 brev test examples/tests/scripts_test.brev --json     # машиночитаемый отчёт
 brev test examples/tests/scripts_test.brev --filter fs_sweep
-cargo build --release && ./target/release/brev test examples/tests/*.brev  # 260 passed
+cargo build --release && ./target/release/brev test examples/tests/*.brev  # 284 passed
 ```
 
 ## Сводка
@@ -275,6 +278,32 @@ default via 10.0.0.1 dev eth1
   `route <dest> via <gw> dev <iface>`.
 - IPv4 проверяется по октетам 0..255 (split/числа), CIDR — префикс 0..32; битый адрес/шлюз/
   строка маршрута и неизвестный режим → `errors` (`ok=false`), дубликаты имён → `duplicates`.
+
+### S13. Сборка одного файла и self-hosting (W8)
+
+```
+# строгий бандлер: все литеральные load(...) встраиваются, load( не остаётся
+brev pack examples/modules_demo.brev -o /tmp/demo.brev
+# packed /tmp/demo.brev: 11 line(s), no load(...) left
+brev run /tmp/demo.brev          # тот же stdout, что у исходника
+BREV_NO_VM=1 brev run /tmp/demo.brev   # и на дереве без байткода — то же самое
+
+# ошибки pack: цикл/нет модуля/нелитеральный load → E-PACK, exit 1; нет входа → exit 2
+brev pack missing.brev        # pack: missing <ENTRY.brev>
+
+# self-hosting токенизатор на BREV: JSON-поток токенов файла
+brev run examples/selfhost/tokenize.brev -- examples/selfhost/fixtures/syntax.brev
+brev tokens --lex examples/selfhost/fixtures/syntax.brev  # эталон на Rust-лексере
+python3 tests/selfhost_diff.py                            # 24 файла, 6133 токена, 0 расхождений
+```
+- `brev pack` — **не** менеджер пакетов: манифеста/реестра/версий нет; поддерживаются только
+  литеральные верхнеуровневые `load("…")`; вычисляемые пути — ошибка (остаются рантайму).
+  `brev build` — прежняя мягкая версия (циклы режутся молча).
+- Токенизатор (`examples/selfhost/tokenizer.brev`) — чистые функции без caps; покрытое
+  подмножество и честные пределы (ASCII-имена, отсутствие изменяемых коллекций → чанкинг
+  токенов, только лексер) — в `docs/SELFHOST.md`.
+- Тесты: `examples/tests/selfhost_tokenizer_test.brev` — 24 кейса; CLI-тесты `pack` —
+  `crates/brev-cli/tests/pack.rs` (2 теста, включая удаление всех модулей перед запуском).
 
 ## Фикстуры
 

@@ -330,6 +330,79 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Error> {
     Ok(out)
 }
 
+/// W8: поток лексем в JSON — канонический вид для самодельного токенизатора
+/// на BREV (`examples/selfhost/tokenizer.brev`) и `tests/selfhost_diff.py`.
+/// Пустые комментарии и `Eof` пропускаются, как их пропускает парсер.
+pub fn lex_json(src: &str) -> Result<String, Error> {
+    let toks = lex(src)?;
+    let mut items: Vec<Val> = Vec::new();
+    for token in &toks {
+        let (kind, lexeme, value): (&str, String, Option<String>) = match &token.tok {
+            Tok::Name(n) => ("name", n.to_string(), None),
+            Tok::Int(i) => ("int", i.to_string(), None),
+            Tok::Flt(f) => ("float", f.to_string(), None),
+            Tok::Str(s) => (
+                "str",
+                format!("\"{}\"", escape_lexeme(s)),
+                Some(s.to_string()),
+            ),
+            Tok::Key(k) => ("key", format!(":{}", k), None),
+            Tok::LParen => ("lparen", "(".into(), None),
+            Tok::RParen => ("rparen", ")".into(), None),
+            Tok::LBracket => ("lbracket", "[".into(), None),
+            Tok::RBracket => ("rbracket", "]".into(), None),
+            Tok::LBrace => ("lbrace", "{".into(), None),
+            Tok::RBrace => ("rbrace", "}".into(), None),
+            Tok::Dot => ("dot", ".".into(), None),
+            Tok::Ellipsis => ("ellipsis", "...".into(), None),
+            Tok::Backslash => ("backslash", "\\".into(), None),
+            Tok::Op(op) => ("op", (*op).into(), None),
+            Tok::Quote => ("quote", "'".into(), None),
+            Tok::Backtick => ("backtick", "`".into(), None),
+            Tok::Comma => ("comma", ",".into(), None),
+            Tok::Underscore => ("underscore", "_".into(), None),
+            Tok::KwIf => ("kw", "if".into(), None),
+            Tok::KwCond => ("kw", "cond".into(), None),
+            Tok::KwThen => ("kw", "then".into(), None),
+            Tok::KwElse => ("kw", "else".into(), None),
+            Tok::KwWhen => ("kw", "when".into(), None),
+            Tok::KwAnd => ("kw", "and".into(), None),
+            Tok::KwOr => ("kw", "or".into(), None),
+            Tok::KwNot => ("kw", "not".into(), None),
+            Tok::KwTrue => ("kw", "true".into(), None),
+            Tok::KwFalse => ("kw", "false".into(), None),
+            Tok::KwNil => ("kw", "nil".into(), None),
+            Tok::Eof => continue,
+        };
+        let mut pairs = vec![
+            (Val::string("kind"), Val::string(kind)),
+            (Val::string("lexeme"), Val::string(lexeme)),
+            (Val::string("line"), Val::Int(token.line as i64)),
+        ];
+        if let Some(value) = value {
+            pairs.push((Val::string("value"), Val::string(value)));
+        }
+        items.push(Val::map(pairs));
+    }
+    Ok(crate::json::print(&Val::list(items)))
+}
+
+fn escape_lexeme(s: &str) -> String {
+    let mut out = String::new();
+    for ch in s.chars() {
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            '\0' => out.push_str("\\0"),
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------- AST
 
 /// A clause-head pattern (docs/RESEARCH-patterns.md §1).
@@ -595,6 +668,90 @@ pub fn bundle(
     let mut seen: Vec<String> = Vec::new();
     inline(entry, loader, &mut seen, &mut collected)?;
     Ok(crate::fmt::format_program(&Program { items: collected }))
+}
+
+/// W8 `brev pack`: строгая сборка в один файл.
+///
+/// Отличия от [`bundle`] (оставленного для совместимости `brev build`):
+/// * цикл `load` — ошибка с цепочкой путей (`a -> b -> a`), а не молчаливый разрез;
+/// * `load(...)` без строкового литерала на верхнем уровне — ошибка, а не
+///   оставшаяся в выводе внешняя зависимость;
+/// * отсутствующий модуль — ошибка с именем файла.
+///
+/// Повторная загрузка одного модуля (по каноническому пути) встраивается один
+/// раз; порядок — детерминированный обход в глубину в порядке появления
+/// `load`, поэтому встраиваемый код стоит ровно на месте `load` и исполняется
+/// так же, как при обычной загрузке.
+pub fn pack(
+    entry: &std::path::Path,
+    loader: &mut dyn FnMut(&str) -> Result<String, String>,
+) -> Result<String, String> {
+    let mut collected: Vec<Item> = Vec::new();
+    let mut done: Vec<String> = Vec::new();
+    let mut stack: Vec<(String, String)> = Vec::new();
+    pack_inline(entry, true, loader, &mut stack, &mut done, &mut collected)?;
+    Ok(crate::fmt::format_program(&Program { items: collected }))
+}
+
+fn pack_inline(
+    path: &std::path::Path,
+    is_entry: bool,
+    loader: &mut dyn FnMut(&str) -> Result<String, String>,
+    stack: &mut Vec<(String, String)>,
+    done: &mut Vec<String>,
+    out: &mut Vec<Item>,
+) -> Result<(), String> {
+    let key = std::fs::canonicalize(path)
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| path.to_string_lossy().to_string());
+    let display = path.to_string_lossy().to_string();
+    if let Some(at) = stack.iter().position(|(k, _)| k == &key) {
+        let mut chain: Vec<String> = stack[at..].iter().map(|(_, d)| d.clone()).collect();
+        chain.push(display);
+        return Err(format!(
+            "cycle in load(): {} (module `{}` is already being loaded)",
+            chain.join(" -> "),
+            path.display()
+        ));
+    }
+    if done.iter().any(|s| s == &key) {
+        return Ok(());
+    }
+    let source = loader(&path.to_string_lossy()).map_err(|error| {
+        if is_entry {
+            format!("cannot read entry `{}`: {}", path.display(), error)
+        } else {
+            format!("cannot load module `{}`: {}", path.display(), error)
+        }
+    })?;
+    let program =
+        crate::parse::parse(&source).map_err(|e| format!("{}: {}", path.display(), e.msg))?;
+    let base = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    stack.push((key.clone(), display));
+    for item in program.items {
+        let is_load = matches!(&item, Item::Expr(Val::List(items))
+            if matches!(items.first(), Some(Val::Sym(head)) if &**head == "load"));
+        if is_load {
+            let Some(target) = load_target(&item) else {
+                return Err(format!(
+                    "{}: load(...) needs exactly one string literal path, e.g. load(\"mod.brev\")",
+                    path.display()
+                ));
+            };
+            let direct = std::path::PathBuf::from(&target);
+            let candidate = if direct.is_absolute() || direct.exists() {
+                direct
+            } else {
+                base.join(&target)
+            };
+            pack_inline(&candidate, false, loader, stack, done, out)?;
+        } else {
+            out.push(item);
+        }
+    }
+    stack.pop();
+    done.push(key);
+    Ok(())
 }
 
 fn inline(
@@ -2401,6 +2558,96 @@ mod tests {
         let mut loader = |name: &str| std::fs::read_to_string(name).map_err(|e| e.to_string());
         let error = bundle(&entry, &mut loader).expect_err("должна быть ошибка");
         assert!(error.contains("nope.brev"), "сообщение: {error}");
+    }
+
+    // ——— brev pack: строгий бандлер W8 ———
+
+    #[test]
+    fn pack_inlines_dedupes_and_keeps_dependency_order() {
+        let dir = temp_dir("pack-order");
+        std::fs::write(
+            dir.join("shared.brev"),
+            "shared_fn(x) = x + 1.\nshared_const = 10.\n",
+        )
+        .expect("shared");
+        std::fs::write(
+            dir.join("a.brev"),
+            "load(\"shared.brev\").\na_fn(x) = shared_fn(x).\n",
+        )
+        .expect("a");
+        std::fs::write(
+            dir.join("b.brev"),
+            "load(\"shared.brev\").\nb_fn(x) = shared_fn(x) * 2.\n",
+        )
+        .expect("b");
+        std::fs::write(
+            dir.join("main.brev"),
+            "load(\"a.brev\").\nload(\"b.brev\").\nprintln(shared_const).\n",
+        )
+        .expect("main");
+        let entry = dir.join("main.brev");
+        let mut loader = |name: &str| std::fs::read_to_string(name).map_err(|e| e.to_string());
+        let packed = pack(&entry, &mut loader).expect("pack");
+        assert_eq!(packed.matches("shared_fn(x) =").count(), 1, "{packed}");
+        let shared_at = packed.find("shared_const = 10").expect("shared");
+        let a_at = packed.find("a_fn(x)").expect("a");
+        let b_at = packed.find("b_fn(x)").expect("b");
+        assert!(shared_at < a_at && a_at < b_at, "{packed}");
+        assert!(packed.contains("println(shared_const)"), "{packed}");
+        assert!(!packed.contains("load("), "load left: {packed}");
+    }
+
+    #[test]
+    fn pack_reports_a_cycle_with_its_chain() {
+        let dir = temp_dir("pack-cycle");
+        std::fs::write(dir.join("a.brev"), "load(\"b.brev\").\na_fn(x) = x.\n").expect("a");
+        std::fs::write(dir.join("b.brev"), "load(\"a.brev\").\nb_fn(x) = x.\n").expect("b");
+        let entry = dir.join("a.brev");
+        let mut loader = |name: &str| std::fs::read_to_string(name).map_err(|e| e.to_string());
+        let error = pack(&entry, &mut loader).expect_err("cycle must fail");
+        assert!(error.contains("cycle in load()"), "error: {error}");
+        assert!(error.contains("a.brev ->"), "error: {error}");
+        assert!(error.contains("b.brev ->"), "error: {error}");
+        assert!(error.contains("a.brev"), "error: {error}");
+    }
+
+    #[test]
+    fn pack_reports_missing_module_by_name() {
+        let dir = temp_dir("pack-missing");
+        std::fs::write(dir.join("main.brev"), "load(\"nope.brev\").\n").expect("main");
+        let entry = dir.join("main.brev");
+        let mut loader = |name: &str| std::fs::read_to_string(name).map_err(|e| e.to_string());
+        let error = pack(&entry, &mut loader).expect_err("missing must fail");
+        assert!(error.contains("cannot load module"), "error: {error}");
+        assert!(error.contains("nope.brev"), "error: {error}");
+    }
+
+    #[test]
+    fn pack_rejects_load_without_a_literal_path() {
+        let dir = temp_dir("pack-noliteral");
+        std::fs::write(dir.join("main.brev"), "p = \"x.brev\".\nload(p).\n").expect("main");
+        let entry = dir.join("main.brev");
+        let mut loader = |name: &str| std::fs::read_to_string(name).map_err(|e| e.to_string());
+        let error = pack(&entry, &mut loader).expect_err("non-literal must fail");
+        assert!(error.contains("string literal path"), "error: {error}");
+
+        std::fs::write(dir.join("empty.brev"), "load().\n").expect("empty");
+        let entry = dir.join("empty.brev");
+        let error = pack(&entry, &mut loader).expect_err("empty load must fail");
+        assert!(
+            error.contains("`load` expects 1 argument"),
+            "error: {error}"
+        );
+    }
+
+    #[test]
+    fn lex_json_lists_token_kinds_and_string_values() {
+        let json = lex_json("x = \"a\\n\" # c\n").expect("lex");
+        assert!(json.contains("\"kind\":\"name\""), "{json}");
+        assert!(json.contains("\"kind\":\"op\""), "{json}");
+        assert!(json.contains("\"kind\":\"str\""), "{json}");
+        assert!(json.contains("\"value\":\"a\\n\""), "{json}");
+        assert!(json.contains("\"line\":1"), "{json}");
     }
 
     // ——— макросы: шаблон и `,подстановка` ———

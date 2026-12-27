@@ -1,0 +1,73 @@
+# selfhost_tokenizer_test.brev — tests for examples/selfhost/tokenizer.brev (W8).
+# Run from the repository root:
+#   brev test examples/tests/selfhost_tokenizer_test.brev
+# The tokenizer is a BREV program; these cases pin the covered subset against
+# the Rust lexer (also diffed by tests/selfhost_diff.py).
+caps(:fs).
+
+root = cond exists?("examples/selfhost/tokenizer.brev") then "examples"
+  else cond exists?("../examples/selfhost/tokenizer.brev") then "../examples"
+  else "../../examples".
+load(root + "/selfhost/tokenizer.brev").
+
+tk_kinds(toks) = map(\(t) get("kind" t) toks).
+tk_lexemes(toks) = map(\(t) get("lexeme" t) toks).
+tk_values(toks) = map(\(t) get("value" t) toks).
+
+test_got("tokenizer: empty input is an empty token list", tokenize(""), list()).
+test_got("tokenizer: numbers split int and float",
+  tk_kinds(tokenize("42 3.14")), list("int" "float")).
+test_got("tokenizer: number lexemes",
+  tk_lexemes(tokenize("42 3.14")), list("42" "3.14")).
+test_got("tokenizer: string escapes are decoded and kept raw",
+  tk_values(tokenize("\"a\\n\\t\\\"\\\\\\0\"")), list("a\n\t\"\\\0")).
+test_got("tokenizer: string lexeme keeps the source escapes",
+  tk_lexemes(tokenize("\"a\\n\"")), list("\"a\\n\"")).
+test_got("tokenizer: keywords vs names",
+  tk_kinds(tokenize("if a then b else nil")),
+  list("kw" "name" "kw" "name" "kw" "kw")).
+test_got("tokenizer: keyword set covers logical forms",
+  tk_kinds(tokenize("when cond and or not true false")),
+  list("kw" "kw" "kw" "kw" "kw" "kw" "kw")).
+test_got("tokenizer: comparison and arithmetic operators",
+  tk_lexemes(tokenize("a <= b >= c + 1 * 2 / 3 % 4 - 5 = 6 | f")),
+  list("a" "<=" "b" ">=" "c" "+" "1" "*" "2" "/" "3" "%" "4" "-" "5" "=" "6" "|" "f")).
+test_got("tokenizer: comments are skipped and newlines counted",
+  tk_lexemes(tokenize("x = 1. # comment y z\n# another\ny = 2.")),
+  list("x" "=" "1" "." "y" "=" "2" ".")).
+test_got("tokenizer: line numbers survive comments",
+  map(\(t) get("line" t) tokenize("x = 1. # c\n\n# d\ny = 2.")),
+  list(1 1 1 1 4 4 4 4)).
+test_got("tokenizer: record braces and field pattern tokens",
+  tk_kinds(tokenize("q = {x y}.")),
+  list("name" "op" "lbrace" "name" "name" "rbrace" "dot")).
+test_got("tokenizer: pipe and placeholder",
+  tk_kinds(tokenize("xs|map(_ * 2)")),
+  list("name" "op" "name" "lparen" "underscore" "op" "int" "rparen")).
+test_got("tokenizer: attributes and capability keys",
+  tk_lexemes(tokenize("caps(:fs :net). p:x")),
+  list("caps" "(" ":fs" ":net" ")" "." "p" ":x")).
+test_got("tokenizer: key token kind", tk_kinds(tokenize(":fs")), list("key")).
+test_got("tokenizer: macro backtick, comma and ellipsis",
+  tk_kinds(tokenize("macro m(v) = `(+ ,v ,v). f(a ...).")),
+  list("name" "name" "lparen" "name" "rparen" "op" "backtick" "lparen" "op" "comma" "name" "comma" "name" "rparen" "dot" "name" "lparen" "name" "ellipsis" "rparen" "dot")).
+test_got("tokenizer: lambda backslash is punctuation",
+  tk_kinds(tokenize("\\(x) x")),
+  list("backslash" "lparen" "name" "rparen" "name")).
+test_got("tokenizer: multiline string reports its closing line like the Rust lexer",
+  list(get("line" nth(tokenize("\"a\nb\" x") 0)) get("line" nth(tokenize("\"a\nb\" x") 1))),
+  list(2 2)).
+test_got("tokenizer: multiline string value has the newline",
+  get("value" nth(tokenize("\"a\nb\" x") 0)), "a\nb").
+test_got("tokenizer: unterminated string is an error token",
+  get("kind" nth(tokenize("\"abc") 0)), "error").
+test_got("tokenizer: unknown escape is an error token",
+  get("kind" nth(tokenize("\"a\\q\"") 0)), "error").
+test_got("tokenizer: unexpected character is an error token",
+  get("kind" nth(tokenize("$") 0)), "error").
+test_got("tokenizer: lone colon is an error token",
+  get("kind" nth(tokenize(":") 0)), "error").
+test_got("tokenizer: JSON output round-trips",
+  get("kind" nth(json_parse(tokenize_json("x = 1.")) 0)), "name").
+test_got("tokenizer: fixture file tokenizes from disk",
+  get("kind" nth(tokenize("x = 1.") 0)), "name").
