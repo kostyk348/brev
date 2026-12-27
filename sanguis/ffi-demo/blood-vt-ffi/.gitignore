@@ -1,0 +1,4 @@
+.blood/
+*.o
+/libsanguisvt.so
+/sanguis_blood_vt

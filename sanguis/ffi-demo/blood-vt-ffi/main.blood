@@ -1,0 +1,334 @@
+/// blood_vt_ffi — C-ABI `cdylib` exposing `pkg/vt` to foreign callers (the
+/// sanguis FFI bridge demo: Blood VT emulator called from Rust).
+///
+/// Build:
+///   blood build blood_vt_ffi.sanguis_abi_version --emit cdylib \
+///       --emit-header sanguis_vt.h -o libsanguisvt.so
+///
+/// Exported C API (see generated `sanguis_vt.h`):
+///   uint32_t sanguis_abi_version(void);
+///   Buf      sanguis_eval(const uint8_t *case_json_ptr, size_t case_json_len, uint8_t bytewise);
+///   void     sanguis_free(uint8_t *ptr, uint64_t len);
+///
+/// `sanguis_eval` decodes one corpus case object `{name, cols, rows, input, steps}`
+/// (the same shape as `corpus/cases.json` elements), runs it through
+/// `vt.Terminal`, and returns the JSON line object in a `malloc`-owned buffer;
+/// the caller must release it with `sanguis_free`. On malformed JSON / non-UTF-8
+/// input it returns `{NULL, 0}` without trapping.
+namespace blood_vt_ffi
+
+@derive(std.Json)
+pub struct Step {
+    pub cols: u64 = 0
+    pub rows: u64 = 0
+    pub input: str = ""
+}
+
+@derive(std.Json)
+pub struct Case {
+    pub name: str
+    pub cols: u64
+    pub rows: u64
+    pub input: str
+    pub steps: Vec<Step> = []
+}
+
+@derive(std.Json)
+pub struct StyleSeg {
+    pub start: u64
+    pub len: u64
+    pub bold: bool
+    pub dim: bool
+    pub italic: bool
+    pub underline: u64
+    pub strike: bool
+    pub reverse: bool
+    pub fg: str
+    pub bg: str
+}
+
+@derive(std.Json)
+pub struct ScrollbackOut {
+    pub len: u64
+    pub tail: Vec<str>
+}
+
+@derive(std.Json)
+pub struct CaseOut {
+    pub name: str
+    pub text: str
+    pub cursor: Vec<u64>
+    pub alt: bool
+    pub styles: Vec<Vec<StyleSeg>>
+    pub responses: str
+    pub scrollback: ScrollbackOut
+    pub title: str
+    pub cwd: str
+    pub size: Vec<u64>
+}
+
+/// C ABI return shape: owned buffer (libc malloc) + byte length.
+@repr(C)
+pub struct Buf {
+    pub ptr: std.ffi.MutPtr<u8>
+    pub len: u64
+}
+
+/// Minimal libc bindings for buffers that outlive the call.
+extern service CHeap {
+    fn malloc(n: u64) -> std.ffi.MutPtr<u8> = "malloc"
+    fn free(p: std.ffi.MutPtr<u8>) = "free"
+}
+
+/// Screen rows joined with `\n`, each right-trimmed (mirrors tadd-vt's `Screen::text`).
+pub fn render_rows(t: vt.Terminal, rows: u64) -> str {
+    let out = ""
+    for r in 0..rows {
+        if r > 0 {
+            out.push("\n")
+        }
+        out.push(std.text.trim_end(t.row_text(r)))
+    }
+    out
+}
+
+pub fn hex2(v: u8) -> str {
+    let b = std.bytes.Bytes.with_capacity(2u64)
+    b.push_byte(std.enc.hex_digit_lower(v.to_u64() >> 4u64))
+    b.push_byte(std.enc.hex_digit_lower(v.to_u64() & 15u64))
+    b.to_str() ?? ""
+}
+
+pub fn hex_bytes(data: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(data.len() * 2u64)
+    let i = 0u64
+    while i < data.len() {
+        let v = data[i]
+        b.push_byte(std.enc.hex_digit_lower(v.to_u64() >> 4u64))
+        b.push_byte(std.enc.hex_digit_lower(v.to_u64() & 15u64))
+        i += 1u64
+    }
+    b.to_str() ?? ""
+}
+
+/// Normalize a pkg/vt color to 'default' | 'i:N' | 'rgb:RRGGBB'.
+pub fn color_norm(c: vt.Color) -> str {
+    match c {
+        .Default => "default",
+        .Indexed(i) => "i:${i}",
+        .Rgb { r, g, b } => "rgb:${hex2(r)}${hex2(g)}${hex2(b)}",
+    }
+}
+
+pub fn style_seg_at(t: vt.Terminal, r: u64, c: u64) -> StyleSeg {
+    let st = t.style_at(r, c)
+    StyleSeg {
+        start: c,
+        len: 1u64,
+        bold: st.has_attr(vt.ATTR_BOLD),
+        dim: st.has_attr(vt.ATTR_DIM),
+        italic: st.has_attr(vt.ATTR_ITALIC),
+        underline: st.underline().to_u64(),
+        strike: st.has_attr(vt.ATTR_STRIKE),
+        reverse: st.has_attr(vt.ATTR_REVERSE),
+        fg: color_norm(st.fg()),
+        bg: color_norm(st.bg()),
+    }
+}
+
+pub fn seg_default(s: StyleSeg) -> bool {
+    !s.bold && !s.dim && !s.italic && s.underline == 0u64 && !s.strike && !s.reverse && s.fg == "default" && s.bg == "default"
+}
+
+pub fn same_style(a: StyleSeg, b: StyleSeg) -> bool {
+    a.bold == b.bold && a.dim == b.dim && a.italic == b.italic && a.underline == b.underline && a.strike == b.strike && a.reverse == b.reverse && a.fg == b.fg && a.bg == b.bg
+}
+
+pub fn row_used(t: vt.Terminal, r: u64) -> u64 {
+    let cols = t.cols()
+    let used = 0u64
+    let c = 0u64
+    while c < cols {
+        let cell = t.cell(r, c)
+        let w = cell.width()
+        let tag = cell.tag()
+        let styled = !seg_default(style_seg_at(t, r, c))
+        let is_placeholder = (w is .WideTail) || (w is .WideHead)
+        let is_plain = cell.is_empty() || (tag is .Codepoint && cell.codepoint() == 32u32 && w is .Narrow)
+        if (!is_placeholder && !is_plain) || styled {
+            if (w is .Wide) && (c + 1u64 < cols) {
+                used = c + 2u64
+            } else {
+                used = c + 1u64
+            }
+        }
+        c += 1u64
+    }
+    used
+}
+
+pub fn row_segments(t: vt.Terminal, r: u64) -> Vec<StyleSeg> {
+    let used = row_used(t, r)
+    let out = Vec.new<StyleSeg>()
+    if used == 0u64 {
+        return out
+    }
+    let cur = style_seg_at(t, r, 0u64)
+    cur.start = 0u64
+    cur.len = 0u64
+    let c = 0u64
+    while c < used {
+        let seg = style_seg_at(t, r, c)
+        if same_style(cur, seg) {
+            cur.len += 1u64
+        } else {
+            out.push(move cur)
+            cur = seg
+        }
+        c += 1u64
+    }
+    out.push(move cur)
+    out
+}
+
+/// Feed bytes exactly as given, or one byte at a time when `bytewise`.
+pub fn feed_case(mut t: vt.Terminal, data: str, bytewise: bool) {
+    if bytewise {
+        let bs: Vec<u8> = std.bytes.of_str(data)
+        let view = bs.view_of()
+        let i = 0u64
+        while i < view.len() {
+            t.feed(view[i..i + 1u64])
+            i += 1u64
+        }
+    } else {
+        t.feed_str(data)
+    }
+}
+
+/// Run one case through pkg/vt.
+pub fn run_case(c: Case, bytewise: bool) -> CaseOut {
+    let t = vt.Terminal.new(c.rows, c.cols)
+    feed_case(mut t, c.input, bytewise)
+    for st in c.steps {
+        if st.cols > 0u64 || st.rows > 0u64 {
+            t.resize(st.rows, st.cols)
+        } else {
+            feed_case(mut t, st.input, bytewise)
+        }
+    }
+    let rows = t.rows()
+    let cols = t.cols()
+    let cur = t.cursor()
+    let cursor = Vec.new<u64>()
+    cursor.push(cur.row)
+    cursor.push(cur.col)
+    let styles = Vec.new<Vec<StyleSeg>>()
+    let r = 0u64
+    while r < rows {
+        styles.push(row_segments(t, r))
+        r += 1u64
+    }
+    let evs = Vec.new<vt.Event>()
+    t.drain_events(mut evs)
+    let rb = std.bytes.Bytes.new()
+    for ev in evs {
+        match ev {
+            .Reply(data) => { rb.push_bytes(data.view_of()) },
+            _ => {},
+        }
+    }
+    let responses = hex_bytes(rb.view_of())
+    let sb_len = t.scrollback_len()
+    let n = if sb_len > 8u64 { 8u64 } else { sb_len }
+    let tail = Vec.new<str>()
+    let i = sb_len - n
+    while i < sb_len {
+        tail.push(t.scrollback_row_text(i))
+        i += 1u64
+    }
+    let size = Vec.new<u64>()
+    size.push(cols)
+    size.push(rows)
+    CaseOut {
+        name: c.name.clone(),
+        text: render_rows(t, rows),
+        cursor: cursor,
+        alt: t.is_alt_screen(),
+        styles: styles,
+        responses: responses,
+        scrollback: ScrollbackOut { len: sb_len, tail: tail },
+        title: t.title(),
+        cwd: t.cwd(),
+        size: size,
+    }
+}
+
+/// Decode one case JSON object, run it, and return the encoded JSON line
+/// (no trailing newline). `None` when the input is not valid UTF-8 / JSON.
+pub fn eval_case_json(text: str, bytewise: bool) -> Option<str> {
+    try {
+        let c = std.json.decode<Case>(text)?
+        let out = run_case(c, bytewise)
+        .Some(std.json.encode(out))
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// Copy `data` into a libc-malloc'd NUL-terminated buffer.
+fn alloc_copy(data: [u8]) -> Buf needs { CHeap, std.Unsafe } {
+    let p = CHeap.malloc(data.len() + 1u64)
+    if p.is_null() {
+        return Buf { ptr: p, len: 0u64 }
+    }
+    let i = 0u64
+    while i < data.len() {
+        p.write_at(i, data[i])
+        i += 1u64
+    }
+    p.write_at(data.len(), 0u8)
+    Buf { ptr: p, len: data.len() }
+}
+
+fn null_buf() -> Buf {
+    Buf { ptr: std.ffi.MutPtr.null<u8>(), len: 0u64 }
+}
+
+@export("sanguis_abi_version")
+pub fn sanguis_abi_version() -> u32 {
+    1u32
+}
+
+/// One corpus case JSON object -> JSON line object in a malloc'd buffer.
+/// `bytewise != 0` feeds every input one byte at a time. Returns `{NULL, 0}`
+/// on malformed input; the caller frees the result with `sanguis_free`.
+@export("sanguis_eval")
+pub fn sanguis_eval(case_json: [u8], bytewise: u8) -> Buf {
+    provide { blood_vt_ffi.CHeap, std.Unsafe } {
+        let parsed = try {
+            let text = std.text.from_utf8_slice(case_json)?
+            let encoded = eval_case_json(text, bytewise != 0u8) ?? ""
+            if encoded.len() == 0u64 {
+                null_buf()
+            } else {
+                let v = std.bytes.of_str(encoded)
+                alloc_copy(v.view_of())
+            }
+        } catch {
+            std.Malformed { .. } => null_buf(),
+        }
+        parsed
+    }
+}
+
+/// Release a buffer returned by `sanguis_eval`.
+@export("sanguis_free")
+pub fn sanguis_free(ptr: std.ffi.MutPtr<u8>, len: u64) {
+    provide { blood_vt_ffi.CHeap } {
+        if !ptr.is_null() {
+            let _ = len
+            CHeap.free(ptr)
+        }
+    }
+}

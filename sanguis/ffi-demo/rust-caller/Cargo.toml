@@ -1,0 +1,16 @@
+[package]
+name = "sanguis-rust-caller"
+version = "0.1.0"
+edition = "2021"
+description = "Rust caller of the Blood-built pkg/vt cdylib (sanguis FFI bridge demo)"
+publish = false
+
+# Standalone crate: keep it out of the brev workspace at the repo root.
+[workspace]
+
+[[bin]]
+name = "sanguis-rust-caller"
+path = "src/main.rs"
+
+# Zero external crates: only std, linked against libsanguisvt.so via build.rs.
+[dependencies]

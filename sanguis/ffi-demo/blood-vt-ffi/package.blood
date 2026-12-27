@@ -1,0 +1,6 @@
+Package {
+    name: "blood_vt_ffi"
+    version: "0.1.0"
+    deps: [Dep { name: "vt", source: .Blood }]
+    ffi: Ffi { symbols: ["malloc", "free", "sanguis_*"] }
+}

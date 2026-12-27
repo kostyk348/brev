@@ -1,0 +1,37 @@
+/// Fixed-case tests for the Blood FFI bridge (pkg/vt via cdylib exports).
+namespace blood_vt_ffi
+
+test "eval_case_json encodes the shared schema" {
+    let line = eval_case_json("{\"name\":\"t\",\"cols\":10,\"rows\":2,\"input\":\"hi\"}", false) ?? ""
+    assert line.contains("\"name\":\"t\"")
+    assert line.contains("\"text\":\"hi\\n\"")
+    assert line.contains("\"cursor\":[0,2]")
+    assert line.contains("\"alt\":false")
+    assert line.contains("\"responses\":\"\"")
+    assert line.contains("\"size\":[10,2]")
+}
+
+test "eval_case_json handles styles, title, cwd, replies" {
+    let line = eval_case_json("{\"name\":\"q\",\"cols\":10,\"rows\":1,\"input\":\"\\u001b[1;31mA\\u001b[0m\\u001b[6n\\u001b]2;T\\u0007\\u001b]7;/work\\u0007\"}", false) ?? ""
+    assert line.contains("\"bold\":true")
+    assert line.contains("\"fg\":\"i:1\"")
+    assert line.contains("\"responses\":\"1b5b313b3252\"")
+    assert line.contains("\"title\":\"T\"")
+    assert line.contains("\"cwd\":\"/work\"")
+}
+
+test "eval_case_json runs steps and bytewise" {
+    let js = "{\"name\":\"st\",\"cols\":10,\"rows\":3,\"input\":\"abcdefghij\",\"steps\":[{\"cols\":5,\"rows\":2}]}"
+    let whole = eval_case_json(js, false) ?? ""
+    let bw = eval_case_json(js, true) ?? ""
+    assert whole == bw
+    assert whole.contains("\"size\":[5,2]")
+    assert whole.contains("\"text\":\"abcde\\nfghij\"")
+}
+
+test "eval_case_json rejects malformed JSON" {
+    let bad = eval_case_json("not json", false)
+    assert bad.is_none()
+    let bad2 = eval_case_json("{\"name\":\"x\"}", false)
+    assert bad2.is_none()
+}
