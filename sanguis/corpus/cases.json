@@ -389,6 +389,624 @@
       "cols": 6,
       "rows": 1,
       "input": "a中b\u001b[1;3H\u001b[1P"
+    },
+    {
+      "name": "sgr_fg16_bg16_matrix",
+      "cols": 24,
+      "rows": 2,
+      "input": "\u001b[31;42mA\u001b[0m\u001b[33;46mB\u001b[0m\u001b[35;40mC\u001b[0m\u001b[37;44mD\u001b[0m\r\n\u001b[90;101mE\u001b[0m\u001b[93;106mF\u001b[0m\u001b[95;100mG\u001b[0m\u001b[97;104mH\u001b[0m"
+    },
+    {
+      "name": "sgr_bold_dim_italic_toggle",
+      "cols": 12,
+      "rows": 1,
+      "input": "\u001b[1mA\u001b[2mB\u001b[3mC\u001b[22mD\u001b[23mE\u001b[0mF"
+    },
+    {
+      "name": "sgr_reverse_strike_toggle",
+      "cols": 8,
+      "rows": 1,
+      "input": "\u001b[7mA\u001b[9mB\u001b[27mC\u001b[29mD"
+    },
+    {
+      "name": "sgr_underline_4_1",
+      "cols": 6,
+      "rows": 1,
+      "input": "\u001b[4:1mA\u001b[0m"
+    },
+    {
+      "name": "sgr_underline_4_2",
+      "cols": 6,
+      "rows": 1,
+      "input": "\u001b[4:2mA\u001b[0m"
+    },
+    {
+      "name": "sgr_underline_4_3",
+      "cols": 6,
+      "rows": 1,
+      "input": "\u001b[4:3mA\u001b[0m"
+    },
+    {
+      "name": "sgr_underline_4_4",
+      "cols": 6,
+      "rows": 1,
+      "input": "\u001b[4:4mA\u001b[0m"
+    },
+    {
+      "name": "sgr_underline_4_5",
+      "cols": 6,
+      "rows": 1,
+      "input": "\u001b[4:5mA\u001b[0m"
+    },
+    {
+      "name": "sgr_underline_reset_4_0",
+      "cols": 8,
+      "rows": 1,
+      "input": "\u001b[4:3m\u001b[4:0mA\u001b[0mB"
+    },
+    {
+      "name": "sgr_21_double_underline",
+      "cols": 6,
+      "rows": 1,
+      "input": "\u001b[21mA\u001b[0mB"
+    },
+    {
+      "name": "sgr_256_fg_bg_extremes",
+      "cols": 20,
+      "rows": 1,
+      "input": "\u001b[38;5;0;48;5;15mA\u001b[38;5;16;48;5;231mB\u001b[38;5;232;48;5;255mC\u001b[0mD"
+    },
+    {
+      "name": "sgr_truecolor_fg_bg",
+      "cols": 20,
+      "rows": 1,
+      "input": "\u001b[38;2;1;2;3;48;2;250;251;252mA\u001b[38;2;255;0;128mB\u001b[48;2;0;128;255mC\u001b[0mD"
+    },
+    {
+      "name": "sgr_colon_color_forms",
+      "cols": 16,
+      "rows": 1,
+      "input": "\u001b[38:2::12:34:56mA\u001b[48:5:77mB\u001b[38:2:0:9:8:7mC\u001b[0mD"
+    },
+    {
+      "name": "sgr_default_fg_bg_reset",
+      "cols": 8,
+      "rows": 1,
+      "input": "\u001b[31;41mA\u001b[39mB\u001b[49mC"
+    },
+    {
+      "name": "sgr_rle_merge_same",
+      "cols": 14,
+      "rows": 1,
+      "input": "\u001b[1;32mAAA\u001b[0mBBB\u001b[32mCCC\u001b[0mD"
+    },
+    {
+      "name": "sgr_multi_attrs_color",
+      "cols": 10,
+      "rows": 1,
+      "input": "\u001b[1;2;3;4;7;9;31;44mA\u001b[22;23;24;27;29mB\u001b[39;49mC"
+    },
+    {
+      "name": "sgr_bold_256_truecolor_combo",
+      "cols": 10,
+      "rows": 1,
+      "input": "\u001b[1;3;38;5;196;48;2;10;20;30mA\u001b[0mB"
+    },
+    {
+      "name": "sgr_underline_style_with_color",
+      "cols": 8,
+      "rows": 1,
+      "input": "\u001b[4:4;38;5;33;48;5;226mA\u001b[0mB"
+    },
+    {
+      "name": "sgr_empty_params_trailing",
+      "cols": 18,
+      "rows": 1,
+      "input": "\u001b[31;mred\u001b[;1mbold\u001b[mX"
+    },
+    {
+      "name": "sgr_38_48_black_white",
+      "cols": 10,
+      "rows": 1,
+      "input": "\u001b[38;2;0;0;0;48;2;255;255;255mX\u001b[0mY"
+    },
+    {
+      "name": "bce_el0_bg",
+      "cols": 10,
+      "rows": 1,
+      "input": "\u001b[44mabc\u001b[1;2H\u001b[0K"
+    },
+    {
+      "name": "bce_el1_bg",
+      "cols": 10,
+      "rows": 1,
+      "input": "\u001b[42mabcdef\u001b[1;4H\u001b[1K"
+    },
+    {
+      "name": "bce_el2_bg",
+      "cols": 10,
+      "rows": 1,
+      "input": "\u001b[43mabcdef\u001b[1;3H\u001b[2K"
+    },
+    {
+      "name": "bce_ed0_bg",
+      "cols": 8,
+      "rows": 3,
+      "input": "111111\r\n222222\r\n333333\u001b[48;5;21m\u001b[2;3H\u001b[0J"
+    },
+    {
+      "name": "bce_ed2_bg",
+      "cols": 8,
+      "rows": 2,
+      "input": "\u001b[41mabc\u001b[2J"
+    },
+    {
+      "name": "bce_ech_bg",
+      "cols": 10,
+      "rows": 1,
+      "input": "\u001b[45mabcdef\u001b[1;3H\u001b[2X"
+    },
+    {
+      "name": "bce_rgb_bg_el0",
+      "cols": 10,
+      "rows": 1,
+      "input": "\u001b[48;2;1;2;3mabc\u001b[1;1H\u001b[0K"
+    },
+    {
+      "name": "decstbm_su_sd_region",
+      "cols": 6,
+      "rows": 5,
+      "input": "L0\r\nL1\r\nL2\r\nL3\r\nL4\u001b[2;4r\u001b[2S\u001b[1T"
+    },
+    {
+      "name": "decstbm_su_clamp_large",
+      "cols": 5,
+      "rows": 4,
+      "input": "a\r\nb\r\nc\r\nd\u001b[2;3r\u001b[99S"
+    },
+    {
+      "name": "decstbm_sd_clamp_large",
+      "cols": 5,
+      "rows": 4,
+      "input": "a\r\nb\r\nc\r\nd\u001b[2;3r\u001b[99T"
+    },
+    {
+      "name": "decstbm_reset_full",
+      "cols": 5,
+      "rows": 4,
+      "input": "a\r\nb\r\nc\r\nd\u001b[2;3r\u001b[r\u001b[4;1H\nE"
+    },
+    {
+      "name": "decstbm_region_scrollback_top0",
+      "cols": 8,
+      "rows": 4,
+      "input": "L1\r\nL2\r\nL3\r\nL4\u001b[1;2r\u001b[2;1H\n"
+    },
+    {
+      "name": "decstbm_il_dl_region",
+      "cols": 6,
+      "rows": 5,
+      "input": "L0\r\nL1\r\nL2\r\nL3\r\nL4\u001b[2;4r\u001b[3;1H\u001b[1L\u001b[2;1H\u001b[1M"
+    },
+    {
+      "name": "decstbm_ri_top_down",
+      "cols": 5,
+      "rows": 4,
+      "input": "a\r\nb\r\nc\r\nd\u001b[2;3r\u001b[2;1H\u001bM"
+    },
+    {
+      "name": "decstbm_su_styled",
+      "cols": 8,
+      "rows": 4,
+      "input": "\u001b[31mred\u001b[0m\r\n\u001b[32mgreen\u001b[0m\r\n\u001b[34mblue\u001b[0m\r\n\u001b[33myellow\u001b[0m\u001b[2;4r\u001b[1S"
+    },
+    {
+      "name": "decstbm_cursor_home",
+      "cols": 8,
+      "rows": 4,
+      "input": "abc\u001b[3;3H\u001b[2;3r"
+    },
+    {
+      "name": "decstbm_su_default_count",
+      "cols": 6,
+      "rows": 4,
+      "input": "a\r\nb\r\nc\r\nd\u001b[2;4r\u001bM\u001b[S"
+    },
+    {
+      "name": "tbc_clear_all_tabs",
+      "cols": 20,
+      "rows": 1,
+      "input": "\u001b[3ga\tb"
+    },
+    {
+      "name": "tbc_clear_single_tab",
+      "cols": 20,
+      "rows": 1,
+      "input": "\u001b[9G\u001b[0g\u001b[1G\ta"
+    },
+    {
+      "name": "tabs_after_ris",
+      "cols": 20,
+      "rows": 1,
+      "input": "\u001b[5G\u001bH\u001b[1G\u001bca\tb"
+    },
+    {
+      "name": "tab_clamp_last_col",
+      "cols": 10,
+      "rows": 1,
+      "input": "abcdefghij\tX"
+    },
+    {
+      "name": "alt_1048_save_restore_cursor",
+      "cols": 10,
+      "rows": 3,
+      "input": "main\u001b[2;3H\u001b[?1048h\u001b[3;1Hx\u001b[?1048lY"
+    },
+    {
+      "name": "alt_1049_style_preserve_main",
+      "cols": 10,
+      "rows": 3,
+      "input": "\u001b[1;31mMAIN\u001b[0m\u001b[?1049h\u001b[1;34mALT\u001b[0m\u001b[?1049l"
+    },
+    {
+      "name": "alt_1049_clears_alt_reenter",
+      "cols": 8,
+      "rows": 2,
+      "input": "main\u001b[?1049hOLD\u001b[?1049lMID\u001b[?1049hNEW"
+    },
+    {
+      "name": "alt_scroll_no_scrollback",
+      "cols": 6,
+      "rows": 2,
+      "input": "\u001b[?1049hone\r\ntwo\r\nthree\r\nfour"
+    },
+    {
+      "name": "alt_1049_exit_restore_pos",
+      "cols": 8,
+      "rows": 3,
+      "input": "\u001b[2;2Hmain\u001b[?1049h\u001b[3;3HALT\u001b[?1049lZ"
+    },
+    {
+      "name": "origin_mode_cup",
+      "cols": 8,
+      "rows": 5,
+      "input": "L0\r\nL1\r\nL2\r\nL3\r\nL4\u001b[2;4r\u001b[?6h\u001b[1;1HX"
+    },
+    {
+      "name": "insert_mode_irm",
+      "cols": 10,
+      "rows": 1,
+      "input": "abcdef\u001b[1;3H\u001b[4hXY"
+    },
+    {
+      "name": "insert_mode_wide",
+      "cols": 8,
+      "rows": 1,
+      "input": "中a\u001b[1;1H\u001b[4hX"
+    },
+    {
+      "name": "decawm_toggle_midline",
+      "cols": 5,
+      "rows": 2,
+      "input": "ab\u001b[?7lcdefg\u001b[?7hhi"
+    },
+    {
+      "name": "osc2_title_bel",
+      "cols": 8,
+      "rows": 1,
+      "input": "\u001b]2;second\u0007X"
+    },
+    {
+      "name": "osc2_title_st",
+      "cols": 8,
+      "rows": 1,
+      "input": "\u001b]2;st-title\u001b\\X"
+    },
+    {
+      "name": "osc0_title_overwrite_utf8",
+      "cols": 12,
+      "rows": 1,
+      "input": "\u001b]0;first\u001b\\\u001b]0;Второй 中\u001b\\X"
+    },
+    {
+      "name": "osc1_sets_title_tadd",
+      "cols": 8,
+      "rows": 1,
+      "input": "\u001b]1;ICON\u001b\\X"
+    },
+    {
+      "name": "osc7_cwd_plain",
+      "cols": 8,
+      "rows": 1,
+      "input": "\u001b]7;/home/user/proj\u001b\\X"
+    },
+    {
+      "name": "osc7_cwd_file_uri",
+      "cols": 8,
+      "rows": 1,
+      "input": "\u001b]7;file://host/tmp/work\u001b\\X"
+    },
+    {
+      "name": "osc7_cwd_last_wins",
+      "cols": 8,
+      "rows": 1,
+      "input": "\u001b]7;/one\u001b\\\u001b]7;/two\u001b\\X"
+    },
+    {
+      "name": "osc133_markers_st",
+      "cols": 12,
+      "rows": 2,
+      "input": "\u001b]133;A\u001b\\$ \u001b]133;B;cmd=ls\u001b\\ls\u001b]133;C\u001b\\\r\nout\u001b]133;D;0\u001b\\"
+    },
+    {
+      "name": "osc133_d_semicolon_payload",
+      "cols": 10,
+      "rows": 1,
+      "input": "\u001b]133;D;1;aid=9;err=x\u001b\\X"
+    },
+    {
+      "name": "ris_clears_title_cwd",
+      "cols": 8,
+      "rows": 1,
+      "input": "\u001b]2;T\u001b\\\u001b]7;/x\u001b\\abc\u001bc"
+    },
+    {
+      "name": "decstr_soft_reset",
+      "cols": 10,
+      "rows": 3,
+      "input": "\u001b[31;4mA\u001b[2;2H\u001b[?7l\u001b[2;3r\u001b[4h\u001b[!pBCDEFGHIJKLM\nZ"
+    },
+    {
+      "name": "decstr_clears_pen_modes",
+      "cols": 8,
+      "rows": 3,
+      "input": "\u001b[?7l\u001b[2;3r\u001b[4h\u001b[!p1234567890\r\nx"
+    },
+    {
+      "name": "ris_after_alt",
+      "cols": 8,
+      "rows": 2,
+      "input": "\u001b[?1049hALT\u001bc"
+    },
+    {
+      "name": "wide_wrap_mid_line",
+      "cols": 3,
+      "rows": 3,
+      "input": "ab中cd"
+    },
+    {
+      "name": "wide_wrap_exact_fit",
+      "cols": 4,
+      "rows": 2,
+      "input": "ab中"
+    },
+    {
+      "name": "wide_overwrite_tail",
+      "cols": 6,
+      "rows": 1,
+      "input": "中a\u001b[1;2Hx"
+    },
+    {
+      "name": "wide_erase_el",
+      "cols": 6,
+      "rows": 1,
+      "input": "a中b\u001b[1;3H\u001b[0K"
+    },
+    {
+      "name": "wide_ich_tail",
+      "cols": 6,
+      "rows": 1,
+      "input": "a中b\u001b[1;3H\u001b[1@"
+    },
+    {
+      "name": "wide_del_wide_pair",
+      "cols": 6,
+      "rows": 1,
+      "input": "中中\u001b[1;1H\u001b[1P"
+    },
+    {
+      "name": "combining_multiple_marks",
+      "cols": 6,
+      "rows": 1,
+      "input": "á̂b"
+    },
+    {
+      "name": "combining_wide_after",
+      "cols": 6,
+      "rows": 1,
+      "input": "中́x"
+    },
+    {
+      "name": "emoji_zwj_family",
+      "cols": 10,
+      "rows": 2,
+      "input": "👨‍👩‍👧x"
+    },
+    {
+      "name": "emoji_skin_tone",
+      "cols": 6,
+      "rows": 1,
+      "input": "👍🏽x"
+    },
+    {
+      "name": "emoji_flag_pair",
+      "cols": 6,
+      "rows": 1,
+      "input": "🇺🇸x"
+    },
+    {
+      "name": "long_line_wrap_100",
+      "cols": 20,
+      "rows": 8,
+      "input": "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"
+    },
+    {
+      "name": "long_line_wrap_scrollback",
+      "cols": 10,
+      "rows": 3,
+      "input": "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    },
+    {
+      "name": "long_line_wrap_wide",
+      "cols": 10,
+      "rows": 5,
+      "input": "a中b文c界d語e字a中b文c界d語e字a中b文c界d語e字"
+    },
+    {
+      "name": "c0_vt_ff_lf",
+      "cols": 6,
+      "rows": 4,
+      "input": "a\u000bb\fc\nd"
+    },
+    {
+      "name": "c0_bs_ht_cr",
+      "cols": 12,
+      "rows": 2,
+      "input": "abcdef\b\b\tX\rY"
+    },
+    {
+      "name": "c0_nul_bel_so_si",
+      "cols": 8,
+      "rows": 1,
+      "input": "a\u0000b\u0007c\u000e\u000fd"
+    },
+    {
+      "name": "c1_osc_single_byte",
+      "cols": 6,
+      "rows": 1,
+      "input": "abc0;t\u0007"
+    },
+    {
+      "name": "c1_st_single_byte",
+      "cols": 6,
+      "rows": 1,
+      "input": "ab"
+    },
+    {
+      "name": "c1_csi_single_byte_after_text",
+      "cols": 8,
+      "rows": 2,
+      "input": "hi2;2HX"
+    },
+    {
+      "name": "rep_wide_char",
+      "cols": 8,
+      "rows": 2,
+      "input": "中\u001b[2b"
+    },
+    {
+      "name": "rep_after_wrap",
+      "cols": 4,
+      "rows": 3,
+      "input": "abc\u001b[2b"
+    },
+    {
+      "name": "rep_zero_default",
+      "cols": 8,
+      "rows": 1,
+      "input": "a\u001b[0b"
+    },
+    {
+      "name": "rep_after_sgr",
+      "cols": 8,
+      "rows": 1,
+      "input": "\u001b[31ma\u001b[32m\u001b[2b"
+    },
+    {
+      "name": "rep_many_clamps",
+      "cols": 8,
+      "rows": 1,
+      "input": "a\u001b[20b"
+    },
+    {
+      "name": "rep_after_erase",
+      "cols": 8,
+      "rows": 1,
+      "input": "abc\u001b[1;2H\u001b[0K\u001b[2b"
+    },
+    {
+      "name": "resp_da1",
+      "cols": 8,
+      "rows": 1,
+      "input": "\u001b[c"
+    },
+    {
+      "name": "resp_da2",
+      "cols": 8,
+      "rows": 1,
+      "input": "\u001b[>c"
+    },
+    {
+      "name": "resp_dsr_status",
+      "cols": 8,
+      "rows": 1,
+      "input": "\u001b[5n"
+    },
+    {
+      "name": "resp_dsr_cpr",
+      "cols": 8,
+      "rows": 1,
+      "input": "abc\u001b[6n"
+    },
+    {
+      "name": "resp_cpr_after_newline",
+      "cols": 8,
+      "rows": 2,
+      "input": "ab\r\ncd\u001b[6n"
+    },
+    {
+      "name": "resp_kitty_query_default",
+      "cols": 8,
+      "rows": 1,
+      "input": "\u001b[?u"
+    },
+    {
+      "name": "resp_kitty_push_pop_query",
+      "cols": 8,
+      "rows": 1,
+      "input": "\u001b[>5u\u001b[?u\u001b[<u\u001b[?u"
+    },
+    {
+      "name": "resp_mixed_queries",
+      "cols": 8,
+      "rows": 1,
+      "input": "\u001b[c\u001b[5n\u001b[6n\u001b[?u"
+    },
+    {
+      "name": "resp_query_mid_text_screen",
+      "cols": 10,
+      "rows": 1,
+      "input": "\u001b[31mA\u001b[5nB\u001b[6n"
+    },
+    {
+      "name": "scrollback_many_lines",
+      "cols": 8,
+      "rows": 3,
+      "input": "L0\r\nL1\r\nL2\r\nL3\r\nL4\r\nL5\r\nL6\r\nL7\r\nL8\r\nL9\r\nL10\r\nL11"
+    },
+    {
+      "name": "scrollback_styled_text",
+      "cols": 8,
+      "rows": 2,
+      "input": "\u001b[31mred\u001b[0m\r\n\u001b[32mgreen\u001b[0m\r\n\u001b[34mblue\u001b[0m\r\n\u001b[33myellow\u001b[0m"
+    },
+    {
+      "name": "scrollback_while_alt_visible",
+      "cols": 6,
+      "rows": 2,
+      "input": "one\r\n其二\r\nthree\u001b[?1049hALT"
+    },
+    {
+      "name": "scrollback_wrap_long",
+      "cols": 6,
+      "rows": 3,
+      "input": "abcdefghijklmnop"
+    },
+    {
+      "name": "scrollback_ed3_tail",
+      "cols": 6,
+      "rows": 2,
+      "input": "one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix\u001b[3J"
     }
   ]
 }

@@ -1,0 +1,126 @@
+{
+  "cases": [
+    {
+      "name": "resize_shrink_20x5_to_10x5",
+      "cols": 20,
+      "rows": 5,
+      "input": "abcdefghijklmnopqrst\r\nsecond line here",
+      "steps": [
+        {
+          "cols": 10,
+          "rows": 5
+        }
+      ]
+    },
+    {
+      "name": "resize_grow_back_20x5_10x5_20x5",
+      "cols": 20,
+      "rows": 5,
+      "input": "abcdefghijklmnopqrst\r\nsecond line here",
+      "steps": [
+        {
+          "cols": 10,
+          "rows": 5
+        },
+        {
+          "cols": 20,
+          "rows": 5
+        }
+      ]
+    },
+    {
+      "name": "resize_wrap_reflow_shrink_to_10",
+      "cols": 20,
+      "rows": 5,
+      "input": "0123456789abcdefghij",
+      "steps": [
+        {
+          "cols": 10,
+          "rows": 5
+        }
+      ]
+    },
+    {
+      "name": "resize_columns_expand_10_to_20",
+      "cols": 10,
+      "rows": 5,
+      "input": "abc\r\ndef",
+      "steps": [
+        {
+          "cols": 20,
+          "rows": 5
+        }
+      ]
+    },
+    {
+      "name": "resize_height_shrink_to_2",
+      "cols": 10,
+      "rows": 5,
+      "input": "r0\r\nr1\r\nr2\r\nr3\r\nr4",
+      "steps": [
+        {
+          "cols": 10,
+          "rows": 2
+        }
+      ]
+    },
+    {
+      "name": "resize_cursor_clamp_shrink",
+      "cols": 10,
+      "rows": 4,
+      "input": "abc\u001b[4;10H",
+      "steps": [
+        {
+          "cols": 5,
+          "rows": 2
+        }
+      ]
+    },
+    {
+      "name": "resize_cpr_after_resize",
+      "cols": 20,
+      "rows": 5,
+      "input": "\u001b[2;3Habc\u001b[6n",
+      "steps": [
+        {
+          "cols": 10,
+          "rows": 5
+        },
+        {
+          "input": "\u001b[6n"
+        },
+        {
+          "cols": 20,
+          "rows": 5
+        },
+        {
+          "input": "\u001b[6n"
+        }
+      ]
+    },
+    {
+      "name": "resize_wide_reflow_shrink_to_3",
+      "cols": 12,
+      "rows": 4,
+      "input": "a中b文c界d語",
+      "steps": [
+        {
+          "cols": 3,
+          "rows": 4
+        }
+      ]
+    },
+    {
+      "name": "resize_alt_screen_behaviour",
+      "cols": 10,
+      "rows": 3,
+      "input": "main\u001b[?1049hALT",
+      "steps": [
+        {
+          "cols": 8,
+          "rows": 3
+        }
+      ]
+    }
+  ]
+}

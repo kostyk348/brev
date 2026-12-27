@@ -13,7 +13,8 @@
 //! parses the corpus so the harness stays offline-friendly and the output
 //! escapes are fully under our control.
 
-use tadd_vt::Screen;
+use tadd_vt::attrs::{BOLD, DIM, ITALIC, REVERSE, STRIKETHROUGH, UNDERLINE, WIDE, WIDE_CONT};
+use tadd_vt::{Cell, Color, Screen};
 
 // ---------------------------------------------------------------------------
 // Minimal JSON reader (objects, arrays, strings with full escape support,
@@ -270,11 +271,46 @@ fn as_i64(j: &J) -> Result<i64, String> {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
+enum Step {
+    Feed(String),
+    Resize { cols: usize, rows: usize },
+}
+
+#[derive(Debug, Clone)]
 struct Case {
     name: String,
     cols: usize,
     rows: usize,
     input: String,
+    steps: Vec<Step>,
+}
+
+fn parse_steps(o: &[(String, J)], name: &str) -> Result<Vec<Step>, String> {
+    let Some(j) = obj_get(o, "steps") else {
+        return Ok(Vec::new());
+    };
+    let J::Arr(arr) = j else {
+        return Err(format!("case {name}: `steps` must be an array"));
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let J::Obj(so) = item else {
+            return Err(format!("case {name}: step #{idx} is not an object"));
+        };
+        if let Some(inp) = obj_get(so, "input") {
+            out.push(Step::Feed(as_str(inp)?.to_string()));
+        } else if let (Some(cols), Some(rows)) = (obj_get(so, "cols"), obj_get(so, "rows")) {
+            let cols = as_i64(cols)?;
+            let rows = as_i64(rows)?;
+            if cols <= 0 || rows <= 0 {
+                return Err(format!("case {name}: step #{idx} cols/rows must be positive"));
+            }
+            out.push(Step::Resize { cols: cols as usize, rows: rows as usize });
+        } else {
+            return Err(format!("case {name}: step #{idx} needs `input` or `cols`+`rows`"));
+        }
+    }
+    Ok(out)
 }
 
 fn parse_corpus(text: &str) -> Result<Vec<Case>, String> {
@@ -299,7 +335,8 @@ fn parse_corpus(text: &str) -> Result<Vec<Case>, String> {
         if cols <= 0 || rows <= 0 {
             return Err(format!("case {name}: cols/rows must be positive"));
         }
-        out.push(Case { name, cols: cols as usize, rows: rows as usize, input });
+        let steps = parse_steps(o, &name)?;
+        out.push(Case { name, cols: cols as usize, rows: rows as usize, input, steps });
     }
     Ok(out)
 }
@@ -327,27 +364,228 @@ fn json_str(s: &str) -> String {
     out
 }
 
+const SB_TAIL: usize = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StyleSeg {
+    start: usize,
+    len: usize,
+    bold: bool,
+    dim: bool,
+    italic: bool,
+    underline: u8,
+    strike: bool,
+    reverse: bool,
+    fg: String,
+    bg: String,
+}
+
+fn color_norm(c: Color) -> String {
+    match c {
+        Color::Default => "default".to_string(),
+        Color::Indexed(i) => format!("i:{i}"),
+        Color::Rgb(r, g, b) => format!("rgb:{r:02x}{g:02x}{b:02x}"),
+    }
+}
+
+fn underline_norm(attrs: u16) -> u8 {
+    if attrs & UNDERLINE != 0 {
+        (1 + tadd_vt::attrs::underline_style(attrs)).min(5)
+    } else {
+        0
+    }
+}
+
+fn cell_style(cell: &Cell) -> StyleSeg {
+    StyleSeg {
+        start: 0,
+        len: 1,
+        bold: cell.attrs & BOLD != 0,
+        dim: cell.attrs & DIM != 0,
+        italic: cell.attrs & ITALIC != 0,
+        underline: underline_norm(cell.attrs),
+        strike: cell.attrs & STRIKETHROUGH != 0,
+        reverse: cell.attrs & REVERSE != 0,
+        fg: color_norm(cell.fg),
+        bg: color_norm(cell.bg),
+    }
+}
+
+fn style_default(seg: &StyleSeg) -> bool {
+    !seg.bold
+        && !seg.dim
+        && !seg.italic
+        && seg.underline == 0
+        && !seg.strike
+        && !seg.reverse
+        && seg.fg == "default"
+        && seg.bg == "default"
+}
+
+fn same_style(a: &StyleSeg, b: &StyleSeg) -> bool {
+    a.bold == b.bold
+        && a.dim == b.dim
+        && a.italic == b.italic
+        && a.underline == b.underline
+        && a.strike == b.strike
+        && a.reverse == b.reverse
+        && a.fg == b.fg
+        && a.bg == b.bg
+}
+
+fn row_used(s: &Screen, row: usize) -> usize {
+    let cols = s.cols();
+    let mut used = 0usize;
+    for c in 0..cols {
+        let cell = s.cell_at(row, c);
+        let style = cell_style(&cell);
+        let wide_cont = cell.attrs & WIDE_CONT != 0;
+        let ch_active = !wide_cont && cell.ch != ' ';
+        if ch_active || !style_default(&style) {
+            used = if cell.attrs & WIDE != 0 && c + 1 < cols { c + 2 } else { c + 1 };
+        }
+    }
+    used
+}
+
+fn row_styles(s: &Screen, row: usize) -> Vec<StyleSeg> {
+    let used = row_used(s, row);
+    let mut out: Vec<StyleSeg> = Vec::new();
+    if used == 0 {
+        return out;
+    }
+    let mut cur = cell_style(&s.cell_at(row, 0));
+    cur.start = 0;
+    cur.len = 0;
+    for c in 0..used {
+        let mut seg = cell_style(&s.cell_at(row, c));
+        seg.start = c;
+        seg.len = 1;
+        if same_style(&cur, &seg) {
+            cur.len += 1;
+        } else {
+            out.push(cur);
+            cur = seg;
+        }
+    }
+    out.push(cur);
+    out
+}
+
+fn push_style_json(out: &mut String, seg: &StyleSeg) {
+    out.push_str(&format!(
+        "{{\"start\":{},\"len\":{},\"bold\":{},\"dim\":{},\"italic\":{},\"underline\":{},\"strike\":{},\"reverse\":{},\"fg\":{},\"bg\":{}}}",
+        seg.start,
+        seg.len,
+        seg.bold,
+        seg.dim,
+        seg.italic,
+        seg.underline,
+        seg.strike,
+        seg.reverse,
+        json_str(&seg.fg),
+        json_str(&seg.bg)
+    ));
+}
+
+fn tadd_scrollback_line(line: &[Cell]) -> String {
+    let mut text = String::new();
+    for cell in line {
+        if cell.attrs & WIDE_CONT != 0 {
+            continue;
+        }
+        text.push(cell.ch);
+    }
+    let trimmed = text.trim_end().len();
+    text.truncate(trimmed);
+    text
+}
+
+fn hex_bytes(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len() * 2);
+    for b in data {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn feed_data(s: &mut Screen, data: &[u8], bytewise: bool) {
+    if bytewise {
+        for b in data {
+            s.feed(&[*b]);
+        }
+    } else {
+        s.feed(data);
+    }
+}
+
 /// Run one case through tadd-vt and return its output line.
-fn dump_case(case: &Case) -> String {
+fn dump_case(case: &Case, bytewise: bool) -> String {
     let mut s = Screen::new(case.cols, case.rows);
-    s.feed(case.input.as_bytes());
+    feed_data(&mut s, case.input.as_bytes(), bytewise);
+    for step in &case.steps {
+        match step {
+            Step::Feed(input) => feed_data(&mut s, input.as_bytes(), bytewise),
+            Step::Resize { cols, rows } => s.resize(*cols, *rows),
+        }
+    }
     let (row, col) = s.cursor();
+    let cols = s.cols();
+    let rows = s.rows();
+    let mut styles = String::from("[");
+    for r in 0..rows {
+        if r > 0 {
+            styles.push(',');
+        }
+        styles.push('[');
+        for (i, seg) in row_styles(&s, r).iter().enumerate() {
+            if i > 0 {
+                styles.push(',');
+            }
+            push_style_json(&mut styles, seg);
+        }
+        styles.push(']');
+    }
+    styles.push(']');
+
+    let responses = hex_bytes(&s.take_responses());
+    let sb = s.scrollback();
+    let start = sb.len().saturating_sub(SB_TAIL);
+    let mut tail = String::from("[");
+    for (i, line) in sb[start..].iter().enumerate() {
+        if i > 0 {
+            tail.push(',');
+        }
+        tail.push_str(&json_str(&tadd_scrollback_line(line)));
+    }
+    tail.push(']');
+
     format!(
-        "{{\"name\":{},\"text\":{},\"cursor\":[{},{}],\"alt\":{}}}",
+        "{{\"name\":{},\"text\":{},\"cursor\":[{},{}],\"alt\":{},\"styles\":{},\"responses\":{},\"scrollback\":{{\"len\":{},\"tail\":{}}},\"title\":{},\"cwd\":{},\"size\":[{},{}]}}",
         json_str(&case.name),
         json_str(&s.text()),
         row,
         col,
-        if s.alt_screen() { "true" } else { "false" }
+        if s.alt_screen() { "true" } else { "false" },
+        styles,
+        json_str(&responses),
+        sb.len(),
+        tail,
+        json_str(s.title()),
+        json_str(s.cwd().unwrap_or("")),
+        cols,
+        rows
     )
 }
 
 fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let path = match args.first() {
-        Some(p) => p.clone(),
+    let bytewise = args.iter().any(|a| a == "--bytewise");
+    let path = args.iter().find(|a| !a.starts_with("--")).cloned();
+    let path = match path {
+        Some(p) => p,
         None => {
-            eprintln!("usage: sanguis-rust-dump <corpus.json>");
+            eprintln!("usage: sanguis-rust-dump <corpus.json> [--bytewise]");
             return std::process::ExitCode::from(2);
         }
     };
@@ -367,7 +605,7 @@ fn main() -> std::process::ExitCode {
     };
     let mut out = String::new();
     for case in &cases {
-        out.push_str(&dump_case(case));
+        out.push_str(&dump_case(case, bytewise));
         out.push('\n');
     }
     print!("{out}");
@@ -382,10 +620,14 @@ fn main() -> std::process::ExitCode {
 mod tests {
     use super::*;
 
+    fn mk(name: &str, cols: usize, rows: usize, input: &str) -> Case {
+        Case { name: name.into(), cols, rows, input: input.into(), steps: Vec::new() }
+    }
+
     #[test]
     fn parser_decodes_corpus_and_escapes() {
         let src = r#"{"cases":[
-            {"name":"a","cols":10,"rows":2,"input":"x\u001b[31m\u00e9\u4e2d\n"},
+            {"name":"a","cols":10,"rows":2,"input":"x\u001b[31m\u00e9\u4e2d\n","steps":[{"cols":5,"rows":1},{"input":"z"}]},
             {"name":"b","cols":4,"rows":1,"input":"\u001b[?7labcd"}
         ]}"#;
         let cases = parse_corpus(src).unwrap();
@@ -394,7 +636,11 @@ mod tests {
         assert_eq!(cases[0].cols, 10);
         assert_eq!(cases[0].rows, 2);
         assert_eq!(cases[0].input, "x\u{1b}[31m\u{e9}\u{4e2d}\n");
+        assert_eq!(cases[0].steps.len(), 2);
+        assert!(matches!(cases[0].steps[0], Step::Resize { cols: 5, rows: 1 }));
+        assert!(matches!(&cases[0].steps[1], Step::Feed(s) if s == "z"));
         assert_eq!(cases[1].input, "\u{1b}[?7labcd");
+        assert!(cases[1].steps.is_empty());
     }
 
     #[test]
@@ -415,29 +661,66 @@ mod tests {
 
     #[test]
     fn dump_case_shape_plain_and_cursor() {
-        let c = Case { name: "t".into(), cols: 10, rows: 2, input: "hi".into() };
-        assert_eq!(
-            dump_case(&c),
-            "{\"name\":\"t\",\"text\":\"hi\\n\",\"cursor\":[0,2],\"alt\":false}"
-        );
-        let c = Case { name: "alt".into(), cols: 6, rows: 2, input: "\u{1b}[?1049hAB".into() };
-        assert_eq!(
-            dump_case(&c),
-            "{\"name\":\"alt\",\"text\":\"AB\\n\",\"cursor\":[0,2],\"alt\":true}"
-        );
+        let out = dump_case(&mk("t", 10, 2, "hi"), false);
+        assert!(out.contains("\"name\":\"t\""));
+        assert!(out.contains("\"text\":\"hi\\n\""));
+        assert!(out.contains("\"cursor\":[0,2]"));
+        assert!(out.contains("\"alt\":false"));
+        assert!(out.contains("\"responses\":\"\""));
+        assert!(out.contains("\"scrollback\":{\"len\":0,\"tail\":[]}"));
+        assert!(out.contains("\"size\":[10,2]"));
+        let out = dump_case(&mk("alt", 6, 2, "\u{1b}[?1049hAB"), false);
+        assert!(out.contains("\"text\":\"AB\\n\""));
+        assert!(out.contains("\"cursor\":[0,2]"));
+        assert!(out.contains("\"alt\":true"));
     }
 
     #[test]
     fn dump_case_trims_rows_and_handles_wide() {
-        let c = Case { name: "w".into(), cols: 6, rows: 2, input: "中a".into() };
-        assert_eq!(
-            dump_case(&c),
-            "{\"name\":\"w\",\"text\":\"中a\\n\",\"cursor\":[0,3],\"alt\":false}"
-        );
-        let c = Case { name: "s".into(), cols: 6, rows: 2, input: "\u{1b}[2;4Hx".into() };
-        assert_eq!(
-            dump_case(&c),
-            "{\"name\":\"s\",\"text\":\"\\n   x\",\"cursor\":[1,4],\"alt\":false}"
-        );
+        let out = dump_case(&mk("w", 6, 2, "中a"), false);
+        assert!(out.contains("\"text\":\"中a\\n\""));
+        assert!(out.contains("\"cursor\":[0,3]"));
+        let out = dump_case(&mk("s", 6, 2, "\u{1b}[2;4Hx"), false);
+        assert!(out.contains("\"text\":\"\\n   x\""));
+        assert!(out.contains("\"cursor\":[1,4]"));
+    }
+
+    #[test]
+    fn color_norm_and_hex() {
+        assert_eq!(color_norm(Color::Default), "default");
+        assert_eq!(color_norm(Color::Indexed(42)), "i:42");
+        assert_eq!(color_norm(Color::Rgb(10, 20, 30)), "rgb:0a141e");
+        assert_eq!(hex_bytes(b"\x1b[1;1R"), "1b5b313b3152");
+        assert_eq!(underline_norm(UNDERLINE), 1);
+        assert_eq!(underline_norm(UNDERLINE | tadd_vt::attrs::with_underline_style(0, 2)), 3);
+        assert_eq!(underline_norm(0), 0);
+    }
+
+    #[test]
+    fn styles_responses_title_cwd_are_emitted() {
+        let c = mk("q", 10, 1, "\u{1b}[1;31mA\u{1b}[0m\u{1b}[6n\u{1b}]2;T\u{7}\u{1b}]7;/work\u{7}");
+        let out = dump_case(&c, false);
+        assert!(out.contains("\"bold\":true"));
+        assert!(out.contains("\"fg\":\"i:1\""));
+        assert!(out.contains("\"responses\":\"1b5b313b3252\""));
+        assert!(out.contains("\"title\":\"T\""));
+        assert!(out.contains("\"cwd\":\"/work\""));
+    }
+
+    #[test]
+    fn steps_and_bytewise_match_whole() {
+        let c = Case {
+            name: "st".into(),
+            cols: 10,
+            rows: 3,
+            input: "abcdefghij".into(),
+            steps: vec![Step::Resize { cols: 5, rows: 2 }],
+        };
+        let out = dump_case(&c, false);
+        assert!(out.contains("\"size\":[5,2]"));
+        assert!(out.contains("\"text\":\"abcde\\n\""));
+        assert_eq!(dump_case(&c, true), out);
+        let w = mk("bw", 12, 2, "\u{1b}[38;5;196m中a\u{1b}[0m\u{1b}[6n");
+        assert_eq!(dump_case(&w, true), dump_case(&w, false));
     }
 }

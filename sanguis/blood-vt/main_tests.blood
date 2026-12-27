@@ -17,18 +17,35 @@ fn placed_case() -> Case {
     Case { name: "s", cols: 6u64, rows: 2u64, input: "\x1b[2;4Hx" }
 }
 
-test "plain case encodes to the shared JSON schema" {
-    let out = json_line(plain_case())
-    assert out == "{\"name\":\"t\",\"text\":\"hi\\n\",\"cursor\":[0,2],\"alt\":false}\n"
+test "plain case runs with the shared schema fields" {
+    let o = run_case(plain_case(), false)
+    assert o.text == "hi\n"
+    assert o.cursor.len() == 2
+    assert o.cursor[0] == 0u64
+    assert o.cursor[1] == 2u64
+    assert !o.alt
+    assert o.styles.len() == 2u64
+    assert o.styles[0].len() == 1u64
+    assert o.styles[0][0].start == 0u64
+    assert o.styles[0][0].len == 2u64
+    assert o.styles[0][0].fg == "default"
+    assert o.responses == ""
+    assert o.scrollback.len == 0u64
+    assert o.scrollback.tail.len() == 0u64
+    assert o.title == ""
+    assert o.cwd == ""
+    assert o.size[0] == 10u64 && o.size[1] == 2u64
 }
 
 test "alt screen flag and cursor are reported" {
-    let out = json_line(alt_case())
-    assert out == "{\"name\":\"alt\",\"text\":\"AB\\n\",\"cursor\":[0,2],\"alt\":true}\n"
+    let o = run_case(alt_case(), false)
+    assert o.text == "AB\n"
+    assert o.cursor[0] == 0u64 && o.cursor[1] == 2u64
+    assert o.alt
 }
 
 test "wide characters render as one glyph and advance by two columns" {
-    let o = run_case(wide_case())
+    let o = run_case(wide_case(), false)
     assert o.text == "中a\n"
     assert o.cursor.len() == 2
     assert o.cursor[0] == 0
@@ -37,7 +54,7 @@ test "wide characters render as one glyph and advance by two columns" {
 }
 
 test "rows are right-trimmed but keep leading blanks" {
-    let o = run_case(placed_case())
+    let o = run_case(placed_case(), false)
     assert o.text == "\n   x"
     assert o.cursor[0] == 1
     assert o.cursor[1] == 4
@@ -52,10 +69,49 @@ test "parsing the corpus yields cases with fields intact" {
     assert cases[0].rows == 2
     assert cases[0].input == "x\x1b[31mé中\n"
     assert cases[1].input == "\x1b[?7labcd"
+    assert cases[0].steps.len() == 0u64
 }
 
 test "quotes and backslashes in names are JSON-escaped" {
     let c = Case { name: "a\"b\\c", cols: 4u64, rows: 1u64, input: "x" }
-    let out = json_line(c)
+    let out = json_line(c, false)
     assert out.starts_with("{\"name\":\"a\\\"b\\\\c\",")
+    assert out.contains("\"responses\":\"\"")
+}
+
+test "color normalization and hex helpers" {
+    assert hex2(15u8) == "0f"
+    assert hex2(160u8) == "a0"
+    assert hex_bytes("AB") == "4142"
+    assert color_norm(vt.Color.Default) == "default"
+    assert color_norm(vt.Color.Indexed(42u8)) == "i:42"
+    assert color_norm(vt.Color.Rgb { r: 10u8, g: 20u8, b: 30u8 }) == "rgb:0a141e"
+}
+
+test "styles, responses, title and cwd are reported" {
+    let c = Case { name: "q", cols: 10u64, rows: 1u64, input: "\x1b[1;31mA\x1b[0m\x1b[6n\x1b]2;T\x07\x1b]7;/work\x07" }
+    let o = run_case(c, false)
+    assert o.title == "T"
+    assert o.cwd == "/work"
+    assert o.responses == "1b5b313b3252"
+    assert o.styles[0][0].bold
+    assert o.styles[0][0].fg == "i:1"
+}
+
+test "steps feed and resize through the case" {
+    let c = Case {
+        name: "st",
+        cols: 10u64,
+        rows: 3u64,
+        input: "abcdefghij",
+        steps: [Step { cols: 5u64, rows: 2u64, input: "" }],
+    }
+    let o = run_case(c, false)
+    assert o.size[0] == 5u64 && o.size[1] == 2u64
+    assert o.text.starts_with("abcde")
+}
+
+test "bytewise feeding matches whole feeding" {
+    let c = Case { name: "bw", cols: 12u64, rows: 2u64, input: "\x1b[38;5;196m中a\x1b[0m\x1b[6n" }
+    assert json_line(c, true) == json_line(Case { name: "bw", cols: 12u64, rows: 2u64, input: "\x1b[38;5;196m中a\x1b[0m\x1b[6n" }, false)
 }
