@@ -44,26 +44,6 @@
       "kind": "tadd-vt resize semantics (known limitation)",
       "why": "On height shrink pkg/vt keeps the bottom-anchored viewport and moves evicted top rows into scrollback; tadd-vt copies the top rows and discards rows below (no scrollback transfer, no reflow)."
     },
-    "resize_grow_back_20x5_10x5_20x5": {
-      "kind": "tadd-vt no resize reflow (known limitation)",
-      "why": "tadd-vt v0 resize does not reflow: it copies a top-left crop (cols/rows min) and truncates/pads. pkg/vt reflows soft-wrapped rows and rebuilds them at the new width."
-    },
-    "resize_height_shrink_to_2": {
-      "kind": "tadd-vt resize semantics (known limitation)",
-      "why": "On height shrink pkg/vt keeps the bottom-anchored viewport and moves evicted top rows into scrollback; tadd-vt copies the top rows and discards rows below (no scrollback transfer, no reflow)."
-    },
-    "resize_shrink_20x5_to_10x5": {
-      "kind": "tadd-vt no resize reflow (known limitation)",
-      "why": "tadd-vt v0 resize does not reflow: it copies a top-left crop (cols/rows min) and truncates/pads. pkg/vt reflows soft-wrapped rows and rebuilds them at the new width."
-    },
-    "resize_wide_reflow_shrink_to_3": {
-      "kind": "tadd-vt no resize reflow (known limitation)",
-      "why": "tadd-vt v0 resize does not reflow: it copies a top-left crop (cols/rows min) and truncates/pads. pkg/vt reflows soft-wrapped rows and rebuilds them at the new width."
-    },
-    "resize_wrap_reflow_shrink_to_10": {
-      "kind": "tadd-vt no resize reflow (known limitation)",
-      "why": "tadd-vt v0 resize does not reflow: it copies a top-left crop (cols/rows min) and truncates/pads. pkg/vt reflows soft-wrapped rows and rebuilds them at the new width."
-    },
     "resp_da1": {
       "kind": "response difference: DA1 feature list",
       "why": "Both reply to CSI c but advertise different primary DA feature lists: pkg/vt '\\x1b[?62;22c', tadd-vt '\\x1b[?62;1;6;2;18c'."

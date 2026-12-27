@@ -2,7 +2,7 @@
 
 Дата: 2026-12-27. Ветка: `sanguis` (worktree `brev-sanguis`, от `b561313` master brev). Sanguis-2 — расширение пилота; Sanguis-3 — FFI-мост (cdylib) Blood→Rust, perf/memory, mouse/key.
 Окружение: Linux x86-64, `blood 0.0.23 (#304e45c1, store vintage #ce5d0f30)`, `rustc/cargo 1.99.0`.
-`tadd-vt` берётся path-зависимостью из рабочей копии `/home/lain/.hermes/profiles/forgessa/workspace/repos/tadd` — на момент прогона Sanguis-2 её HEAD `7ded6c6`, crate `tadd-vt 0.5.0` (во время работы версия в рабочем дереве поднялась с 0.4.0; сравнение идёт с текущим деревом `tadd`). Во время Sanguis-3 в рабочем дереве `tadd` параллельно появились правки S6 (reflow, `tadd-vt 0.6.0`, uncommitted): см. раздел 8 про `check.sh` 160 PASS / 17 DIFF* и раздел 10 про reflow-политику.
+`tadd-vt` берётся path-зависимостью из рабочей копии `/home/lain/.hermes/profiles/forgessa/workspace/repos/tadd` — на момент прогона Sanguis-2 её HEAD `7ded6c6`, crate `tadd-vt 0.5.0` (во время работы версия в рабочем дереве поднялась с 0.4.0; сравнение идёт с текущим деревом `tadd`). Во время Sanguis-3 в `tadd` влит S6 (reflow при resize, `tadd-vt 0.7.0`): после этого `check.sh` даёт **160 PASS / 17 DIFF*** — 5 из 9 resize/reflow-кейсов перешли в PASS, whitelist сокращён 22 → 17; см. раздел 8 и раздел 10 про reflow-политику.
 Ссылки на контекст: `blood-eval/BLOOD-EVAL.md` (оценка Blood), `blood-eval/proto/{vt-demo,tadd-probe}` (прототипы, из которых вырос этот пилот).
 
 ## 0. Что такое sanguis и примечание о названии
@@ -20,7 +20,7 @@
 | `rust-dump/` | standalone Rust-крейт: гоняет корпус через `tadd-vt::Screen` и печатает JSONL (эталон) |
 | `blood-vt/` | Blood-пакет (`blood pkg add vt`): гоняет тот же корпус через `vt.Terminal` (`pkg/vt 0.1.0`) и печатает тот же JSONL |
 | `compare.py` | comparer на python3: PASS / DIFF* (классифицировано) / FAIL + chunk-split проверка, коды выхода |
-| `expected-diffs.json` | whitelist 22 ожидаемых расхождений с типом и обоснованием |
+| `expected-diffs.json` | whitelist 17 ожидаемых расхождений с типом и обоснованием |
 | `check.sh` | одну команду: собрать оба, слить корпуса, прогнать whole+bytewise, сравнить, напечатать тайминги/размеры бинарей |
 | `tadd-probe/` | Blood-клиент к живому `tadd`-демону по Unix-сокету (`ping` + `world.get`), только `std`, без FFI |
 | `ffi-demo/blood-vt-ffi/` | Blood-пакет `blood_vt_ffi`: C ABI над `pkg/vt` (`@export`: `sanguis_abi_version`, `sanguis_eval`, `sanguis_free`), `--emit cdylib --emit-header sanguis_vt.h` → `libsanguisvt.so` |
@@ -78,13 +78,14 @@
 `bash sanguis/check.sh` → rc=0, полная сводка:
 
 ```
-sanguis summary: total=177 pass=155 classified_diff=22 fail=0 chunk_split_ok=177 chunk_split_fail=0
+sanguis summary: total=177 pass=160 classified_diff=17 fail=0 chunk_split_ok=177 chunk_split_fail=0
 ```
 
 - **177 кейсов** = `corpus/cases.json` 168 (старые 65 сохранены по именам + 103 новых) + `corpus/resize-cases.json` 9.
-- **155 PASS** — все сравниваемые поля совпали (после нормализации JSON).
-- **22 DIFF*** — все классифицированы в `expected-diffs.json` с `kind` + `why`; `WARN` об устаревших записях нет.
-- **Upd (после фиксов в tadd-vt):** 21 кейс из разобранных ниже исправлен в `tadd-vt` и стал PASS: SGR `4:x` (6), SGR 21, SGR out-of-range, BCE (7), 1048, DECOM, OSC 1, HTS, TBC (2). Итог: **155 PASS / 22 DIFF* / 0 FAIL**. Таблица категорий ниже отражает срез до фиксов.
+- **160 PASS** — все сравниваемые поля совпали (после нормализации JSON).
+- **17 DIFF*** — все классифицированы в `expected-diffs.json` с `kind` + `why`; `WARN` об устаревших записях нет.
+- **Upd (после S6 reflow):** 5 из 9 resize/reflow-кейсов (`resize_shrink_20x5_to_10x5`, `resize_grow_back_20x5_10x5_20x5`, `resize_wrap_reflow_shrink_to_10`, `resize_height_shrink_to_2`, `resize_wide_reflow_shrink_to_3`) перешли в PASS; в whitelist из resize-темы остались `resize_cursor_clamp_shrink` и `resize_alt_screen_behaviour` (семантика alt/курсора).
+- **Upd (после фиксов в tadd-vt):** 21 кейс из разобранных ниже исправлен в `tadd-vt` и стал PASS: SGR `4:x` (6), SGR 21, SGR out-of-range, BCE (7), 1048, DECOM, OSC 1, HTS, TBC (2). Итог после фиксов паритета: 155 PASS / 22 DIFF*; после S6 reflow — **160 PASS / 17 DIFF* / 0 FAIL**. Таблица категорий ниже отражает срез до фиксов.
 - **0 FAIL** — неклассифицированных расхождений нет; ошибок/падений одного из дамперов нет.
 - **chunk_split: 177/177 кейсов OK на обоих движках** (354 проверки «движок × кейс»: whole == bytewise) — на этом корпусе оба парсера устойчивы к побайтовой подаче (включая UTF-8, CSI/OSC/DCS-последовательности, разрезы escape-последовательностей и многобайтовых символов).
 
@@ -107,7 +108,7 @@ sanguis summary: total=177 pass=155 classified_diff=22 fail=0 chunk_split_ok=177
 
 103 новых кейса в `cases.json` + 9 resize-кейсов = 112 новых имён; старые 65 имён не менялись, whitelist Sanguis-1 расширен (старые 3 записи сохранены).
 
-## 3. Разбор расхождений (срез Sanguis-2: 43 DIFF* до фиксов; после фиксов — 22 DIFF*, 0 FAIL)
+## 3. Разбор расхождений (срез Sanguis-2: 43 DIFF* до фиксов → 22 после фиксов → 17 после S6 reflow)
 
 На момент генерации отчёта все 43 записи были в `expected-diffs.json`; после фиксов в `tadd-vt` whitelist сокращён до 22 (оставшиеся — `pkg/vt superset`, смысловые/API-различия и resize/reflow). Сводка по типам (срез до фиксов):
 
@@ -116,7 +117,7 @@ sanguis summary: total=177 pass=155 classified_diff=22 fail=0 chunk_split_ok=177
 | `pkg/vt superset` | 10 | `dec_line_draw_charset`, `hts_custom_tab_stop`, `combining_grapheme`, `combining_multiple_marks`, `combining_wide_after`, `emoji_zwj_family`, `emoji_skin_tone`, `tbc_clear_all_tabs`, `tbc_clear_single_tab`, `origin_mode_cup` | DEC Special Graphics, HTS/TBC, grapheme clusters (combining/ZWJ/skin-tone), DECOM (?6): `pkg/vt` реализует, `tadd-vt` игнорирует/упрощает. `pkg/vt` = xterm/libghostty. |
 | `tadd-vt lacks BCE` | 7 | `bce_el0_bg`, `bce_el1_bg`, `bce_el2_bg`, `bce_ed0_bg`, `bce_ed2_bg`, `bce_ech_bg`, `bce_rgb_bg_el0` | `pkg/vt` сохраняет текущий bg (включая 256/RGB inline) на стёртых EL/ED/ECH ячейках; `tadd-vt` `blank_cell()` всегда пишет `Cell::blank()` с default bg. |
 | `tadd-vt bug: SGR 4:x underline style off-by-one` | 6 | `sgr_underline_4_1`..`4_4`, `sgr_underline_style_with_color`, `sgr_strike_underline` | `tadd-vt` кладёт subparam `4:x` прямо в `attrs::UNDERLINE_STYLE` (0=single…4=dashed), не вычитая 1; `pkg/vt` даёт Single/Double/Curly/Dotted/Dashed. Нормализовано: `pkg/vt` 4:1..4:4 → 1..4, `tadd-vt` → 2..5. |
-| `tadd-vt no resize reflow (known limitation)` | 4 | `resize_shrink_20x5_to_10x5`, `resize_grow_back_20x5_10x5_20x5`, `resize_wrap_reflow_shrink_to_10`, `resize_wide_reflow_shrink_to_3` | `tadd-vt` resize делает top-left crop + truncate/pad (без reflow); `pkg/vt` пересобирает soft-wrap строки. Это известное ограничение `tadd-vt`, не баг. |
+| `tadd-vt no resize reflow (known limitation)` | 0 (было 4, S6 закрыл) | `resize_shrink_20x5_to_10x5`, `resize_grow_back_20x5_10x5_20x5`, `resize_wrap_reflow_shrink_to_10`, `resize_wide_reflow_shrink_to_3` | **Исправлено в S6:** `tadd-vt` делает reflow primary-экрана по флагам переноса; 4 кейса + `resize_height_shrink_to_2` теперь PASS. Остались `resize_cursor_clamp_shrink` и `resize_alt_screen_behaviour` (alt-экран без reflow, политика курсора) |
 | `tadd-vt resize semantics (known limitation)` | 3 | `resize_height_shrink_to_2`, `resize_cursor_clamp_shrink`, `resize_alt_screen_behaviour` | height shrink: `pkg/vt` держит bottom-anchored viewport и уводит верхние строки в scrollback, `tadd-vt` оставляет верхние и отбрасывает нижние; resize выходит из alt в `tadd-vt` и сохраняет alt в `pkg/vt`. |
 | `response difference: DA1 feature list` | 2 | `resp_da1`, `resp_mixed_queries` | оба отвечают на `CSI c`, но списки возможностей разные: `pkg/vt` `\x1b[?62;22c`, `tadd-vt` `\x1b[?62;1;6;2;18c`. DSR/CPR/kitty в `resp_mixed_queries` совпадают. |
 | `response difference: DA2 feature list` | 1 | `resp_da2` | `CSI > c`: `pkg/vt` `\x1b[>1;10;0c`, `tadd-vt` `\x1b[>0;276;0c`. |
@@ -195,7 +196,7 @@ bash bench.sh 20                                      # perf/memory/startup/FFI 
 | `blood build` (blood-vt, после правки кода) | `ok: built sanguis_blood_vt.main -> sanguis-blood-vt` | 0.12 s (тёплый; в check.sh без изменений — 0.043 s) |
 | `cargo test --release` (rust-dump) | 8 passed; 0 failed | 0.37 s |
 | `cargo build --release` (rust-dump) | `Finished release` | 0.02 s (тёплый); первый — 1.22 s (сборка `tadd-vt` + `unicode-width` + `unicode-segmentation`) |
-| `check.sh` целиком | PASS 155 / DIFF* 22 / FAIL 0; chunk_split 177/177 | 0.61 s (последний прогон, rust_build 0.46 s); 0.24 s тёплый |
+| `check.sh` целиком | PASS 160 / DIFF* 17 / FAIL 0; chunk_split 177/177 | 0.61 s (последний прогон, rust_build 0.46 s); 0.24 s тёплый |
 | прогон `rust-dump` на 177 кейсов | 177 JSONL-строк | 0.003 s (whole), 0.004 s (bytewise) |
 | прогон `blood-vt` на 177 кейсов | 177 JSONL-строк | 0.005 s (whole), 0.006 s (bytewise) |
 | `compare.py` | дифф 177 кейсов + 354 chunk-split проверки | 0.028 s |
@@ -465,7 +466,7 @@ size: ffi-demo/blood-vt-ffi/sanguis_vt.h                         2354 bytes
 
 **Можно ли ставить `pkg/vt` на место `tadd-vt`?** По расширенному харнессу — да, это убедительная замена для ядра экрана: схема теперь шире, а все расхождения либо в пользу `pkg/vt` (xterm-семантика), либо честно объяснены как известные ограничения/API-различия.
 
-- **Что доказано теперь:** на **177 кейсах** (включая 65 старых, 103 новых и 9 resize; сетки 3×1…80×24) `pkg/vt` совпал с `tadd-vt` в **155** случаях; **22** расхождения классифицированы, **0 FAIL** (после исправления в tadd-vt 21 отклонения, найденного пилотом), ошибок/падений `pkg/vt` нет. Сравниваются уже не только `text/cursor/alt`, но и **стили** (RLE по строкам: bold/dim/italic/underline 0..5/strike/reverse/fg/bg в `default|i:N|rgb:RRGGBB`), **ответы** на запросы (DA1/DA2/DSR/CPR/kitty), **scrollback** (длина + хвост из 8 строк), **title**, **cwd**, **size**, а также **chunk-split инвариантность** (177/177 на обоих движках). Покрыты SGR 16/256/truecolor + комбинации + все 4:x, BCE, scroll regions/SU/SD/IL/DL, HTS/TBC, alt 1047/1048/1049 и cursor modes (включая DECOM), OSC 0/1/2/7/133, RIS/DECSTR, wide/CJK/combining/emoji/ZWJ, длинные переносы, C0/C1/REP, DA/DSR/CPR/kitty-запросы, scrollback tail, resize/reflow. `pkg/vt` — pure Blood, `caps: []`, ноль FFI, бинарь 1.37 MB, линкуется только с libc; собирается и проверяется без единой правки кода. Он покрывает заметно больше заявленного (BCE, DEC graphics, HTS/TBC, graphemes, DECOM, reflow, prompt marks, Kitty, tmux -CC, HTML-экспорт, zstd-сжатие scrollback).
+- **Что доказано теперь:** на **177 кейсах** (включая 65 старых, 103 новых и 9 resize; сетки 3×1…80×24) `pkg/vt` совпал с `tadd-vt` в **160** случаях; **17** расхождений классифицированы, **0 FAIL** (после исправления в tadd-vt 21 отклонения по паритету и 5 reflow-кейсов в S6), ошибок/падений `pkg/vt` нет. Сравниваются уже не только `text/cursor/alt`, но и **стили** (RLE по строкам: bold/dim/italic/underline 0..5/strike/reverse/fg/bg в `default|i:N|rgb:RRGGBB`), **ответы** на запросы (DA1/DA2/DSR/CPR/kitty), **scrollback** (длина + хвост из 8 строк), **title**, **cwd**, **size**, а также **chunk-split инвариантность** (177/177 на обоих движках). Покрыты SGR 16/256/truecolor + комбинации + все 4:x, BCE, scroll regions/SU/SD/IL/DL, HTS/TBC, alt 1047/1048/1049 и cursor modes (включая DECOM), OSC 0/1/2/7/133, RIS/DECSTR, wide/CJK/combining/emoji/ZWJ, длинные переносы, C0/C1/REP, DA/DSR/CPR/kitty-запросы, scrollback tail, resize/reflow. `pkg/vt` — pure Blood, `caps: []`, ноль FFI, бинарь 1.37 MB, линкуется только с libc; собирается и проверяется без единой правки кода. Он покрывает заметно больше заявленного (BCE, DEC graphics, HTS/TBC, graphemes, DECOM, reflow, prompt marks, Kitty, tmux -CC, HTML-экспорт, zstd-сжатие scrollback).
 - **Что найдено в `tadd-vt`:** 6 новых багов/отклонений по стилям/метаданным/режимам (SGR 4:x off-by-one, SGR 21, DEC 1048, DECOM, OSC 1, out-of-range SGR) + пробелы BCE/HTS/TBC + семантические расхождения (DA-списки, trailing empty SGR, DECAWM pending-wrap, REP clamp, RIS metadata, OSC 7 raw URI vs path, scrollback_len на alt, resize без reflow/особенности height shrink/alt). Ни один не чинился в `tadd`. **Upd Sanguis-3:** в рабочем дереве `tadd` (S6, uncommitted, `tadd-vt 0.6.0`) появился reflow: `bash sanguis/check.sh` теперь даёт `total=177 pass=160 classified_diff=17 fail=0 chunk_split_ok=177` (rc=0), 5 reflow-кейсов из whitelist стали PASS (`resize_shrink_20x5_to_10x5`, `resize_grow_back_20x5_10x5_20x5`, `resize_wrap_reflow_shrink_to_10`, `resize_height_shrink_to_2`, `resize_wide_reflow_shrink_to_3` — comparer печатает WARN об устаревших записях); оставшиеся resize-диффы — `resize_cursor_clamp_shrink`, `resize_alt_screen_behaviour` и др. Это срез движущегося дерева, финально перепроверить после коммита S6.
 - **Что добавлено в Sanguis-3 (FFI/perf/mouse-key):** (1) `pkg/vt` собран как `cdylib` (`libsanguisvt.so`, 1,319,648 B) с C ABI (`sanguis_eval`/`sanguis_free`/`sanguis_abi_version`, заголовок `sanguis_vt.h`) и вызван из standalone Rust-крейта: **177/177 whole и 177/177 bytewise байт-в-байт совпадают с `blood-vt`**, 7 Rust-тестов + 4 Blood-теста; (2) perf/memory на корпусе N=20: rust-dump 7.0 ms медиана / 7,448 KiB RSS, blood-vt 13.0 ms / 7,524 KiB, rust-caller (через `.so`) 15.0 ms / 7,596 KiB; startup ~1.94–2.14 ms; FFI per-call ~29 µs медиана (JSON-вход/выход + malloc/free); (3) mouse/key: у `tadd-vt`/`tadd` нет mouse-report энкодера (pkg/vt — superset, N/A), key-энкодер живёт в `tadterm/keys.rs` (legacy + частичный Kitty); побайтовый key-parity не мерился. Детали — разделы 7–9.
 - **Что НЕ доказано (границы эксперимента):** побайтовый parity key-кодирования `pkg/vt encode_key` против `tadterm/keys.rs`; Kitty graphics/Unicode placeholders, tmux -CC DCS, расширенные OSC (`OSC 4/9/10/11/12/52/1337/7501…`, clipboard), cold-restore (`restore_lines` ↔ `format_vt`/повторный `feed`), реальные PTY-потоки и fuzz, лимиты scrollback (5000 у `tadd-vt` vs 10000 строк / 1 GiB у `pkg/vt`), **perf/memory на больших потоках/scrollback** (бенч Sanguis-3 — только корпус 177 кейсов + JSON-дамп; feed-throughput отдельно не мерили), 80×24 интерактивная сессия с таймингом. Resize/reflow показывает, что `pkg/vt` функционально полнее, а S6-правки в `tadd` уже дают reflow — политика resize (reflow vs crop) и alt-экран всё ещё требуют решения в адаптере.
@@ -491,7 +492,7 @@ size: ffi-demo/blood-vt-ffi/sanguis_vt.h                         2354 bytes
 export PATH="$HOME/.local/bin:$PATH"   # blood 0.0.23
 cd /home/lain/.hermes/profiles/libraressa/workspace/repos/brev-sanguis/sanguis
 bash check.sh
-# ожидаемо (Sanguis-2, tadd-vt 0.5.0): total=177 pass=155 classified_diff=22 fail=0 chunk_split_ok=177 chunk_split_fail=0
+# ожидаемо (после S6 reflow, tadd-vt 0.7.0): total=177 pass=160 classified_diff=17 fail=0 chunk_split_ok=177 chunk_split_fail=0
 # фактически (Sanguis-3, tadd-vt 0.6.0 S6 uncommitted): total=177 pass=160 classified_diff=17 fail=0 chunk_split_ok=177 (rc=0, 5 WARN устаревших whitelist-записей)
 
 # Sanguis-3 FFI demo:
