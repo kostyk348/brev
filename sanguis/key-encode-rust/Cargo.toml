@@ -1,0 +1,18 @@
+[package]
+name = "sanguis-key-encode-rust"
+version = "0.1.0"
+edition = "2021"
+description = "Rust side of the sanguis key-parity harness: encodes key vectors through tadterm::keys"
+publish = false
+
+# Standalone crate: keep it out of the brev workspace at the repo root.
+[workspace]
+
+[[bin]]
+name = "sanguis-key-encode-rust"
+path = "src/main.rs"
+
+[dependencies]
+# Read-only path dependency on the tadd worktree (tadterm::keys::encode_key_ex).
+tadterm = { path = "/home/lain/.hermes/profiles/forgessa/workspace/repos/tadd/crates/tadterm" }
+winit = "0.30"

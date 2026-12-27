@@ -1,0 +1,60 @@
+{
+  "classes": {
+    "tadterm-api-no-super": {
+      "kind": "API gap: tadterm encode_key_ex has no super modifier",
+      "why": "tadterm::keys::encode_key_ex(logical, text, ctrl, alt, shift, app_cursor, kitty_flags, event_type) has no super-key parameter; pkg/vt KeyMods.super_key is encoded (Kitty mods +8, xterm mods +8). Every vector with mods containing 'super' differs by construction."
+    },
+    "legacy-fkeys-dropped": {
+      "kind": "tadterm bug/gap: legacy F1..F12 encode to nothing",
+      "why": "In legacy mode (kitty_flags == 0) encode_key_ex delegates to encode_key, whose NamedKey match lists Enter/Backspace/Tab/Escape/arrows/Home/End/PgUp/PgDn/Ins/Del/Space and returns None for F1..F12. pkg/vt encodes them (SS3 OP..OS for F1..F4, CSI 15~..24~ for F5..F12, with CSI 1;mod finals when modified). 12 F-keys x 5 modifier sets = 60 vectors."
+    },
+    "legacy-modified-nav": {
+      "kind": "tadterm bug: legacy modified arrows/nav ignore Shift/Ctrl/Alt",
+      "why": "Legacy encode_key ignores modifiers on named arrows/Home/End/PgUp/PgDn/Ins/Del and app-cursor arrows; only Alt prepends ESC. pkg/vt emits xterm CSI modifier forms (CSI 1;2A, CSI 3;5~, CSI 1;3H...) and drops app-cursor when modifiers are present. Includes Ctrl+Alt combos and app-cursor+Ctrl arrows."
+    },
+    "legacy-shift-tab": {
+      "kind": "legacy Shift+Tab: pkg/vt backtab CSI Z, tadterm TAB",
+      "why": "pkg/vt encodes Shift+Tab as '\\x1b[Z'; tadterm encode_key returns '\\t' for Tab regardless of Shift."
+    },
+    "legacy-ctrl-backspace": {
+      "kind": "legacy Ctrl+Backspace: pkg/vt 0x08, tadterm DEL",
+      "why": "pkg/vt sends 0x08 for Ctrl+Backspace (without Alt); tadterm encode_key returns 0x7f for Backspace regardless of Ctrl."
+    },
+    "legacy-ctrl-unmapped": {
+      "kind": "legacy Ctrl+unmapped char: pkg/vt text fallback, tadterm None",
+      "why": "For Ctrl+1 and Ctrl+-, pkg/vt finds no control code and falls back to the printable text ('1', '-'); tadterm ctrl_byte returns None and encode_key returns None when text is not a control char, so the key is dropped."
+    },
+    "kitty-uppercase-key-code": {
+      "kind": "kitty CSI-u code: pkg/vt lowercases 'A' to 97, tadterm sends 65",
+      "why": "pkg/vt maps ASCII uppercase key codepoints to their lowercase base key code before CSI-u (en_kitty_key_code: 'A'(65) -> 'a'(97)); tadterm uses the winit logical character codepoint (65). All vectors with key 'A' under CSI-u paths (DISAMBIGUATE+Ctrl/Alt, REPORT_ALL, ALTERNATE_KEYS+REPORT_ALL, REPORT_TEXT) differ."
+    },
+    "kitty-ctrl-dropped": {
+      "kind": "tadterm bug: kitty path drops Ctrl without DISAMBIGUATE/REPORT_ALL",
+      "why": "When kitty_flags != 0 but neither DISAMBIGUATE nor REPORT_ALL applies, tadterm falls back to encode_key(logical, text, false, false, app_cursor) with ctrl/alt forced false, so Ctrl+a yields 'a' and Ctrl+Space yields ' '. pkg/vt preserves Ctrl (0x01 for Ctrl+a; CSI 32;5u for Ctrl+Space because Space is not a legacy text key). Flags 2/4/16 (without bit0/bit3)."
+    },
+    "kitty-alternate-keys": {
+      "kind": "kitty ALTERNATE_KEYS (bit 2) semantics differ",
+      "why": "pkg/vt only adds the shifted-key field (97:65) when CSI-u is already triggered (e.g. REPORT_ALL|ALTERNATE_KEYS -> '\\x1b[97:65;2u'); with ALTERNATE_KEYS alone pkg/vt stays legacy ('a'/'A'/' '). S7-B's tadterm patch makes bit2 alone force CSI-u ('\\x1b[97;2u', '\\x1b[65;2u', '\\x1b[32;2u') and emits no shifted-key field when combined with REPORT_ALL ('\\x1b[97;2u')."
+    },
+    "kitty-report-all-nav": {
+      "kind": "kitty REPORT_ALL: PUA CSI-u vs legacy arrow/F forms",
+      "why": "With REPORT_ALL (bit 3), tadterm encode_key_ex sends Kitty functional PUA codes for arrows/F-keys (Up -> CSI 57352u, F1 -> CSI 57364u). pkg/vt keeps legacy arrow/tilde/SS3-masquerade forms with modifiers (CSI A, CSI 1;2A, CSI P, CSI 15~)."
+    },
+    "kitty-report-text": {
+      "kind": "kitty REPORT_TEXT (bit 4) unimplemented in tadterm",
+      "why": "pkg/vt with REPORT_ALL|REPORT_TEXT appends the text codepoint field ('\\x1b[97;;97u', '\\x1b[97;2;97u', '\\x1b[32;;32u'); tadterm caps kitty flags at bits 0..3 and ignores bit 4, emitting plain CSI-u without the text field."
+    },
+    "kitty-disambig-special": {
+      "kind": "kitty DISAMBIGUATE unmodified Enter: pkg/vt legacy CR, tadterm CSI 13u",
+      "why": "For unmodified Enter with DISAMBIGUATE (and no REPORT_ALL), pkg/vt's en_kitty_special_handled keeps the legacy byte '\\r' (it only upgrades Enter/Tab/Backspace when REPORT_ALL or when modifiers are held); tadterm emits '\\x1b[13u'. Same rule applies to Tab/Backspace."
+    },
+    "kitty-events-modified-special": {
+      "kind": "kitty EVENT_TYPES modified Enter: pkg/vt CSI-u, tadterm legacy CR",
+      "why": "With EVENT_TYPES alone (no DISAMBIGUATE), pkg/vt upgrades modified Enter/Tab/Backspace to CSI-u ('\\x1b[13;2u', '\\x1b[13;5u') because en_kitty_special_handled treats event_types like disambiguate for modified specials; tadterm only takes the CSI-u path when DISAMBIGUATE/REPORT_ALL/events-triggered ev is set, so it keeps '\\r'."
+    },
+    "kitty-fkey-plain": {
+      "kind": "kitty plain F1: pkg/vt CSI P, tadterm SS3 OP",
+      "why": "With any kitty flag set and F1 pressed without modifiers, pkg/vt's en_kitty_fkey emits '\\x1b[P' (kitty's masquerade of the CSI final form), while tadterm legacy_fkey emits SS3 '\\x1bOP'. Applies to F2..F4 similarly (OQ/OR/OS vs CSI Q/R/S)."
+    }
+  }
+}

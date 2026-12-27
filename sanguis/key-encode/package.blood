@@ -1,0 +1,6 @@
+Package {
+    name: "sanguis_key_encode"
+    version: "0.1.0"
+    entry: "sanguis_key_encode.main"
+    deps: [Dep { name: "vt", source: .Blood }]
+}

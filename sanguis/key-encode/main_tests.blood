@@ -1,0 +1,55 @@
+/// Fixed-case tests for the Blood key encoder wrapper.
+namespace sanguis_key_encode
+
+fn vec(id: str, key: str, mods: str, kitty: u64, event: str) -> KeyVec {
+    KeyVec { id: id.clone(), key: key.clone(), mods: mods.clone(), kitty_flags: kitty, event: event.clone() }
+}
+
+test "legacy printable, modifiers, Enter/Tab/Backspace/Escape" {
+    assert encode_vector(vec("a", "a", "none", 0u64, "press")).hex == "61"
+    assert encode_vector(vec("A", "A", "shift", 0u64, "press")).hex == "41"
+    assert encode_vector(vec("ctrl_c", "a", "ctrl", 0u64, "press")).hex == "01"
+    assert encode_vector(vec("alt_a", "a", "alt", 0u64, "press")).hex == "1b61"
+    assert encode_vector(vec("ctrl_alt_a", "a", "ctrl+alt", 0u64, "press")).hex == "1b01"
+    assert encode_vector(vec("enter", "enter", "none", 0u64, "press")).hex == "0d"
+    assert encode_vector(vec("tab", "tab", "none", 0u64, "press")).hex == "09"
+    assert encode_vector(vec("shift_tab", "tab", "shift", 0u64, "press")).hex == "1b5b5a"
+    assert encode_vector(vec("bs", "backspace", "none", 0u64, "press")).hex == "7f"
+    assert encode_vector(vec("ctrl_bs", "backspace", "ctrl", 0u64, "press")).hex == "08"
+    assert encode_vector(vec("esc", "esc", "none", 0u64, "press")).hex == "1b"
+    assert encode_vector(vec("space", "space", "none", 0u64, "press")).hex == "20"
+}
+
+test "legacy arrows, nav, F-keys, app_cursor" {
+    assert encode_vector(vec("up", "up", "none", 0u64, "press")).hex == "1b5b41"
+    assert encode_vector(vec("up_ctrl", "up", "ctrl", 0u64, "press")).hex == "1b5b313b3541"
+    assert encode_vector(vec("home", "home", "none", 0u64, "press")).hex == "1b5b48"
+    assert encode_vector(vec("pgup_alt", "pageup", "alt", 0u64, "press")).hex == "1b5b353b337e"
+    assert encode_vector(vec("f1", "f1", "none", 0u64, "press")).hex == "1b4f50"
+    assert encode_vector(vec("f5_ctrl", "f5", "ctrl", 0u64, "press")).hex == "1b5b31353b357e"
+    let av = vec("up_app", "up", "none", 0u64, "press")
+    av.app_cursor = true
+    assert encode_vector(av).hex == "1b4f41"
+}
+
+test "kitty flags: disambiguate, events, report_all, report_text" {
+    assert encode_vector(vec("esc_dis", "esc", "none", 1u64, "press")).hex == "1b5b323775"
+    assert encode_vector(vec("a_ctrl_dis", "a", "ctrl", 1u64, "press")).hex == "1b5b39373b3575"
+    assert encode_vector(vec("a_all", "a", "none", 8u64, "press")).hex == "1b5b393775"
+    assert encode_vector(vec("a_ev_rep", "a", "none", 2u64, "repeat")).hex == "1b5b39373b313a3275"
+    assert encode_vector(vec("enter_rel_off", "enter", "none", 1u64, "release")).hex == ""
+    assert encode_vector(vec("a_rel_off", "a", "none", 1u64, "release")).hex == ""
+    assert encode_vector(vec("a_rel_on", "a", "none", 3u64, "release")).hex == "1b5b39373b313a3375"
+    // alternate keys: shift+a with report_all+alternate reports shifted-key 65
+    assert encode_vector(vec("a_altkeys", "a", "shift", 12u64, "press")).hex == "1b5b39373a36353b3275"
+    // report_text: report_all | report_text adds `;;97`
+    assert encode_vector(vec("a_text", "a", "none", 24u64, "press")).hex == "1b5b39373b3b393775"
+}
+
+test "jsonl parser skips empty lines and decodes vectors" {
+    let text = "{\"id\":\"x1\",\"key\":\"a\",\"mods\":\"none\",\"kitty_flags\":0,\"event\":\"press\"}\n\n{\"id\":\"x2\",\"key\":\"up\",\"mods\":\"ctrl\",\"kitty_flags\":0,\"event\":\"press\",\"app_cursor\":true}\n"
+    let vs = parse_vectors(text) ?? []
+    assert vs.len() == 2u64
+    assert vs[0].id == "x1"
+    assert vs[1].app_cursor
+}

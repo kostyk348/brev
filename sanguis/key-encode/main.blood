@@ -1,0 +1,194 @@
+/// sanguis_key_encode — Blood side of the byte-level key-parity harness.
+///
+/// Reads key vectors (one JSON object per line) from a file argument or stdin
+/// (`-` / no argument) and prints `{"id":"...","hex":"..."}` per line, where
+/// `hex` is the lowercase hex of the bytes produced by `vt.encode_key_into`
+/// (pkg/vt 0.1.0).
+///
+/// Vector schema (documented in docs/SANGUIS.md §11):
+///   {id, key, mods, kitty_flags, event[, app_cursor]}
+///   key:   a A 1 space - [ ] | enter tab esc backspace delete insert home end
+///          pageup pagedown up down left right | f1..f12
+///   mods:  "+"-joined subset of shift, ctrl, alt, super (or "none")
+///   event: press | repeat | release
+///
+/// Encoding configuration is fixed for parity: Modes.default() plus optional
+/// app_cursor, KittyFlags.from_bits(kitty_flags), OptionAsAlt.Both (Linux/xterm
+/// Alt-as-Meta so pkg/vt prefixes ESC like tadterm does).
+namespace sanguis_key_encode
+
+@derive(std.Json)
+pub struct KeyVec {
+    pub id: str
+    pub key: str
+    pub mods: str
+    pub kitty_flags: u64
+    pub event: str
+    pub app_cursor: bool = false
+}
+
+@derive(std.Json)
+pub struct KeyOut {
+    pub id: str
+    pub hex: str
+}
+
+pub fn hex_bytes(data: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(data.len() * 2u64)
+    let i = 0u64
+    while i < data.len() {
+        let v = data[i]
+        b.push_byte(std.enc.hex_digit_lower(v.to_u64() >> 4u64))
+        b.push_byte(std.enc.hex_digit_lower(v.to_u64() & 15u64))
+        i += 1u64
+    }
+    b.to_str() ?? ""
+}
+
+/// Printable key -> (Key, text) mapping. `space` is Char(32) with text " ".
+pub fn map_key(k: str) -> (vt.Key, str) {
+    match k {
+        "a" => (.Char(97u32), "a"),
+        "A" => (.Char(65u32), "A"),
+        "1" => (.Char(49u32), "1"),
+        "space" => (.Char(32u32), " "),
+        "-" => (.Char(45u32), "-"),
+        "[" => (.Char(91u32), "["),
+        "]" => (.Char(93u32), "]"),
+        "enter" => (.Enter, ""),
+        "tab" => (.Tab, ""),
+        "esc" => (.Escape, ""),
+        "backspace" => (.Backspace, ""),
+        "delete" => (.Delete, ""),
+        "insert" => (.Insert, ""),
+        "home" => (.Home, ""),
+        "end" => (.End, ""),
+        "pageup" => (.PageUp, ""),
+        "pagedown" => (.PageDown, ""),
+        "up" => (.Up, ""),
+        "down" => (.Down, ""),
+        "left" => (.Left, ""),
+        "right" => (.Right, ""),
+        "f1" => (.F(1u8), ""),
+        "f2" => (.F(2u8), ""),
+        "f3" => (.F(3u8), ""),
+        "f4" => (.F(4u8), ""),
+        "f5" => (.F(5u8), ""),
+        "f6" => (.F(6u8), ""),
+        "f7" => (.F(7u8), ""),
+        "f8" => (.F(8u8), ""),
+        "f9" => (.F(9u8), ""),
+        "f10" => (.F(10u8), ""),
+        "f11" => (.F(11u8), ""),
+        "f12" => (.F(12u8), ""),
+        _ => (.Char(0u32), ""),
+    }
+}
+
+pub fn map_mods(spec: str) -> vt.KeyMods {
+    let m = vt.KeyMods.none()
+    if spec == "none" || spec.len() == 0u64 {
+        return m
+    }
+    for part in std.text.split(spec, "+") {
+        match part {
+            "shift" => { m.shift = true }
+            "ctrl" => { m.ctrl = true }
+            "alt" => { m.alt = true }
+            "super" => { m.super_key = true }
+            _ => {}
+        }
+    }
+    m
+}
+
+pub fn map_action(ev: str) -> vt.KeyAction {
+    match ev {
+        "repeat" => .Repeat,
+        "release" => .Release,
+        _ => .Press,
+    }
+}
+
+/// Modes for parity: Modes.default() with app_cursor toggled through the public
+/// Terminal API (`CSI ? 1 h`), since Modes has private fields sealed to pkg/vt.
+pub fn modes_for(app_cursor: bool) -> vt.Modes {
+    if !app_cursor {
+        return vt.Modes.default()
+    }
+    let t = vt.Terminal.new(1u64, 1u64)
+    t.feed_str("\x1b[?1h")
+    t.modes()
+}
+
+pub fn encode_vector(v: KeyVec) -> KeyOut {
+    let (key, text) = map_key(v.key)
+    let mods = map_mods(v.mods)
+    let action = map_action(v.event)
+    let ev = vt.KeyEvent {
+        key: key,
+        mods: mods,
+        action: action,
+        text: text,
+        shifted_key: Option<u32>.None,
+        base_layout_key: Option<u32>.None,
+    }
+    let modes = modes_for(v.app_cursor)
+    let config = vt.KeyEncodeConfig {
+        modes: modes,
+        kitty: vt.KittyFlags.from_bits(v.kitty_flags.to_u8()),
+        option_as_alt: .Both,
+    }
+    let out = std.bytes.Bytes.new()
+    vt.encode_key_into(ev, config, mut out)
+    KeyOut { id: v.id.clone(), hex: hex_bytes(out.view_of()) }
+}
+
+pub fn parse_vectors(text: str) -> Vec<KeyVec> fails { std.json.Bad } {
+    let out = Vec.new<KeyVec>()
+    for line in std.text.lines(text) {
+        if line.len() == 0u64 {
+            continue
+        }
+        let v = std.json.decode<KeyVec>(line)?
+        out.push(v)
+    }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let arg = std.sys.Env.arg(0)
+    let path = match arg {
+        .Some(p) => p,
+        .None => "-",
+    }
+    try {
+        let text = if path == "-" {
+            let bytes = std.sys.Stdio.read_all_bytes(64u64 * 1024u64 * 1024u64)?
+            bytes.to_str() ?? ""
+        } else {
+            std.sys.Fs.read_text(path)?
+        }
+        let vecs = parse_vectors(text)?
+        let out = ""
+        for v in vecs {
+            let r = encode_vector(v)
+            out.push("${std.json.encode(r)}\n")
+        }
+        std.sys.Stdio.write_out(out)?
+        0
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("sanguis-key-encode: cannot read $path")
+            1
+        }
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("sanguis-key-encode: bad JSON vector in $path")
+            1
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("sanguis-key-encode: $path is not valid UTF-8")
+            1
+        }
+    }
+}
