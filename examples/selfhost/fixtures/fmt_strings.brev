@@ -1,0 +1,6 @@
+a = "".
+b = "a\nb\tc\rd".
+c = "quote: \" slash: \\".
+d = "привет мир".
+e = "percent % and colon :".
+f = "emoji ok: ✓".

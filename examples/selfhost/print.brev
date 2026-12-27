@@ -1,0 +1,20 @@
+# print.brev — CLI around the self-hosted BREV printer (W10).
+# Run from the repository root:
+#   brev run examples/selfhost/print.brev -- examples/fact.brev
+# Prints canonical source for the documented subset (no trailing extra line:
+# byte-identical to `brev fmt` on the covered subset). Without arguments it is
+# a quiet library (main is a no-op), so tests can load it.
+caps(:fs :env).
+
+load("examples/selfhost/tokenizer.brev").
+load("examples/selfhost/parser.brev").
+load("examples/selfhost/printer.brev").
+
+pr_cli_emit_one(path) = pr_cli_emit_result(attempt(\() read(path))).
+pr_cli_emit_result(r) = print(print_program(parse_tokens(tokenize(get("ok" r))))) when has("ok" r).
+pr_cli_emit_result(r) = error("print: " + get("err" r)).
+
+pr_cli_main(argv) = nil when len(argv) = 0.
+pr_cli_main(argv) = pr_cli_emit_one(nth(argv 0)).
+
+pr_cli_main(args()).

@@ -1,0 +1,15 @@
+x = 42.
+f = 1.50.
+s = "hi\nworld".
+b = true.
+n = nil.
+y = x + 2 * 3.
+z = (1 + 2) * 3.
+w = 1 - (2 - 3).
+u = -5.
+v = not b.
+e = f().
+p = Pair(3 4).
+k = :tag.
+q = p:left.
+r = q:x + q:y.

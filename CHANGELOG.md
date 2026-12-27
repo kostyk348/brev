@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.26.0 (W10) — self-hosted принтер (канонический форматтер подмножества), дифф с `brev fmt`, релиз
+
+- **Self-hosted принтер на BREV (`examples/selfhost/printer.brev`, W10).** Чистый модуль без
+  `caps`: `print_program(ast)` принимает AST из `examples/selfhost/parser.brev` (tagged lists) и
+  печатает канонический исходник BREV для задокументированного подмножества; `print_expr(nd)`
+  печатает одно выражение; CLI `examples/selfhost/print.brev FILE` пишет исходник в stdout
+  (как `brev fmt`, без лишнего перевода строки). Канонический вид согласован с Rust `brev fmt`:
+  один элемент на строку, без пустых строк, минимальные скобки, восстановление инфиксных
+  операторов (`or` < `and` < сравнения < `+ -` < `* / %`, унарные `-`/`not`), `if`/`then`/`else`,
+  `cond` с `then`/`else`, лямбды `\(x y) body`, pipe-идиома
+  `xs|filter(p)|map(f)` для `map/filter/reduce/join/split` при subject-образном последнем
+  аргументе, `p:x` → `get(:x p)`, канонические числа и строки, паттерны (`[p | tail]`, `{x y}`,
+  `p | q`), `record` и клаузы с `when`. **48 тестов** в
+  `examples/tests/selfhost_printer_test.brev`: канонический текст, parse→print→reparse с тем же
+  AST, идемпотентность `print(print(x))`, ошибки на неизвестных узлах и round-trip/idempotence
+  на всех 9 фикстурах `fmt_*.brev`. Честные границы: комментарии не сохраняются (парсер их не
+  хранит), аннотация `:any` теряется (её нет в AST), макросы/варианты/контракты/цитата вне
+  подмножества; принтер не добавляет новых синтаксических форм/примитивов.
+- **Дифф-раннер принтера против Rust `brev fmt` (`tests/selfhost_fmt_diff.py`, W10).** Созданы
+  9 фикстур без комментариев `examples/selfhost/fixtures/fmt_*.brev` (basics, patterns, pipes,
+  cond, lambda, records, precedence, strings, mixed). Раннер сравнивает `brev fmt FILE` и
+  `brev run examples/selfhost/print.brev -- FILE` побайтово, проверяет идемпотентность,
+  неизменность Rust-AST после печати и VM == дерево (`BREV_NO_VM=1`): **9/9 фикстур, 88 строк,
+  2025 байт — побайтово совпало 9, 0 расхождений**. На существующем корпусе из 24 файлов
+  подмножества принтер совпадает с `brev fmt` в 21 из 24; оставшиеся 3 (`parser.brev`,
+  `printer.brev`, `tokenizer.brev`) отличаются **только** выброшенной аннотацией `:any`
+  (вне AST) — это названная граница, не ошибка; фикстуры `:any` не используют.
+- **Релиз:** версия 0.26.0 (`Cargo.toml` + `Cargo.lock`), README.md/README.ru.md обновлены
+  (W10, прогресс self-hosting: токенизатор ✅ парсер ✅ принтер ✅; чекера/full-fmt/VM на BREV
+  ещё нет, комментарии не сохраняются), `docs/SELFHOST.md` (принтер, дифф, честные пределы и
+  дорожная карта), `docs/SYNTAX.md` (принтер/канонический subset), `docs/SPEC.md` (W10),
+  `docs/ARCHITECTURE.md` (self-hosting W8–W10), `docs/SCRIPTS.md` (S15, 374 кейса).
+- **Гейты:** `cargo fmt --all`; `cargo test` → `219 core + 11 семантика + 12 embed + 3 REPL +
+  3 limits + 2 pack + 2 ast = 252 passed; 0 failed`; `brev test examples/tests/*.brev` → `374
+  passed (13 файлов)`; `python3 tests/vm_diff.py` → `21 файлов, 0 расхождений` ×3; `brev check
+  examples/*.brev` — диагностики только в `broken.brev`; `brev fmt examples/*.brev --check` →
+  exit 0; `python3 tests/selfhost_diff.py` → `28 файлов, 15183 токенов, 0 расхождений`;
+  `python3 tests/selfhost_parser_diff.py` → `24 файла, 14560 токенов, 730 строк AST (51247
+  символов), 3 пропуска (macro/variant/contract), 0 расхождений, VM == дерево`;
+  `python3 tests/selfhost_fmt_diff.py` → `9 фикстур, 88 строк, 2025 байт, 9 побайтово, 0
+  расхождений`; `brev run engine.brev render` в obeya-studio → exit 0.
+
 ## 0.25.0 (W9) — self-hosted парсер подмножества, `brev ast`, фикс отката VM, релиз
 
 - **Self-hosted парсер на BREV (`examples/selfhost/parser.brev`, W9).** Чистый модуль без

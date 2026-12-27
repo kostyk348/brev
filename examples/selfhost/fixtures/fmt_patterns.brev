@@ -1,0 +1,15 @@
+fact(n) = 1 when n <= 1.
+fact(n) = n * fact(n - 1).
+sign(x) = -1 when x < 0.
+sign(x) = 0 when x = 0.
+sign(x) = 1.
+len2([]) = 0.
+len2([_ | rest]) = 1 + len2(rest).
+first([x | _]) = x.
+kind(0 | 1) = "reset".
+kind(_) = "other".
+pair(x x) = true.
+pair(_ _) = false.
+area({x y}) = x * y.
+nested([[a | as] | rest]) = a.
+empty(_) = nil.

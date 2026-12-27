@@ -1,0 +1,9 @@
+x = 1.
+f(a) = a + 1.
+f(a) = f(a) when a < 0.
+caps(:fs).
+load("lib.brev").
+x = 1 + 2.
+println("one" x).
+list(1 2 3).
+dict("a" 1 "b" 2).

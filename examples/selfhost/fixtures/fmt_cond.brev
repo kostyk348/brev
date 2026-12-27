@@ -1,0 +1,6 @@
+grade(score) = cond score >= 90 then "A" score >= 75 then "B" score >= 60 then "C" else "F".
+verdict(n) = cond n > 0 then "plus" n < 0 then "minus" else "zero".
+one(n) = cond n = 0 then 1.
+safe(a b) = cond b = 0 then nil else a / b.
+f(x) = if x > 0 then x else -x.
+g(x) = if x = 0 then 0 else if x > 0 then 1 else -1.

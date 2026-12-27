@@ -1,0 +1,5 @@
+add = \(x y) x + y.
+zero = \( ) 1.
+apply(f x) = f(x).
+r = map(\(x) x * 2 list(1 2 3)).
+outer = \(a) \(b) a + b.

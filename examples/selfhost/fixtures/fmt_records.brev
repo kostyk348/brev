@@ -1,0 +1,8 @@
+record Point(x y).
+record Range(from to).
+record Empty().
+p = Point(3 4).
+println("x" p:x p:y).
+shift(point delta) = Point(point:x + delta point:y + delta).
+span(r) = r:to - r:from.
+move(p) = Point((get(:x p) + 1) (get(:y p) + 1)).

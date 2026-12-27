@@ -1,0 +1,93 @@
+# selfhost_printer_test.brev — tests for examples/selfhost/printer.brev (W10).
+# Run from the repository root:
+#   brev test examples/tests/selfhost_printer_test.brev
+# The printer consumes the AST from examples/selfhost/parser.brev and renders
+# canonical BREV source; tests cover canonical text, parse→print→reparse
+# round-trip and print idempotence, plus round-trip on every fmt_* fixture.
+caps(:fs).
+
+root = cond exists?("examples/selfhost/printer.brev") then "examples"
+  else cond exists?("../examples/selfhost/printer.brev") then "../examples"
+  else "../../examples".
+load(root + "/selfhost/tokenizer.brev").
+load(root + "/selfhost/parser.brev").
+load(root + "/selfhost/printer.brev").
+
+pb_ast(src) = parse_tokens(tokenize(src)).
+pb_src(src) = print_program(pb_ast(src)).
+pb_rt_ok?(src) = pb_ast(pb_src(src)) = pb_ast(src).
+pb_idem_ok?(src) = pb_src(pb_src(src)) = pb_src(src).
+pb_fixture(name) = root + "/selfhost/fixtures/" + name.
+pb_fixture_rt?(name) = pb_rt_ok?(read(pb_fixture(name))).
+pb_fixture_idem?(name) = pb_idem_ok?(read(pb_fixture(name))).
+
+test_got("printer: empty program", pb_src(""), "").
+test_got("printer: int binding", pb_src("x = 42."), "x = 42.\n").
+test_got("printer: int lexeme is canonicalized", pb_src("x = 007."), "x = 7.\n").
+test_got("printer: float lexeme is canonicalized", pb_src("f = 1.50."), "f = 1.5.\n").
+test_got("printer: whole float keeps .0", pb_src("f = 2.0."), "f = 2.0.\n").
+test_got("printer: string escapes are preserved", pb_src("s = \"a\\nb\"."), "s = \"a\\nb\".\n").
+test_got("printer: bool n nil and key literals",
+  pb_src("b = true.\nn = nil.\nk = :tag."), "b = true.\nn = nil.\nk = :tag.\n").
+test_got("printer: unary minus and not",
+  pb_src("x = -5.\ny = not flag."), "x = -5.\ny = not flag.\n").
+test_got("printer: calls with spaces", pb_src("x = f(a b)."), "x = f(a b).\n").
+test_got("printer: empty call", pb_src("x = f()."), "x = f().\n").
+test_got("printer: commas are dropped", pb_src("x = f(1, 2)."), "x = f(1 2).\n").
+test_got("printer: precedence needs no extra parens", pb_src("x = 1 + 2 * 3."), "x = 1 + 2 * 3.\n").
+test_got("printer: parentheses are kept when needed", pb_src("x = (1 + 2) * 3."), "x = (1 + 2) * 3.\n").
+test_got("printer: subtraction keeps grouping", pb_src("x = 1 - (2 - 3)."), "x = 1 - (2 - 3).\n").
+test_got("printer: non-final infix argument gets parens",
+  pb_src("x = f(1 + 2 3)."), "x = f((1 + 2) 3).\n").
+test_got("printer: pipe idiom is canonical",
+  pb_src("r = reduce(add 0 map(sq filter(even? nums)))."),
+  "r = nums|filter(even?)|map(sq)|reduce(add 0).\n").
+test_got("printer: non-pipe heads stay prefix", pb_src("r = map(f 1)."), "r = map(f 1).\n").
+test_got("printer: pipe operand keeps parens inside division",
+  pb_src("m = reduce(add 0 xs) / len(xs)."),
+  "m = (xs|reduce(add 0)) / len(xs).\n").
+test_got("printer: field access prints canonical get", pb_src("q = p:x."), "q = get(:x p).\n").
+test_got("printer: record declaration", pb_src("record Point(x y).\np = Point(3 4)."),
+  "record Point(x y).\np = Point(3 4).\n").
+test_got("printer: clauses and guards",
+  pb_src("fact(n)=1 when n<=1.\nfact(n)=n*fact(n-1)."),
+  "fact(n) = 1 when n <= 1.\nfact(n) = n * fact(n - 1).\n").
+test_got("printer: patterns canonical spacing",
+  pb_src("len2([_ | rest]) = 1 + len2(rest).\nkind(0|1) = \"reset\".\narea({x y}) = x * y.\nfirst([]) = nil."),
+  "len2([_ | rest]) = 1 + len2(rest).\nkind(0 | 1) = \"reset\".\narea({x y}) = x * y.\nfirst([]) = nil.\n").
+test_got("printer: cond with and without else",
+  pb_src("f(x)=cond x>0 then 1 x<0 then -1 else 0.\ny = cond a then 1."),
+  "f(x) = cond x > 0 then 1 x < 0 then -1 else 0.\ny = cond a then 1.\n").
+test_got("printer: if/then/else", pb_src("f(x) = if x > 0 then x else -x."),
+  "f(x) = if x > 0 then x else -x.\n").
+test_got("printer: lambdas",
+  pb_src("f = \\(x y) x + y.\ng = \\( ) 1."),
+  "f = \\(x y) x + y.\ng = \\() 1.\n").
+test_got("printer: top-level calls", pb_src("caps(:fs).\nload(\"lib.brev\").\nprintln(\"hi\" 1)."),
+  "caps(:fs).\nload(\"lib.brev\").\nprintln(\"hi\" 1).\n").
+test_got("printer: parse-print-reparse keeps the AST",
+  pb_rt_ok?("f(x) = cond x > 0 then (x + 1) * 2 else x|filter(even?)|map(sq).\nrecord P(x y).\ng([a | rest] 0 | 1) = a when a < 10.\n"), true).
+test_got("printer: printing is idempotent",
+  pb_idem_ok?("f(x) = cond x > 0 then (x + 1) * 2 else x|filter(even?)|map(sq).\nrecord P(x y).\ng([a | rest] 0 | 1) = a when a < 10.\n"), true).
+test_got("printer: unknown node tag is an error",
+  has("err" attempt(\() print_program(list("bogus" 1)))), true).
+test_got("printer: non-program root is an error",
+  has("err" attempt(\() print_program(list("bind" "x" list("int" "1"))))), true).
+test_got("printer: fixture fmt_basics round-trips", pb_fixture_rt?("fmt_basics.brev"), true).
+test_got("printer: fixture fmt_patterns round-trips", pb_fixture_rt?("fmt_patterns.brev"), true).
+test_got("printer: fixture fmt_pipes round-trips", pb_fixture_rt?("fmt_pipes.brev"), true).
+test_got("printer: fixture fmt_cond round-trips", pb_fixture_rt?("fmt_cond.brev"), true).
+test_got("printer: fixture fmt_lambda round-trips", pb_fixture_rt?("fmt_lambda.brev"), true).
+test_got("printer: fixture fmt_records round-trips", pb_fixture_rt?("fmt_records.brev"), true).
+test_got("printer: fixture fmt_precedence round-trips", pb_fixture_rt?("fmt_precedence.brev"), true).
+test_got("printer: fixture fmt_strings round-trips", pb_fixture_rt?("fmt_strings.brev"), true).
+test_got("printer: fixture fmt_mixed round-trips", pb_fixture_rt?("fmt_mixed.brev"), true).
+test_got("printer: fixture fmt_basics is idempotent", pb_fixture_idem?("fmt_basics.brev"), true).
+test_got("printer: fixture fmt_patterns is idempotent", pb_fixture_idem?("fmt_patterns.brev"), true).
+test_got("printer: fixture fmt_pipes is idempotent", pb_fixture_idem?("fmt_pipes.brev"), true).
+test_got("printer: fixture fmt_cond is idempotent", pb_fixture_idem?("fmt_cond.brev"), true).
+test_got("printer: fixture fmt_lambda is idempotent", pb_fixture_idem?("fmt_lambda.brev"), true).
+test_got("printer: fixture fmt_records is idempotent", pb_fixture_idem?("fmt_records.brev"), true).
+test_got("printer: fixture fmt_precedence is idempotent", pb_fixture_idem?("fmt_precedence.brev"), true).
+test_got("printer: fixture fmt_strings is idempotent", pb_fixture_idem?("fmt_strings.brev"), true).
+test_got("printer: fixture fmt_mixed is idempotent", pb_fixture_idem?("fmt_mixed.brev"), true).

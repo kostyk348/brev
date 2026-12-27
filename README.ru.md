@@ -169,7 +169,7 @@ extern void        brev_free(char *text);
 Реальный прогон из C (`examples/embed.c`, сборка `cc … -lbrev`):
 
 ```
-brev version: 0.25.0
+brev version: 0.26.0
 program 0: {"ok":true,"value":"5050"}
 program 1: {"ok":true,"value":"7"}                       ← записи работают через ABI
 program 2: {"ok":false,"error":"clause is not terminated: expected `.`, found Eof","kind":"parse","line":1}
@@ -331,7 +331,7 @@ checks|map(line).
 Канонический разделитель пути — `/`: `glob`, `dirname`, `basename` и `path_join` принимают и `\`,
 но возвращают `/`, поэтому один скрипт работает и на Linux, и на Windows.
 
-## Что вошло с 0.20: волны W1–W9 (0.25.0)
+## Что вошло с 0.20: волны W1–W10 (0.26.0)
 
 - **W1** — `brev test` в языке; `check` следует за `load()`; `fmt --check` каноничен на всех
   примерах; perf P2 (inline-кеш вызова, суперинструкции): 2.28× на пайплайне, 1.57× на `fib`.
@@ -385,10 +385,26 @@ checks|map(line).
   измерено). Исправлен баг байткод-VM: runtime-ошибка откатывалась на дерево на каждом
   уровне вложенности (теперь откат только на `E-UNBOUND` и под флагом `in_fallback`);
   версия 0.25.0.
+- **W10** — self-hosted **принтер / канонический форматтер подмножества** на BREV
+  (`examples/selfhost/printer.brev` + CLI `print.brev`): `print_program(ast)` берёт AST
+  W9-парсера и печатает канонический исходник BREV, согласованный с Rust `brev fmt` (один
+  элемент на строку, минимальные скобки, инфиксные приоритеты, `if`/`cond`, `\(x) body`,
+  pipe-идиома для `map/filter/reduce/join/split`, `p:x` → `get(:x p)`, канонические
+  числа/строки, паттерны, `record`, `when`); `print_expr(nd)` печатает одно выражение.
+  **48 кейсов** в `examples/tests/selfhost_printer_test.brev` (канонический текст,
+  parse→print→reparse с тем же AST, идемпотентность печати). Новый дифф-раннер
+  `tests/selfhost_fmt_diff.py` сравнивает принтер с `brev fmt` на **9 фикстурах без
+  комментариев** (`examples/selfhost/fixtures/fmt_*.brev`): **88 строк, 2025 байт, 9/9
+  побайтово, 0 расхождений**, VM == дерево, проверены идемпотентность и сохранность Rust-AST.
+  Ноль новых синтаксических форм/встроенных функций. Честные границы: комментарии не
+  сохраняются (парсер их отбрасывает), аннотации `:any` нет в AST (3 существующих
+  selfhost-файла отличаются от `brev fmt` только этой аннотацией; 21/24 файла подмножества
+  совпадают), макросы/варианты/контракты/цитата вне подмножества. По-прежнему **нет**
+  self-hosted чекера/full-fmt/VM; версия 0.26.0.
 
 Модули лежат в `examples/lib` (`str`, `list`, `map`, `math`, `test`, `fmt`) и подключаются
 обычным `load("lib/stats.brev")`. Self-hosting код лежит в `examples/selfhost/` —
-токенизатор (W8) и парсер подмножества (W9); см. `docs/SELFHOST.md`.
+токенизатор (W8), парсер подмножества (W9) и принтер (W10); см. `docs/SELFHOST.md`.
 
 ## Пруфы
 
@@ -398,7 +414,7 @@ rustc 1.99.0, release. CI гоняет тот же набор на `ubuntu-lates
 | Утверждение | Доказательство |
 |---|---|
 | 252 тестов зелёные | `cargo test` → `219 core + 11 семантика + 12 embed + 3 REPL + 3 limits + 2 pack + 2 ast = 252 passed; 0 failed` |
-| тест-фреймворк в языке | `target/release/brev test examples/tests/*.brev` → `total: 326 passed, 0 failed (12 file(s))` |
+| тест-фреймворк в языке | `target/release/brev test examples/tests/*.brev` → `total: 374 passed, 0 failed (13 file(s))` |
 | рост кучи ограничен и падает чисто | `brev eval --max-alloc 4096 'grow(s) = grow(s + s). grow("x").'` → `E-LIMIT: memory budget exceeded: 4094 + 4096 byte(s) > cap 4096 bytes`, exit 1; `grow(xs) = grow(push(xs "x")). grow(list()).` даёт `E-LIMIT` и на дереве, и на VM; `attempt` не ловит; `--max-alloc 0` и `--max-alloc 1048576` перекрывают `BREV_MAX_ALLOC=4096`; `BrevCtx.max_alloc` делает то же из C |
 | eikon-скрипты работают на хуках хоста | 5 скриптов в `examples/scripts/` (`eikon_init`, `fstab_gen`, `generations`, `proc_view`, `net_conf`) + фикстуры; 79 кейсов в `examples/tests/eikon_scripts_test.brev`; каждый даёт одинаковый вывод с `BREV_NO_VM=1`; `brev_eval_ctx` с виртуальной ФС исполняет `eikon_init.brev` из Rust (и C ABI) |
 | REPL переживает плохой ввод | pipe-сессия: `1 / 0.` → `E-RUNTIME`, `bad = ).` → `E-READ`, `z = upper(42).` → `[check E-TYPE:1] repl`, прежние `x`/`y` считаются, exit 0 (3 интеграционных теста) |
@@ -417,8 +433,9 @@ rustc 1.99.0, release. CI гоняет тот же набор на `ubuntu-lates
 | VM быстрее там, где надо | `python3 tests/vm_bench.py` → 1.51× на `sum_to(200000)`, 1.24× на `fib(22)`; после W1 P2: 2.28× пайплайн, 1.57× `fib(22)` |
 | собранный файл работает без модулей | `brev pack examples/modules_demo.brev -o demo.brev` → `packed demo.brev: 11 line(s), no load(...) left`; stdout исходника и сборки байт-в-байт совпадает на VM и `BREV_NO_VM=1`; multi-module round-trip в CLI-тесте `pack` ещё и удаляет все модули перед запуском собранного файла |
 | pack падает чисто | цикл → `E-PACK: cycle in load(): …a.brev -> …b.brev -> …a.brev`, exit 1; нет модуля → `cannot load module`, exit 1; нет аргумента → `pack: missing <ENTRY.brev>`, exit 2; `load().` → разбор `E-PACK` |
-| самодельный токенизатор совпадает с Rust-лексером | `brev tokens --lex` (Rust) против `brev run examples/selfhost/tokenize.brev -- FILE` (BREV): `python3 tests/selfhost_diff.py` → 24 файла, 6133 токена, 0 расхождений; 24 кейса в `examples/tests/selfhost_tokenizer_test.brev`; честные пределы в `docs/SELFHOST.md` |
-| самодельный парсер совпадает с `brev ast` | Rust `brev ast FILE` против `brev run examples/selfhost/parse.brev -- FILE` (BREV): `python3 tests/selfhost_parser_diff.py` → 22 файла, 12200 токенов, 609 элементов AST (42504 символа), 0 расхождений, VM == дерево, 3 пропуска с причиной (`item macro`, `item variant`, `item contract`); 42 кейса в `examples/tests/selfhost_parser_test.brev`; parser.brev проходит `check` и разбирает свой исходник (63.46 МиБ min `--max-alloc` из 64 МиБ) |
+| самодельный токенизатор совпадает с Rust-лексером | `brev tokens --lex` (Rust) против `brev run examples/selfhost/tokenize.brev -- FILE` (BREV): `python3 tests/selfhost_diff.py` → 28 файлов, 15183 токена, 0 расхождений; 24 кейса в `examples/tests/selfhost_tokenizer_test.brev`; честные пределы в `docs/SELFHOST.md` |
+| самодельный парсер совпадает с `brev ast` | Rust `brev ast FILE` против `brev run examples/selfhost/parse.brev -- FILE` (BREV): `python3 tests/selfhost_parser_diff.py` → 24 файла, 14560 токенов, 730 элементов AST (51247 символов), 0 расхождений, VM == дерево, 3 пропуска с причиной (`item macro`, `item variant`, `item contract`); 42 кейса в `examples/tests/selfhost_parser_test.brev`; parser.brev проходит `check` и разбирает свой исходник (63.46 МиБ min `--max-alloc` из 64 МиБ) |
+| самодельный принтер совпадает с `brev fmt` | Rust `brev fmt FILE` против `brev run examples/selfhost/print.brev -- FILE` (BREV): `python3 tests/selfhost_fmt_diff.py` → 9 фикстур без комментариев, 88 строк, 2025 байт, 9/9 побайтово, 0 расхождений, VM == дерево, проверены идемпотентность и сохранность Rust-AST; 48 кейсов в `examples/tests/selfhost_printer_test.brev`; комментарии и аннотации `:any` не сохраняются (честные пределы в `docs/SELFHOST.md`) |
 | LSP отвечает реальной сессии | скриптовый прогон stdio: `initialize` → capabilities, `didOpen` битого файла → 2 × `E-TYPE` (строки 0 и 1), чистый файл → `[]`, завершение → `null`, exit 0 |
 | `check --types` ловит настоящие ошибки | файл с `"текст" + 5`, `upper(42)`, `len(3)`, `map(1 …)`, `"x" - 1`, `if 5 then …` → 6 × `E-TYPE` |
 | `check` (строгие типы) не даёт ложных | `brev check examples/*.brev` → диагностики только в `broken.brev`; `health.brev` из tools чист |
@@ -494,11 +511,13 @@ rustc 1.99.0, release. CI гоняет тот же набор на `ubuntu-lates
   (W7/W8 сознательно не выдумывали синтаксис пакетов). `brev pack` — бандлер модулей в один файл,
   а не пакетная система: он встраивает только литеральные верхнеуровневые `load("…")` — вычисляемые
   пути, условные загрузки и динамический `load(expr)` остаются рантаймовыми и `pack` их отклоняет.
-  Self-hosting эксперимент — теперь **токенизатор (W8) и парсер подмножества (W9)** на BREV, а не
-  компилятор на BREV: чекера/fmt/VM на BREV ещё нет, парсер не разбирает макросы/варианты/контракты/
-  цитату, идентификаторы только ASCII, изменяемых коллекций/строк по-прежнему нет (парсер передаёт
-  токены аргументами и использует `reduce`-драйвер; его собственный исходник требует 63.46 МиБ из
-  дефолтного бюджета 64 МиБ, то есть большие файлы упрутся в `E-LIMIT`). Подробно — `docs/SELFHOST.md`.
+  Self-hosting эксперимент — теперь **токенизатор (W8), парсер подмножества (W9) и принтер/
+  канонический форматтер подмножества (W10)** на BREV, а не компилятор на BREV: чекера/
+  full-fmt/VM на BREV ещё нет, комментарии и аннотации `:any` не сохраняются, парсер не
+  разбирает макросы/варианты/контракты/цитату, идентификаторы только ASCII, изменяемых
+  коллекций/строк по-прежнему нет (парсер передаёт токены аргументами и использует
+  `reduce`-драйвер; его собственный исходник требует 63.46 МиБ из дефолтного бюджета 64 МиБ,
+  то есть большие файлы упрутся в `E-LIMIT`). Подробно — `docs/SELFHOST.md`.
 - **REPL — обычный stdin**: нет редактирования строки, истории и автодополнения; многострочное
   определение отправляется пустой строкой, накопленный к EOF буфер исполняется один раз перед
   выходом.
@@ -522,8 +541,8 @@ rustc 1.99.0, release. CI гоняет тот же набор на `ubuntu-lates
   CLI её ставит, голый `brev_eval` — нет.
 - **Пока нет**: AOT-кодогенерации, инкрементального embedding-образа, внутриязыковых
   потоков/каналов, пакетов/манифестов, гигиенических макросов, GC (бюджет аллокаций — не сборщик
-  мусора), изменяемых коллекций/строк и self-hosted чекера/fmt/VM (есть токенизатор и парсер
-  подмножества).
+  мусора), изменяемых коллекций/строк и self-hosted чекера/full-fmt/VM (есть токенизатор,
+  парсер подмножества и принтер подмножества).
 - Python не заменяется целиком: нет мало-мальски полной стандартной библиотеки и экосистемы.
   Заменяется клей для файлов, текста и JSON — то, где раньше был shell-скрипт или однострочник
   на Python.
@@ -555,9 +574,14 @@ rustc 1.99.0, release. CI гоняет тот же набор на `ubuntu-lates
   AST/0 расхождений, 3 пропуска с причиной, VM == дерево), ноль новых синтаксических форм
   (mutable-буферы для этого масштаба не понадобились), фикс отката VM на runtime-ошибках,
   релиз 0.25.0; по-прежнему **нет** self-hosted чекера/fmt/VM и манифеста пакетов
-- [ ] **W10 (предложение)** изменяемые буферы/строки (или арены) для масштаба self-hosting,
-  покрытие парсера макросами/вариантами/контрактами, чекер/fmt на BREV, манифест пакетов
-  только с письменной спекой
+- [x] **W10** self-hosted принтер/канонический форматтер подмножества на BREV (48 кейсов),
+  дифф-раннер с `brev fmt` на 9 фикстурах без комментариев (88 строк/2025 байт/9 побайтово/
+  0 расхождений, VM == дерево, идемпотентность + AST round-trip), документация/дорожная карта
+  обновлены (токенизатор ✅ парсер ✅ принтер ✅, чекера/full-fmt/VM нет, комментарии/`:any` не
+  сохраняются), релиз 0.26.0; манифеста пакетов по-прежнему **нет**
+- [ ] **W11 (предложение)** изменяемые буферы/строки (или арены) для масштаба self-hosting,
+  покрытие парсера макросами/вариантами/контрактами, чекер/full-fmt/VM на BREV, манифест
+  пакетов только с письменной спекой
 
 ## Файлы
 

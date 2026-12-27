@@ -14,16 +14,19 @@
 Отдельно W8 добавляет **24 кейса** self-hosted токенизатора
 (`examples/tests/selfhost_tokenizer_test.brev`, `examples/selfhost/`, `docs/SELFHOST.md`),
 а W9 — **42 кейса** self-hosted парсера подмножества (`examples/tests/selfhost_parser_test.brev`,
-`examples/selfhost/parser.brev`, `examples/selfhost/parse.brev`).
+`examples/selfhost/parser.brev`, `examples/selfhost/parse.brev`), W10 — **48 кейсов**
+self-hosted принтера (`examples/tests/selfhost_printer_test.brev`,
+`examples/selfhost/printer.brev`, `examples/selfhost/print.brev`, `tests/selfhost_fmt_diff.py`).
 
 ```
 brev test examples/tests/scripts_test.brev            # 80 passed
 brev test examples/tests/eikon_scripts_test.brev      # 79 passed
 brev test examples/tests/selfhost_tokenizer_test.brev # 24 passed
 brev test examples/tests/selfhost_parser_test.brev    # 42 passed
+brev test examples/tests/selfhost_printer_test.brev   # 48 passed
 brev test examples/tests/scripts_test.brev --json     # машиночитаемый отчёт
 brev test examples/tests/scripts_test.brev --filter fs_sweep
-cargo build --release && ./target/release/brev test examples/tests/*.brev  # 326 passed
+cargo build --release && ./target/release/brev test examples/tests/*.brev  # 374 passed (13 файлов)
 ```
 
 ## Сводка
@@ -333,6 +336,24 @@ brev ast examples/macros.brev   # E-AST: ... outside AST subset: item `macro`
   разбирает свой исходник в дефолтном бюджете 64 МиБ (минимум 63.46 МиБ) — запас мал, это
   названная граница; изменяемые буферы/GC всё ещё в списке следующих волн.
 - CLI-тесты `ast` — `crates/brev-cli/tests/ast.rs` (2 теста: s-expr и отказ/exit 2).
+
+### S15. Self-hosted принтер подмножества (W10)
+
+```bash
+# печать канонического исходника из AST (как `brev fmt` на подмножестве)
+brev run examples/selfhost/print.brev -- examples/fact.brev
+# 48 кейсов: точный текст, parse→print→reparse с тем же AST, идемпотентность
+brev test examples/tests/selfhost_printer_test.brev
+# дифф с Rust `brev fmt`: 9 фикстур без комментариев, 88 строк, 2025 байт,
+# 9/9 побайтово, 0 расхождений; VM == дерево; идемпотентность + Rust-AST
+python3 tests/selfhost_fmt_diff.py
+```
+- Фикстуры: `examples/selfhost/fixtures/fmt_*.brev` (basics, patterns, pipes, cond, lambda,
+  records, precedence, strings, mixed) — без комментариев, потому что парсер W9 их не хранит.
+- Честные границы: комментарии и аннотации `:any` не сохраняются (на корпусе 24 файлов
+  подмножества принтер совпадает с `brev fmt` в 21/24, остальные 3 — только из-за `:any`);
+  канонический вид намеренно не сохраняет разбиение строк и нормализует префиксный конвейер
+  в pipe-идиому; полного `fmt`/чекера/VM на BREV по-прежнему нет.
 
 ## Фикстуры
 
