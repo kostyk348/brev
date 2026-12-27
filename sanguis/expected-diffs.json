@@ -1,37 +1,5 @@
 {
   "cases": {
-    "alt_1048_save_restore_cursor": {
-      "kind": "tadd-vt bug: DEC mode 1048 ignored",
-      "why": "pkg/vt implements 1048h/l as save/restore cursor (xterm); tadd-vt's apply_dec_mode has no 1048 arm, so the cursor is not saved/restored and 'Y' overwrites at the moved position (text 'main\\n\\nxY' vs blood 'main\\n  Y\\nx')."
-    },
-    "bce_ech_bg": {
-      "kind": "tadd-vt lacks BCE",
-      "why": "pkg/vt implements background color erase (BCE): erased cells keep the current pen background (or inline bg palette/RGB cell). tadd-vt blank_cell() always writes Cell::blank() (default bg, default attrs), so erased areas lose the background color."
-    },
-    "bce_ed0_bg": {
-      "kind": "tadd-vt lacks BCE",
-      "why": "pkg/vt implements background color erase (BCE): erased cells keep the current pen background (or inline bg palette/RGB cell). tadd-vt blank_cell() always writes Cell::blank() (default bg, default attrs), so erased areas lose the background color."
-    },
-    "bce_ed2_bg": {
-      "kind": "tadd-vt lacks BCE",
-      "why": "pkg/vt implements background color erase (BCE): erased cells keep the current pen background (or inline bg palette/RGB cell). tadd-vt blank_cell() always writes Cell::blank() (default bg, default attrs), so erased areas lose the background color."
-    },
-    "bce_el0_bg": {
-      "kind": "tadd-vt lacks BCE",
-      "why": "pkg/vt implements background color erase (BCE): erased cells keep the current pen background (or inline bg palette/RGB cell). tadd-vt blank_cell() always writes Cell::blank() (default bg, default attrs), so erased areas lose the background color."
-    },
-    "bce_el1_bg": {
-      "kind": "tadd-vt lacks BCE",
-      "why": "pkg/vt implements background color erase (BCE): erased cells keep the current pen background (or inline bg palette/RGB cell). tadd-vt blank_cell() always writes Cell::blank() (default bg, default attrs), so erased areas lose the background color."
-    },
-    "bce_el2_bg": {
-      "kind": "tadd-vt lacks BCE",
-      "why": "pkg/vt implements background color erase (BCE): erased cells keep the current pen background (or inline bg palette/RGB cell). tadd-vt blank_cell() always writes Cell::blank() (default bg, default attrs), so erased areas lose the background color."
-    },
-    "bce_rgb_bg_el0": {
-      "kind": "tadd-vt lacks BCE",
-      "why": "pkg/vt implements background color erase (BCE): erased cells keep the current pen background (or inline bg palette/RGB cell). tadd-vt blank_cell() always writes Cell::blank() (default bg, default attrs), so erased areas lose the background color."
-    },
     "combining_grapheme": {
       "kind": "pkg/vt superset",
       "why": "pkg/vt stores grapheme clusters, so row_text keeps the combining acute ('e\\u0301x'); tadd-vt drops zero-width characters ('ignored in v0', lib.rs put_char w==0) and shows 'ex'. Same visual glyph."
@@ -59,18 +27,6 @@
     "emoji_zwj_family": {
       "kind": "pkg/vt superset",
       "why": "pkg/vt treats the ZWJ family emoji as one grapheme cluster of width 2 (cursor 3 for family+x); tadd-vt drops U+200D as zero-width and lays out three separate emoji cells (cursor 7, text loses the ZWJ)."
-    },
-    "hts_custom_tab_stop": {
-      "kind": "pkg/vt superset",
-      "why": "pkg/vt implements HTS (ESC H) custom tab stops; tadd-vt has fixed 8-column tab stops and ignores HTS. pkg/vt gives 'a   b' (cursor 5), tadd-vt 'a       b' (cursor 9). pkg/vt follows xterm."
-    },
-    "origin_mode_cup": {
-      "kind": "pkg/vt superset",
-      "why": "pkg/vt implements DECOM (CSI ?6h) origin mode: CUP addresses relative to the scroll region (X at row 2 = index 1). tadd-vt ignores mode 6 and places X at absolute row 0."
-    },
-    "osc1_sets_title_tadd": {
-      "kind": "tadd-vt deviation: OSC 1 sets window title",
-      "why": "xterm OSC 1 sets only the icon title; pkg/vt keeps title='' and icon_title='ICON'. tadd-vt dispatch_osc maps \"0\" | \"1\" | \"2\" all to self.title, so title becomes 'ICON'."
     },
     "osc7_cwd_file_uri": {
       "kind": "API shape: OSC 7 cwd raw URI vs path",
@@ -128,49 +84,9 @@
       "kind": "API difference: scrollback_len on alt screen",
       "why": "At the end of the case the alt screen is active after one primary line scrolled off. pkg/vt Terminal.scrollback_len() returns 0 while the alternate screen is active; tadd-vt Screen::scrollback_len() still reports the saved primary scrollback (len=1, tail=['one'])."
     },
-    "sgr_21_double_underline": {
-      "kind": "tadd-vt deviation: SGR 21",
-      "why": "pkg/vt implements SGR 21 as double underline (xterm/libghostty); tadd-vt's SGR 21 only clears BOLD and sets no underline, so the cell has underline=0 instead of 2."
-    },
     "sgr_empty_params_trailing": {
       "kind": "semantic difference: trailing empty SGR parameter",
       "why": "For `CSI 31;m` pkg/vt drops a single trailing empty parameter (libghostty rule) so red stays; tadd-vt parses the empty trailing group as SGR 0 and resets the pen to default."
-    },
-    "sgr_out_of_range_values": {
-      "kind": "tadd-vt deviation: out-of-range/malformed SGR colors",
-      "why": "For 38;2;999;888;777 and 48;5;300 tadd-vt casts values to u8 (wraps to rgb:e77809 / i:44) while pkg/vt clamps to 255 (rgb:ffffff / i:255); for malformed 38;9 pkg/vt consumes only 38 and applies the following 9 as SGR 9 (strike), while tadd-vt consumes both 38 and 9 as one malformed extended-color sequence."
-    },
-    "sgr_strike_underline": {
-      "kind": "tadd-vt bug: SGR 4:x underline style off-by-one",
-      "why": "tadd-vt stores the SGR 4:x subparameter directly as attrs::UNDERLINE_STYLE (0=single,1=double,2=curly,3=dotted,4=dashed) without subtracting 1; pkg/vt maps 4:1..4:5 to Single/Double/Curly/Dotted/Dashed (0..5). Observed normalized underline: pkg/vt 4:1..4:4 -> 1..4, tadd-vt -> 2..5."
-    },
-    "sgr_underline_4_1": {
-      "kind": "tadd-vt bug: SGR 4:x underline style off-by-one",
-      "why": "tadd-vt stores the SGR 4:x subparameter directly as attrs::UNDERLINE_STYLE (0=single,1=double,2=curly,3=dotted,4=dashed) without subtracting 1; pkg/vt maps 4:1..4:5 to Single/Double/Curly/Dotted/Dashed (0..5). Observed normalized underline: pkg/vt 4:1..4:4 -> 1..4, tadd-vt -> 2..5."
-    },
-    "sgr_underline_4_2": {
-      "kind": "tadd-vt bug: SGR 4:x underline style off-by-one",
-      "why": "tadd-vt stores the SGR 4:x subparameter directly as attrs::UNDERLINE_STYLE (0=single,1=double,2=curly,3=dotted,4=dashed) without subtracting 1; pkg/vt maps 4:1..4:5 to Single/Double/Curly/Dotted/Dashed (0..5). Observed normalized underline: pkg/vt 4:1..4:4 -> 1..4, tadd-vt -> 2..5."
-    },
-    "sgr_underline_4_3": {
-      "kind": "tadd-vt bug: SGR 4:x underline style off-by-one",
-      "why": "tadd-vt stores the SGR 4:x subparameter directly as attrs::UNDERLINE_STYLE (0=single,1=double,2=curly,3=dotted,4=dashed) without subtracting 1; pkg/vt maps 4:1..4:5 to Single/Double/Curly/Dotted/Dashed (0..5). Observed normalized underline: pkg/vt 4:1..4:4 -> 1..4, tadd-vt -> 2..5."
-    },
-    "sgr_underline_4_4": {
-      "kind": "tadd-vt bug: SGR 4:x underline style off-by-one",
-      "why": "tadd-vt stores the SGR 4:x subparameter directly as attrs::UNDERLINE_STYLE (0=single,1=double,2=curly,3=dotted,4=dashed) without subtracting 1; pkg/vt maps 4:1..4:5 to Single/Double/Curly/Dotted/Dashed (0..5). Observed normalized underline: pkg/vt 4:1..4:4 -> 1..4, tadd-vt -> 2..5."
-    },
-    "sgr_underline_style_with_color": {
-      "kind": "tadd-vt bug: SGR 4:x underline style off-by-one",
-      "why": "tadd-vt stores the SGR 4:x subparameter directly as attrs::UNDERLINE_STYLE (0=single,1=double,2=curly,3=dotted,4=dashed) without subtracting 1; pkg/vt maps 4:1..4:5 to Single/Double/Curly/Dotted/Dashed (0..5). Observed normalized underline: pkg/vt 4:1..4:4 -> 1..4, tadd-vt -> 2..5."
-    },
-    "tbc_clear_all_tabs": {
-      "kind": "pkg/vt superset",
-      "why": "pkg/vt implements TBC (CSI 3 g clears all tab stops, CSI 0 g clears one); tadd-vt ignores CSI g and keeps its fixed 8-column tab stops."
-    },
-    "tbc_clear_single_tab": {
-      "kind": "pkg/vt superset",
-      "why": "pkg/vt implements CSI 0 g (clear tab stop at cursor column): after clearing col 8 the tab lands on col 16; tadd-vt ignores TBC and lands on col 8."
     }
   }
 }

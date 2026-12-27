@@ -20,7 +20,7 @@
 | `rust-dump/` | standalone Rust-крейт: гоняет корпус через `tadd-vt::Screen` и печатает JSONL (эталон) |
 | `blood-vt/` | Blood-пакет (`blood pkg add vt`): гоняет тот же корпус через `vt.Terminal` (`pkg/vt 0.1.0`) и печатает тот же JSONL |
 | `compare.py` | comparer на python3: PASS / DIFF* (классифицировано) / FAIL + chunk-split проверка, коды выхода |
-| `expected-diffs.json` | whitelist 43 ожидаемых расхождений с типом и обоснованием |
+| `expected-diffs.json` | whitelist 22 ожидаемых расхождений с типом и обоснованием |
 | `check.sh` | одну команду: собрать оба, слить корпуса, прогнать whole+bytewise, сравнить, напечатать тайминги/размеры бинарей |
 | `tadd-probe/` | Blood-клиент к живому `tadd`-демону по Unix-сокету (`ping` + `world.get`), только `std`, без FFI |
 | `docs/SANGUIS.md` | этот отчёт |
@@ -75,12 +75,13 @@
 `bash sanguis/check.sh` → rc=0, полная сводка:
 
 ```
-sanguis summary: total=177 pass=134 classified_diff=43 fail=0 chunk_split_ok=177 chunk_split_fail=0
+sanguis summary: total=177 pass=155 classified_diff=22 fail=0 chunk_split_ok=177 chunk_split_fail=0
 ```
 
 - **177 кейсов** = `corpus/cases.json` 168 (старые 65 сохранены по именам + 103 новых) + `corpus/resize-cases.json` 9.
-- **134 PASS** — все сравниваемые поля совпали (после нормализации JSON).
-- **43 DIFF*** — все классифицированы в `expected-diffs.json` с `kind` + `why`; `WARN` об устаревших записях нет.
+- **155 PASS** — все сравниваемые поля совпали (после нормализации JSON).
+- **22 DIFF*** — все классифицированы в `expected-diffs.json` с `kind` + `why`; `WARN` об устаревших записях нет.
+- **Upd (после фиксов в tadd-vt):** 21 кейс из разобранных ниже исправлен в `tadd-vt` и стал PASS: SGR `4:x` (6), SGR 21, SGR out-of-range, BCE (7), 1048, DECOM, OSC 1, HTS, TBC (2). Итог: **155 PASS / 22 DIFF* / 0 FAIL**. Таблица категорий ниже отражает срез до фиксов.
 - **0 FAIL** — неклассифицированных расхождений нет; ошибок/падений одного из дамперов нет.
 - **chunk_split: 177/177 кейсов OK на обоих движках** (354 проверки «движок × кейс»: whole == bytewise) — на этом корпусе оба парсера устойчивы к побайтовой подаче (включая UTF-8, CSI/OSC/DCS-последовательности, разрезы escape-последовательностей и многобайтовых символов).
 
@@ -103,9 +104,9 @@ sanguis summary: total=177 pass=134 classified_diff=43 fail=0 chunk_split_ok=177
 
 103 новых кейса в `cases.json` + 9 resize-кейсов = 112 новых имён; старые 65 имён не менялись, whitelist Sanguis-1 расширен (старые 3 записи сохранены).
 
-## 3. Разбор расхождений (43 DIFF*, 0 FAIL)
+## 3. Разбор расхождений (срез Sanguis-2: 43 DIFF* до фиксов; после фиксов — 22 DIFF*, 0 FAIL)
 
-Все 43 записи — в `expected-diffs.json` (`kind` + `why`). Сводка по типам:
+На момент генерации отчёта все 43 записи были в `expected-diffs.json`; после фиксов в `tadd-vt` whitelist сокращён до 22 (оставшиеся — `pkg/vt superset`, смысловые/API-различия и resize/reflow). Сводка по типам (срез до фиксов):
 
 | kind | кол-во | кейсы | суть |
 |---|---:|---|---|
@@ -127,9 +128,9 @@ sanguis summary: total=177 pass=134 classified_diff=43 fail=0 chunk_split_ok=177
 | `API shape: OSC 7 cwd raw URI vs path` | 1 | `osc7_cwd_file_uri` | `pkg/vt` `Terminal.cwd()` возвращает сырой payload (`file://host/tmp/work`); `tadd-vt` `Screen::cwd()` парсит в путь (`/tmp/work`). На plain-path OSC 7 совпадают. |
 | `API difference: scrollback_len on alt screen` | 1 | `scrollback_while_alt_visible` | `pkg/vt` `scrollback_len()` возвращает 0 на alt-экране; `tadd-vt` продолжает отдавать сохранённый primary-scrollback. |
 
-### 3.1 Найдено пилотом: новые отклонения/баги `tadd-vt` (не чинились здесь)
+### 3.1 Найдено пилотом: отклонения/баги `tadd-vt` (8 из 10 исправлены в tadd-vt; остались semantic/API-различия)
 
-Пилот Sanguis-2 нашёл расширенной схемой (styles/title/cwd/scrollback) новые отклонения `tadd-vt`. `tadd` не редактировался; мин. repro — имя кейса в `corpus/`:
+Пилот Sanguis-2 нашёл расширенной схемой (styles/title/cwd/scrollback) новые отклонения `tadd-vt`. мин. repro — имя кейса в `corpus/`. **Upd:** пункты 1–8 (SGR 4:x, SGR 21, 1048, DECOM, OSC 1, out-of-range SGR, HTS/TBC, BCE) исправлены в `tadd-vt` — их кейсы теперь PASS; остались только semantic/API-различия (RIX title, OSC 7 API, DECAWM pending-wrap, REP clamp, trailing empty SGR, DA1/DA2 list, scrollback on alt).
 
 1. **SGR `4:x` — off-by-one стиля подчёркивания.** `tadd-vt` сохраняет subparam как `attrs::UNDERLINE_STYLE` без `-1`: `4:1` даёт double, `4:2` curly, `4:3` dotted, `4:4` dashed (нормализовано 2..5 вместо 1..4); `4:5` попадает в неопределённое значение 5. Repro: `sgr_underline_4_1`, `sgr_underline_4_2`, `sgr_underline_4_3`, `sgr_underline_4_4`, `sgr_underline_style_with_color`, `sgr_strike_underline`. Где чинить: `apply_sgr`, ветка `4` (маппить 1..5 → 0..4).
 2. **SGR 21 не включает double underline, а снимает BOLD.** Repro: `sgr_21_double_underline`; xterm/libghostty/`pkg/vt` — double underline.
@@ -180,7 +181,7 @@ python3 compare.py out/corpus.json out/rust.jsonl out/blood.jsonl expected-diffs
 | `blood build` (blood-vt, после правки кода) | `ok: built sanguis_blood_vt.main -> sanguis-blood-vt` | 0.12 s (тёплый; в check.sh без изменений — 0.043 s) |
 | `cargo test --release` (rust-dump) | 8 passed; 0 failed | 0.37 s |
 | `cargo build --release` (rust-dump) | `Finished release` | 0.02 s (тёплый); первый — 1.22 s (сборка `tadd-vt` + `unicode-width` + `unicode-segmentation`) |
-| `check.sh` целиком | PASS 134 / DIFF* 43 / FAIL 0; chunk_split 177/177 | 0.61 s (последний прогон, rust_build 0.46 s); 0.24 s тёплый |
+| `check.sh` целиком | PASS 155 / DIFF* 22 / FAIL 0; chunk_split 177/177 | 0.61 s (последний прогон, rust_build 0.46 s); 0.24 s тёплый |
 | прогон `rust-dump` на 177 кейсов | 177 JSONL-строк | 0.003 s (whole), 0.004 s (bytewise) |
 | прогон `blood-vt` на 177 кейсов | 177 JSONL-строк | 0.005 s (whole), 0.006 s (bytewise) |
 | `compare.py` | дифф 177 кейсов + 354 chunk-split проверки | 0.028 s |
@@ -253,7 +254,7 @@ rc=1
 
 **Можно ли ставить `pkg/vt` на место `tadd-vt`?** По расширенному харнессу — да, это убедительная замена для ядра экрана: схема теперь шире, а все расхождения либо в пользу `pkg/vt` (xterm-семантика), либо честно объяснены как известные ограничения/API-различия.
 
-- **Что доказано теперь:** на **177 кейсах** (включая 65 старых, 103 новых и 9 resize; сетки 3×1…80×24) `pkg/vt` совпал с `tadd-vt` в **134** случаях; **43** расхождения классифицированы, **0 FAIL**, ошибок/падений `pkg/vt` нет. Сравниваются уже не только `text/cursor/alt`, но и **стили** (RLE по строкам: bold/dim/italic/underline 0..5/strike/reverse/fg/bg в `default|i:N|rgb:RRGGBB`), **ответы** на запросы (DA1/DA2/DSR/CPR/kitty), **scrollback** (длина + хвост из 8 строк), **title**, **cwd**, **size**, а также **chunk-split инвариантность** (177/177 на обоих движках). Покрыты SGR 16/256/truecolor + комбинации + все 4:x, BCE, scroll regions/SU/SD/IL/DL, HTS/TBC, alt 1047/1048/1049 и cursor modes (включая DECOM), OSC 0/1/2/7/133, RIS/DECSTR, wide/CJK/combining/emoji/ZWJ, длинные переносы, C0/C1/REP, DA/DSR/CPR/kitty-запросы, scrollback tail, resize/reflow. `pkg/vt` — pure Blood, `caps: []`, ноль FFI, бинарь 1.37 MB, линкуется только с libc; собирается и проверяется без единой правки кода. Он покрывает заметно больше заявленного (BCE, DEC graphics, HTS/TBC, graphemes, DECOM, reflow, prompt marks, Kitty, tmux -CC, HTML-экспорт, zstd-сжатие scrollback).
+- **Что доказано теперь:** на **177 кейсах** (включая 65 старых, 103 новых и 9 resize; сетки 3×1…80×24) `pkg/vt` совпал с `tadd-vt` в **155** случаях; **22** расхождения классифицированы, **0 FAIL** (после исправления в tadd-vt 21 отклонения, найденного пилотом), ошибок/падений `pkg/vt` нет. Сравниваются уже не только `text/cursor/alt`, но и **стили** (RLE по строкам: bold/dim/italic/underline 0..5/strike/reverse/fg/bg в `default|i:N|rgb:RRGGBB`), **ответы** на запросы (DA1/DA2/DSR/CPR/kitty), **scrollback** (длина + хвост из 8 строк), **title**, **cwd**, **size**, а также **chunk-split инвариантность** (177/177 на обоих движках). Покрыты SGR 16/256/truecolor + комбинации + все 4:x, BCE, scroll regions/SU/SD/IL/DL, HTS/TBC, alt 1047/1048/1049 и cursor modes (включая DECOM), OSC 0/1/2/7/133, RIS/DECSTR, wide/CJK/combining/emoji/ZWJ, длинные переносы, C0/C1/REP, DA/DSR/CPR/kitty-запросы, scrollback tail, resize/reflow. `pkg/vt` — pure Blood, `caps: []`, ноль FFI, бинарь 1.37 MB, линкуется только с libc; собирается и проверяется без единой правки кода. Он покрывает заметно больше заявленного (BCE, DEC graphics, HTS/TBC, graphemes, DECOM, reflow, prompt marks, Kitty, tmux -CC, HTML-экспорт, zstd-сжатие scrollback).
 - **Что найдено в `tadd-vt`:** 6 новых багов/отклонений по стилям/метаданным/режимам (SGR 4:x off-by-one, SGR 21, DEC 1048, DECOM, OSC 1, out-of-range SGR) + пробелы BCE/HTS/TBC + семантические расхождения (DA-списки, trailing empty SGR, DECAWM pending-wrap, REP clamp, RIS metadata, OSC 7 raw URI vs path, scrollback_len на alt, resize без reflow/особенности height shrink/alt). Ни один не чинился в `tadd`.
 - **Что НЕ доказано (границы эксперимента):** не сравнивались mouse/key-кодирование (`pkg/vt` `encode_key/encode_mouse/...` против tadd-стороны), Kitty graphics/Unicode placeholders, tmux -CC DCS, расширенные OSC (`OSC 4/9/10/11/12/52/1337/7501…`, clipboard), cold-restore (`restore_lines` ↔ `format_vt`/повторный feed), реальные PTY-потоки и fuzz, лимиты scrollback (5000 у `tadd-vt` vs 10000/1 GiB у `pkg/vt`), производительность/память на больших потоках, 80×24 интерактивная сессия с таймингом. Resize/reflow показывает, что `pkg/vt` функционально полнее, но для замены нужно принять решение по политике resize (reflow vs crop) и alt-экрану.
 - **Цена замены в tadd:** `tadd-vt` — ~2k строк + тесты; демон и `tadd-proto`/`tadterm` завязаны на `Screen` (feed, row_text, text, take_responses, take_osc133, scrollback, restore_lines, resize, alt/title/cwd, synchronized_output, kitty_*). У `pkg/vt` есть аналоги почти для всего (`feed`, `row_text`, `scrollback_row_text`, `prompt_marks`, `format_vt/format_plain`, `resize`, `encode_*`, `style_at`, `cell`), но потребуется адаптер: `take_responses` ↔ события `Event.Reply`; `title/cwd` (нормализация OSC 7 URI и OSC 1); `restore_lines` ↔ `format_vt`/повторный `feed`; `scrollback_len` на alt; `cursor_shape`/`kitty_flags` (`pkg/vt` `modes()`/`kitty_flags()`); `take_osc133` ↔ `prompt_marks`. Ловушка API уже видна: `vt.Terminal.new(rows, cols)` против `tadd_vt::Screen::new(cols, rows)` (перепутанные порядки), `resize(rows, cols)` vs `resize(cols, rows)`, и `row_text` у `pkg/vt` сам не обрезает хвост (в дампере добавлен `trim_end`). Для `tadd-vt`-багов SGR 4:x/21/DEC 1048/DECOM/BCE адаптер должен либо использовать `pkg/vt` как есть (там xterm-поведение), либо явно документировать смену семантики.
@@ -269,6 +270,6 @@ rc=1
 export PATH="$HOME/.local/bin:$PATH"   # blood 0.0.23
 cd /home/lain/.hermes/profiles/libraressa/workspace/repos/brev-sanguis/sanguis
 bash check.sh
-# ожидаемо: sanguis summary: total=177 pass=134 classified_diff=43 fail=0 chunk_split_ok=177 chunk_split_fail=0
+# ожидаемо: sanguis summary: total=177 pass=155 classified_diff=22 fail=0 chunk_split_ok=177 chunk_split_fail=0
 #           exit code 0
 ```
