@@ -73,6 +73,61 @@ test_got("printer: unknown node tag is an error",
   has("err" attempt(\() print_program(list("bogus" 1)))), true).
 test_got("printer: non-program root is an error",
   has("err" attempt(\() print_program(list("bind" "x" list("int" "1"))))), true).
+test_got("printer: variant declaration canonical spacing",
+  pb_src("variant Opt( some( x ) , none )."),
+  "variant Opt(some(x) none).\n").
+test_got("printer: variant with several ctors and fields",
+  pb_src("variant Shape(circle(r) rect(w h) dot)."),
+  "variant Shape(circle(r) rect(w h) dot).\n").
+test_got("printer: contract with needs and ensures",
+  pb_src("contract clamp needs n >= 0 ensures result >= 1."),
+  "contract clamp needs n >= 0 ensures result >= 1.\n").
+test_got("printer: contract with needs only",
+  pb_src("contract f needs x > 0."), "contract f needs x > 0.\n").
+test_got("printer: contract with ensures only",
+  pb_src("contract f ensures result > 0."), "contract f ensures result > 0.\n").
+test_got("printer: contract clauses in source order are normalized",
+  pb_src("contract f ensures result > 0 needs x > 0."),
+  "contract f needs x > 0 ensures result > 0.\n").
+test_got("printer: `is` predicate in a contract",
+  pb_src("contract sum needs n >= 0 and n is int ensures result >= 1."),
+  "contract sum needs n >= 0 and n is int ensures result >= 1.\n").
+test_got("printer: `is` predicate in an expression",
+  pb_src("x = n is int."), "x = n is int.\n").
+test_got("printer: `is` binds like a comparison",
+  pb_src("x = a is int and b = 1."), "x = a is int and b = 1.\n").
+test_got("printer: export and undef items",
+  pb_src("export f, g. undef h i."), "export f g.\nundef h i.\n").
+test_got("printer: case with constructor patterns",
+  pb_src("f(v) = case v when some(x) then x when none then 0."),
+  "f(v) = case v when some(x) then x when none then 0.\n").
+test_got("printer: case with nested constructors and else",
+  pb_src("g(s) = case s when rect(w h) then w * h when circle(r) then r else 0."),
+  "g(s) = case s when rect(w h) then w * h when circle(r) then r else 0.\n").
+test_got("printer: case with literal and wildcard patterns",
+  pb_src("tag(v) = case v when 0 then true when _ then false."),
+  "tag(v) = case v when 0 then true when _ then false.\n").
+test_got("printer: case inside an infix operand gets parens",
+  pb_src("x = 1 + (case v when none then 2 else 0)."),
+  "x = 1 + (case v when none then 2 else 0).\n").
+test_got("printer: case as the last call argument",
+  pb_src("x = f(case v when none then 1 else 0)."),
+  "x = f(case v when none then 1 else 0).\n").
+test_got("printer: constructor patterns in clause heads",
+  pb_src("is_some(some(_)) = true. is_some(none) = false."),
+  "is_some(some(_)) = true.\nis_some(none) = false.\n").
+test_got("printer: nested constructor pattern with list",
+  pb_src("f(some([x | xs])) = x."), "f(some([x | xs])) = x.\n").
+test_got("printer: W11 forms round-trip keep the AST",
+  pb_rt_ok?("variant Opt(some(x) none). contract f needs n >= 0 and n is int ensures result >= 1. export f. undef g. f(v) = case v when some(x) then x else 0. is_some(some(_)) = true."), true).
+test_got("printer: W11 forms printing is idempotent",
+  pb_idem_ok?("variant Opt(some(x) none). contract f needs n >= 0 and n is int ensures result >= 1. export f. undef g. f(v) = case v when some(x) then x else 0. is_some(some(_)) = true."), true).
+test_got("printer: fixture fmt_variants round-trips", pb_fixture_rt?("fmt_variants.brev"), true).
+test_got("printer: fixture fmt_case round-trips", pb_fixture_rt?("fmt_case.brev"), true).
+test_got("printer: fixture fmt_contracts round-trips", pb_fixture_rt?("fmt_contracts.brev"), true).
+test_got("printer: fixture fmt_variants is idempotent", pb_fixture_idem?("fmt_variants.brev"), true).
+test_got("printer: fixture fmt_case is idempotent", pb_fixture_idem?("fmt_case.brev"), true).
+test_got("printer: fixture fmt_contracts is idempotent", pb_fixture_idem?("fmt_contracts.brev"), true).
 test_got("printer: fixture fmt_basics round-trips", pb_fixture_rt?("fmt_basics.brev"), true).
 test_got("printer: fixture fmt_patterns round-trips", pb_fixture_rt?("fmt_patterns.brev"), true).
 test_got("printer: fixture fmt_pipes round-trips", pb_fixture_rt?("fmt_pipes.brev"), true).

@@ -2028,8 +2028,43 @@ pub(crate) fn call_builtin_public(
     }
     let name = def.name;
     let value = call_builtin(vm, name, &args, env)?;
-    vm.charge_value(&value)?;
+    if charges_result(name) {
+        vm.charge_value(&value)?;
+    }
     Ok(value)
+}
+
+/// Lookups and predicates return values that already exist (strings, map
+/// values, shared AST nodes) or booleans; charging them as fresh allocations
+/// made read-heavy code consume the budget for memory it never allocated.
+pub(crate) fn charges_result(name: &str) -> bool {
+    !matches!(
+        name,
+        "get"
+            | "nth"
+            | "has"
+            | "contains?"
+            | "starts?"
+            | "ends?"
+            | "matches?"
+            | "len"
+            | "is"
+            | "="
+            | "<"
+            | ">"
+            | "<="
+            | ">="
+            | "eq"
+            | "lt"
+            | "gt"
+            | "le"
+            | "ge"
+            | "not"
+            | "exists?"
+            | "is_dir?"
+            | "is_file?"
+            | "type"
+    )
 }
 
 /// Суперинструкции вызывают встроенную функцию ровно с двумя аргументами,
@@ -2056,13 +2091,17 @@ pub(crate) fn call_builtin_pair(
         return Err(err);
     }
     let value = call_builtin(vm, def.name, &[a, b], env)?;
-    vm.charge_value(&value)?;
+    if charges_result(def.name) {
+        vm.charge_value(&value)?;
+    }
     Ok(value)
 }
 
 fn call_builtin_charged(vm: &mut Vm, name: &str, args: &[Val], env: &Env) -> Result<Val, Error> {
     let value = call_builtin(vm, name, args, env)?;
-    vm.charge_value(&value)?;
+    if charges_result(name) {
+        vm.charge_value(&value)?;
+    }
     Ok(value)
 }
 

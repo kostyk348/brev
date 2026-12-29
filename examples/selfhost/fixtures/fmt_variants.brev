@@ -1,0 +1,4 @@
+variant Opt(some(x) none).
+variant Shape(circle(r) rect(w h) dot).
+unwrap_or(v d) = case v when some(x) then x when none then d.
+area(s) = case s when circle(r) then 3 * r * r when rect(w h) then w * h when dot then 0.

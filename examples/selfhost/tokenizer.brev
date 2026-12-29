@@ -11,9 +11,10 @@
 
 tk_keywords = list("if" "cond" "then" "else" "when" "and" "or" "not" "true" "false" "nil").
 
+tk_name_all = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_?!".
 tk_name_start?(c) = len(c) = 1 and contains?(c "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_").
 tk_digit?(c) = len(c) = 1 and contains?(c "0123456789").
-tk_name_char?(c) = tk_name_start?(c) or tk_digit?(c) or c = "?" or c = "!".
+tk_name_char?(c :any) = len(c) = 1 and contains?(c tk_name_all).
 tk_space?(c) = c = " " or c = "\t" or c = "\r".
 tk_is_op?(c) = len(c) = 1 and contains?(c "+-*/%=|").
 
@@ -46,9 +47,9 @@ tk_empty = dict(
   "skip" 0).
 
 tk_add(st t) = tk_add_chunk(set("chunk" push(get("chunk" st) t) st)).
-# Tokens are batched in chunks of 32: a flat persistent list would copy O(n²)
+# Tokens are batched in chunks of 96: a flat persistent list would copy O(n²)
 # entries and hit E-LIMIT on a ~2 300-token source (docs/SELFHOST.md).
-tk_add_chunk(st) = set("tokens" push(get("tokens" st) get("chunk" st)) set("chunk" list() st)) when len(get("chunk" st)) >= 32.
+tk_add_chunk(st) = set("tokens" push(get("tokens" st) get("chunk" st)) set("chunk" list() st)) when len(get("chunk" st)) >= 96.
 tk_add_chunk(st) = st.
 tk_clear_token(st) = set("buf" "" set("raw" "" set("cur" "" st))).
 tk_clear_string(st) = set("buf" "" set("raw" "" set("cur" "" set("esc" false st)))).
@@ -134,40 +135,42 @@ tk_comment_step(st i src c) = set("line" get("line" st) + 1 set("mode" "normal" 
 tk_comment_step(st i src c) = st.
 
 # ——— normal mode: pending runs and fresh tokens ———
-tk_normal_step(st i src c) = tk_normal_pending(st i src c) when not (get("cur" st) = "").
-tk_normal_step(st i src c) = tk_normal_fresh(st i src c).
+tk_normal_dispatch(st i src cur) = tk_normal_pending(st i src tk_at(src i) cur) when not (cur = "").
+tk_normal_dispatch(st i src cur) = tk_normal_fresh(st i src tk_at(src i)).
 
-tk_normal_pending(st i src c) = tk_pending_name(st i src c) when get("cur" st) = "name".
-tk_normal_pending(st i src c) = tk_pending_int(st i src c) when get("cur" st) = "int".
-tk_normal_pending(st i src c) = tk_pending_float(st i src c) when get("cur" st) = "float".
-tk_normal_pending(st i src c) = tk_pending_key(st i src c) when get("cur" st) = "key".
-tk_normal_pending(st i src c) = st.
+tk_normal_pending(st i src c cur) = tk_pending_name(st i src c) when cur = "name".
+tk_normal_pending(st i src c cur) = tk_pending_int(st i src c) when cur = "int".
+tk_normal_pending(st i src c cur) = tk_pending_float(st i src c) when cur = "float".
+tk_normal_pending(st i src c cur) = tk_pending_key(st i src c) when cur = "key".
+tk_normal_pending(st i src c cur) = st.
 
-tk_pending_name(st i src c) = set("buf" get("buf" st) + c st) when tk_name_char?(c).
+tk_pending_name(st i src c :any) = set("buf" get("buf" st) + c st) when tk_name_char?(c).
 tk_pending_name(st i src c) = tk_reprocess(tk_flush(st) i src c).
 
-tk_pending_int(st i src c) = set("buf" get("buf" st) + c st) when tk_digit?(c).
+tk_pending_int(st i src c :any) = set("buf" get("buf" st) + c st) when tk_digit?(c).
 tk_pending_int(st i src c) = set("cur" "float" set("buf" get("buf" st) + "." st)) when c = "." and tk_digit?(tk_at(src i + 1)).
 tk_pending_int(st i src c) = tk_reprocess(tk_flush(st) i src c).
 
-tk_pending_float(st i src c) = set("buf" get("buf" st) + c st) when tk_digit?(c).
+tk_pending_float(st i src c :any) = set("buf" get("buf" st) + c st) when tk_digit?(c).
 tk_pending_float(st i src c) = tk_reprocess(tk_flush(st) i src c).
 
 tk_pending_key(st i src c) = tk_pending_key_first(st i src c) when get("buf" st) = ":".
 tk_pending_key(st i src c) = tk_pending_key_rest(st i src c).
 tk_pending_key_first(st i src c) = set("buf" ":" + c st) when tk_name_char?(c).
 tk_pending_key_first(st i src c) = tk_fail(tk_clear_token(st) get("curline" st) "expected a keyword name after `:`").
-tk_pending_key_rest(st i src c) = set("buf" get("buf" st) + c st) when tk_name_char?(c).
+tk_pending_key_rest(st i src c :any) = set("buf" get("buf" st) + c st) when tk_name_char?(c).
 tk_pending_key_rest(st i src c) = tk_reprocess(tk_flush(st) i src c).
 
 tk_skip_step(st) = set("skip" get("skip" st) - 1 st).
 
 # ——— driver: one reduce pass over character indices (no deep recursion) ———
 tk_step(st i src) = tk_skip_step(st) when get("skip" st) > 0.
-tk_step(st i src) = st when get("mode" st) = "dead".
-tk_step(st i src) = tk_comment_step(st i src tk_at(src i)) when get("mode" st) = "comment".
-tk_step(st i src) = tk_string_step(st i src tk_at(src i)) when get("mode" st) = "string".
-tk_step(st i src) = tk_normal_step(st i src tk_at(src i)).
+tk_step(st i src) = tk_normal_dispatch(st i src get("cur" st)) when get("mode" st) = "normal".
+tk_step(st i src) = tk_mode_step(st i src get("mode" st)).
+tk_mode_step(st i src mode) = st when mode = "dead".
+tk_mode_step(st i src mode) = tk_comment_step(st i src tk_at(src i)) when mode = "comment".
+tk_mode_step(st i src mode) = tk_string_step(st i src tk_at(src i)) when mode = "string".
+tk_mode_step(st i src mode) = tk_normal_dispatch(st i src get("cur" st)).
 
 tk_finish(st) = tk_finish_pack(tk_finish_mode(st)).
 tk_finish_mode(st) = st when get("mode" st) = "dead".

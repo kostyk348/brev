@@ -185,3 +185,20 @@ fn alloc_cap_zero_means_unlimited() {
     let tiny = run_capped("len(repeat(\"x\" 100000)).", 4096, false).unwrap_err();
     assert_eq!(tiny.kind.code(), "E-LIMIT");
 }
+
+#[test]
+fn read_only_lookups_do_not_spend_the_allocation_budget() {
+    // W11: `get`/`nth` return shared existing values, so they are not charged
+    // as fresh allocations. Before the fix, 500 lookups of a 1000-byte string
+    // burned ~1 MB and tripped a 40 KB cap; ranges alone stay well under it.
+    let src = "d = dict(\"s\" repeat(\"x\" 1000)).\n\
+               ys = list(repeat(\"x\" 1000) repeat(\"x\" 1000)).\n\
+               a = reduce(\\(acc i) acc + len(get(\"s\" d)), 0, range(0 500)).\n\
+               b = reduce(\\(acc i) acc + len(nth(ys 0)), 0, range(0 500)).\n\
+               a + b.";
+    for tree in [false, true] {
+        let v =
+            run_capped(src, 40_000, tree).unwrap_or_else(|e| panic!("tree={tree}: unexpected {e}"));
+        assert_eq!(as_int(&v), Some(1_000_000), "tree={tree}");
+    }
+}

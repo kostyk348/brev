@@ -33,7 +33,9 @@ fn repl_survives_a_runtime_error_and_keeps_the_image() {
     assert_eq!(code, 0, "REPL must exit cleanly:\n{}\n{}", out, err);
     assert!(err.contains("E-RUNTIME"), "ошибка не напечатана:\n{}", err);
     // `x = 7.` prints 7, then `x` prints 7 again after the failed division.
-    assert_eq!(out.matches("7").count(), 2, "образ потерян:\n{}", out);
+    // Match the prompt+value (the banner contains the version number, whose
+    // digits must not be mistaken for a result).
+    assert_eq!(out.matches("brev> 7").count(), 2, "образ потерян:\n{}", out);
 }
 
 #[test]

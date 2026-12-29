@@ -1,0 +1,6 @@
+is_some(some(_)) = true.
+is_some(none) = false.
+tag(v) = case v when 0 then "zero" when _ then "other".
+pick(s) = case s when rect(w h) then w * h when circle(r) then r else 0.
+first_of(some([x | xs])) = x.
+first_of(_) = 0.

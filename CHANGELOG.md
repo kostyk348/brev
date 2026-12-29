@@ -1,5 +1,68 @@
 # Changelog
 
+## 0.27.0 (W11) — self-hosted подмножество расширено (variants, case, контракты, export/undef), оптимизации self-parse, релиз
+
+- **Self-hosted парсер и принтер: W11-формы (`examples/selfhost/parser.brev`,
+  `examples/selfhost/printer.brev`).** Подмножество расширено на `variant V(c(x) none).`
+  (конструкторы с полями/без, запятые — шум, дубли — ошибка), конструкторные паттерны
+  `ctor(p ...)` в головах клауз (включая вложенные `some([x | xs])`), `case v when <pat> then
+  <body> ... [else <body>]` (ветки-данные как у Rust-парсера: `_`, литералы, имена-конструкторы,
+  вложенные `ctor(...)`; без `when`-веток — ошибка), `contract f needs ... ensures ... .`
+  (в любом порядке, дубли/пустой — ошибка), `export f g.`/`undef h.` (списки имён до `.`,
+  дубли/пустой — ошибка) и `is` (`n is int` → `(is n :int)`, prec как у сравнения). AST-узлы:
+  `(variant NAME (ctor...))`, `(pat-ctor name args...)`, `(contract NAME needs ensures)`,
+  `(export ...)`/`(undef ...)`, `case`-ветки `(case v (when pat body)... (else body))`.
+  Принтер печатает всё это канонически как Rust `brev fmt` (`variant V(c(x) none).`,
+  `contract f needs ... ensures ... .`, `case v when some(x) then x when none then 0`,
+  `x is int`, `export f g.`, `undef h.`, конструкторные паттерны); `print → reparse`
+  сохраняет AST, печать идемпотентна. Честные границы: макросы/квазицитата/цитата всё ещё
+  вне подмножества, комментарии и `:any` не сохраняются, `case`-паттерны не принимают
+  `:key` (как Rust `case_pat`), `Foo()` (0 аргументов) печатается `Foo` как Rust `Pat::Display`.
+- **Rust-эталон `brev ast` (`parse::ast_dump`, W11).** Дамп печатает новые узлы тем же
+  каноническим s-expr: `(variant Opt (some(x) none))`, `(pat-ctor some(_))` в паттернах,
+  `(contract f (and (>= n 0) (is n :int)) (>= result 1))` (`nil` в отсутствующей половине),
+  `(export f g)`, `(undef h)`, `(case v (when (some x) x) (when none 0) (else (- 1)))`;
+  `is` больше не отклоняется. Файлы `examples/variants.brev` и `examples/verify.brev` теперь
+  проходят дамп и BREV-парсер: покрытие корпуса **26 из 27** (было 24/27), единственный
+  пропуск — `examples/macros.brev` (`item macro`). +1 unit-тест `ast_dump` на W11-формы.
+- **Тесты и диффы.** `examples/tests/selfhost_parser_test.brev` — **66** кейсов (было 42,
+  +24: варианты/дубли/незакрытые, контракты needs/ensures/порядок/дубли/`is`, export/undef
+  и ошибки, case с конструкторами/вложенностью/литералами/`_`/`else`/ошибками/в вызове,
+  конструкторные паттерны и вложенные списки); `examples/tests/selfhost_printer_test.brev` —
+  **73** кейса (было 48, +25: канонический текст W11-форм, `is`, round-trip/idempotence,
+  ошибки). Новые фикстуры без комментариев `fmt_variants.brev`, `fmt_case.brev`,
+  `fmt_contracts.brev` (всего **12**); `tests/selfhost_fmt_diff.py` — **12/12 фикстур, 106
+  строк, 2681 байт, 0 расхождений**, VM == дерево, идемпотентность и Rust-AST; на 26 файлах
+  подмножества принтер совпадает с `brev fmt` в 23/26 (3 отличаются только выброшенной
+  `:any`-аннотацией).
+- **Масштаб/оптимизации self-parse (честно, без снятия дефолтных лимитов).**
+  (1) Токенизатор копит токены чанками по **96** вместо 32 (оптимум `O(N·C + N²/C)` при
+  `N≈9k`), `mode`/`cur` читаются один раз за символ (`tk_normal_dispatch`/`tk_mode_step`),
+  класс имени — один `contains?` по `tk_name_all`. (2) Парсер: горячие `p_pk`/`p_pl`/`p_ka`/
+  `p_la` берут токен и поле напрямую (без `p_peek → p_at → p_kind/p_lex`). (3) Бюджет
+  аллокаций больше не списывает read-only `get`/`nth`/`contains?`/`len`/сравнения/`is`
+  (`charges_result` в `eval.rs`; регрессия — тест
+  `read_only_lookups_do_not_spend_the_allocation_budget` в `crates/brev-core/tests/semantics.rs`).
+  Итог: `parser.brev` (28.1 КБ, 9179 токенов, **201** определение, **162** клаузы с `:any`)
+  проходит `check` и разбирает свой исходник при **≈55.0 МиБ** min `--max-alloc` из 64 МиБ и
+  **6 504 689** (VM) / **7 617 933** (дерево) шагов fuel из 10M; `printer.brev` (60
+  определений) и `tokenizer.brev` (65 определений) тоже проходят `check`. Изменяемых
+  структур/GC по-прежнему нет.
+- **Релиз:** версия 0.27.0 (`Cargo.toml` + `Cargo.lock`), README.md/README.ru.md обновлены
+  (W11, прогресс self-hosting, пруфы), `docs/SELFHOST.md` (W11-подмножество, принтер,
+  покрытие 26/27, оптимизации и честные границы), `docs/SYNTAX.md` (W9–W11), `docs/SPEC.md`
+  (W11), `docs/ARCHITECTURE.md` (self-hosting W8–W11), `docs/SCRIPTS.md` (S14–S15, 423 кейса);
+  тест REPL больше не считает цифру версии в баннере за результат (`brev> 7`).
+- **Гейты:** `cargo fmt --all`; `cargo test` → `220 core + 12 semantics + 12 embed + 3 REPL +
+  3 limits + 2 pack + 2 ast = 254 passed; 0 failed`; `brev test examples/tests/*.brev` → `423
+  passed, 0 failed (13 файлов)`; `python3 tests/vm_diff.py` → `21 файлов, 0 расхождений` ×3;
+  `brev check examples/*.brev` — диагностики только в `broken.brev`; `brev fmt examples/*.brev
+  --check` → exit 0; `python3 tests/selfhost_diff.py` → `28 файлов, 18433 токена, 0
+  расхождений`; `python3 tests/selfhost_parser_diff.py` → `26 файлов, 18187 токенов, 877
+  строк AST (62827 символов), 1 пропуск (item macro), 0 расхождений, VM == дерево`;
+  `python3 tests/selfhost_fmt_diff.py` → `12 фикстур, 106 строк, 2681 байт, 12 побайтово, 0
+  расхождений`; `brev run engine.brev render` в obeya-studio → exit 0.
+
 ## 0.26.0 (W10) — self-hosted принтер (канонический форматтер подмножества), дифф с `brev fmt`, релиз
 
 - **Self-hosted принтер на BREV (`examples/selfhost/printer.brev`, W10).** Чистый модуль без

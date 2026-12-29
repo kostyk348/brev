@@ -85,12 +85,68 @@ test_got("parser: placeholder _ in expression is rejected",
   has("err" attempt(\() pa_src("x = _."))), true).
 test_got("parser: unsupported macro is rejected",
   has("err" attempt(\() pa_src("macro m(x) = `(+ ,x ,x)."))), true).
-test_got("parser: unsupported variant is rejected",
-  has("err" attempt(\() pa_src("variant Opt(some(x) none)."))), true).
-test_got("parser: unsupported contract is rejected",
-  has("err" attempt(\() pa_src("contract f needs x > 0. f(x) = x."))), true).
-test_got("parser: unsupported constructor pattern is rejected",
-  has("err" attempt(\() pa_src("f(some(x)) = 1."))), true).
+test_got("parser: variant declaration with fields and nullary ctor",
+  pa_src("variant Opt(some(x) none)."), "(variant Opt (some(x) none))").
+test_got("parser: variant with several constructors and fields",
+  pa_src("variant Shape(circle(r) rect(w h) dot)."),
+  "(variant Shape (circle(r) rect(w h) dot))").
+test_got("parser: variant commas are noise",
+  pa_src("variant V(a(x), b(y z))."), "(variant V (a(x) b(y z)))").
+test_got("parser: empty variant declaration",
+  pa_src("variant Empty()."), "(variant Empty ())").
+test_got("parser: duplicate variant constructor is rejected",
+  has("err" attempt(\() pa_src("variant V(a a)."))), true).
+test_got("parser: unclosed variant is rejected",
+  has("err" attempt(\() pa_src("variant V(a(x"))), true).
+test_got("parser: contract with needs only",
+  pa_src("contract f needs x > 0."), "(contract f (> x 0) nil)").
+test_got("parser: contract with ensures only",
+  pa_src("contract f ensures result > 0."), "(contract f nil (> result 0))").
+test_got("parser: contract with needs and ensures",
+  pa_src("contract clamp needs n >= 0 ensures result >= 1."),
+  "(contract clamp (>= n 0) (>= result 1))").
+test_got("parser: contract with `is` and `and`",
+  pa_src("contract sum needs n >= 0 and n is int ensures result >= 1."),
+  "(contract sum (and (>= n 0) (is n :int)) (>= result 1))").
+test_got("parser: contract clauses may come in either order",
+  pa_src("contract f ensures result > 0 needs x > 0."),
+  "(contract f (> x 0) (> result 0))").
+test_got("parser: duplicate needs in a contract is rejected",
+  has("err" attempt(\() pa_src("contract f needs x > 0 needs y > 0."))), true).
+test_got("parser: duplicate ensures in a contract is rejected",
+  has("err" attempt(\() pa_src("contract f ensures x > 0 ensures y > 0."))), true).
+test_got("parser: `is` expression desugars to a key predicate",
+  pa_src("x = n is int."), "(bind x (is n :int))").
+test_got("parser: export with one name", pa_src("export f."), "(export f)").
+test_got("parser: export names with commas are noise",
+  pa_src("export f, g."), "(export f g)").
+test_got("parser: undef names", pa_src("undef a b c."), "(undef a b c)").
+test_got("parser: empty export is rejected",
+  has("err" attempt(\() pa_src("export."))), true).
+test_got("parser: duplicate export name is rejected",
+  has("err" attempt(\() pa_src("export f f."))), true).
+test_got("parser: case with constructor patterns",
+  pa_src("f(v) = case v when some(x) then x when none then 0."),
+  "(clause f (v) nil (case v (when (some x) x) (when none 0)))").
+test_got("parser: case with nested constructor and else",
+  pa_src("g(s) = case s when rect(w h) then w * h when circle(r) then r else 0."),
+  "(clause g (s) nil (case s (when (rect w h) (* w h)) (when (circle r) r) (else 0)))").
+test_got("parser: case with literal and wildcard patterns",
+  pa_src("tag(v) = case v when 0 then true when _ then false."),
+  "(clause tag (v) nil (case v (when 0 true) (when _ false)))").
+test_got("parser: case without when branches is rejected",
+  has("err" attempt(\() pa_src("f(v) = case v."))), true).
+test_got("parser: case branch without then is rejected",
+  has("err" attempt(\() pa_src("f(v) = case v when none 1."))), true).
+test_got("parser: case as a call argument",
+  pa_src("x = f(case v when none then 1 else 0)."),
+  "(bind x (f (case v (when none 1) (else 0))))").
+test_got("parser: constructor pattern in a clause head",
+  pa_src("is_some(some(_)) = true.\nis_some(none) = false."),
+  "(clause is_some (some(_)) nil true)\n(clause is_some (none) nil false)").
+test_got("parser: nested constructor pattern with a list arg",
+  pa_src("f(some([x | xs])) = x."),
+  "(clause f (some([x | xs])) nil x)").
 test_got("parser: variadic clause head is rejected",
   has("err" attempt(\() pa_src("sum(...) = 1."))), true).
 test_got("parser: quote is rejected in the subset",

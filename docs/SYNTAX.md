@@ -362,19 +362,22 @@ is_some(none) = false.
    долга — поле `"debt"` в `check --json`. `--relaxed` отключает только `E-DYN`.
 5. Эскейп-хатч на клаузу: `f(x :any) = ...` — клауза вне строгой линзы.
 
-## Self-hosted парсер и `brev ast` (W9)
+## Self-hosted парсер и `brev ast` (W9–W11)
 
 `brev ast FILE` печатает канонический s-expr AST (по одному элементу на строку) для
 подмножества, которое разбирает `examples/selfhost/parser.brev` на BREV:
 `(clause f (x) nil (+ x 1))`, `(bind x (map sq (filter even? xs)))`,
-`(record Point (x y))`, `(expr (caps :fs))`. Вне подмножества (макросы, варианты/`case`,
-контракты/`is`, `export`/`undef`, цитата, placeholder `_` в выражении, variadic-головы,
-конструкторные паттерны, стадия конвейера не-имя) команда завершается `E-AST: FILE: outside
-AST subset: <причина>` (exit 1). Покрытое подмножество, честные границы и цифры покрытия —
-`docs/SELFHOST.md`; новых синтаксических форм и примитивов W9 не добавляла. Дифф-раннер
+`(record Point (x y))`, `(variant Opt (some(x) none))`,
+`(contract f (> x 0) nil)`, `(export f g)`, `(case v (when (some x) x) (when none 0))`,
+`(is n :int)`, `(expr (caps :fs))`. Вне подмножества (макросы/квазицитата, цитата,
+placeholder `_` в выражении, variadic-головы, стадия конвейера не-имя) команда завершается
+`E-AST: FILE: outside AST subset: <причина>` (exit 1). Покрытое подмножество (W11 добавил
+`variant`, конструкторные паттерны `ctor(p ...)`, `case` с `when`/`else`, `contract
+needs/ensures`, `export`/`undef`, `is`), честные границы и цифры покрытия —
+`docs/SELFHOST.md`; новых синтаксических форм и примитивов W9–W11 не добавляли. Дифф-раннер
 `tests/selfhost_parser_diff.py` сравнивает Rust-дамп с BREV-парсером и проверяет VM == дерево.
 
-## Self-hosted принтер и канонический вид подмножества (W10)
+## Self-hosted принтер и канонический вид подмножества (W10–W11)
 
 `examples/selfhost/printer.brev` берёт тот же tagged-list AST (выход `parse_tokens` из
 `examples/selfhost/parser.brev`) и печатает канонический исходник BREV, согласованный с
@@ -382,14 +385,15 @@ Rust `brev fmt`: `print_program(ast)` — вся программа, `print_expr
 `examples/selfhost/print.brev FILE` (через `brev run ... -- FILE`) выводит канонический
 исходник побайтово как `brev fmt` на покрытом подмножестве. Правила: один элемент на
 строку без пустых строк, минимальные скобки и приоритеты (`or` < `and` < сравнения <
-`+ -` < `* / %` < унарные `-`/`not`), `if`/`cond`, лямбды `\(x) body`, pipe-идиома
-`xs|filter(p)|map(f)` для `map/filter/reduce/join/split`, `p:x` → `get(:x p)`,
-канонические числа/строки, паттерны и `when`. Дифф-раннер `tests/selfhost_fmt_diff.py`
-сравнивает с Rust `brev fmt` на 9 фикстурах без комментариев `examples/selfhost/fixtures/fmt_*.brev`
-(88 строк, 2025 байт, 9/9 побайтово, 0 расхождений, VM == дерево, идемпотентность и
-сохранность Rust-AST). Честные пределы: комментарии и `:any`-аннотации не сохраняются
-(парсер их не хранит в AST); макросы/варианты/контракты/цитата вне подмножества; новые
-синтаксические формы и примитивы W10 не добавляла. Подробности — `docs/SELFHOST.md`.
+`is` < `+ -` < `* / %` < унарные `-`/`not`), `if`/`cond`/`case`, лямбды `\(x) body`,
+pipe-идиома `xs|filter(p)|map(f)` для `map/filter/reduce/join/split`, `p:x` → `get(:x p)`,
+канонические числа/строки, паттерны (включая `ctor(p ...)`), `variant`/`contract`/`export`/
+`undef` и `when`. Дифф-раннер `tests/selfhost_fmt_diff.py` сравнивает с Rust `brev fmt` на
+12 фикстурах без комментариев `examples/selfhost/fixtures/fmt_*.brev` (106 строк, 2681 байт,
+12/12 побайтово, 0 расхождений, VM == дерево, идемпотентность и сохранность Rust-AST).
+Честные пределы: комментарии и `:any`-аннотации не сохраняются (парсер их не хранит в AST);
+макросы/квазицитата/цитата вне подмножества; новые синтаксические формы и примитивы W10–W11
+не добавляли. Подробности — `docs/SELFHOST.md`.
 
 ## Верификация: эффекты, тотальность, контракты (W4)
 

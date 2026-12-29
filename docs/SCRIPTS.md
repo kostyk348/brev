@@ -16,17 +16,19 @@
 а W9 — **42 кейса** self-hosted парсера подмножества (`examples/tests/selfhost_parser_test.brev`,
 `examples/selfhost/parser.brev`, `examples/selfhost/parse.brev`), W10 — **48 кейсов**
 self-hosted принтера (`examples/tests/selfhost_printer_test.brev`,
-`examples/selfhost/printer.brev`, `examples/selfhost/print.brev`, `tests/selfhost_fmt_diff.py`).
+`examples/selfhost/printer.brev`, `examples/selfhost/print.brev`, `tests/selfhost_fmt_diff.py`);
+W11 расширяет подмножество парсера/принтера (variants/case/contracts/export/undef/is):
+**66** кейсов парсера и **73** кейса принтера.
 
 ```
 brev test examples/tests/scripts_test.brev            # 80 passed
 brev test examples/tests/eikon_scripts_test.brev      # 79 passed
 brev test examples/tests/selfhost_tokenizer_test.brev # 24 passed
-brev test examples/tests/selfhost_parser_test.brev    # 42 passed
-brev test examples/tests/selfhost_printer_test.brev   # 48 passed
+brev test examples/tests/selfhost_parser_test.brev    # 66 passed
+brev test examples/tests/selfhost_printer_test.brev   # 73 passed
 brev test examples/tests/scripts_test.brev --json     # машиночитаемый отчёт
 brev test examples/tests/scripts_test.brev --filter fs_sweep
-cargo build --release && ./target/release/brev test examples/tests/*.brev  # 374 passed (13 файлов)
+cargo build --release && ./target/release/brev test examples/tests/*.brev  # 423 passed (13 файлов)
 ```
 
 ## Сводка
@@ -323,37 +325,42 @@ brev ast examples/fact.brev
 # тот же AST из парсера на BREV (лексер W8 + парсер W9)
 brev run examples/selfhost/parse.brev -- examples/fact.brev
 
-# 42 кейса в языке и дифференциальный раннер (22 файла, 12200 токенов, 0 расхождений,
-# 3 пропуска с причиной: macro/variant/contract; VM == дерево)
+# 66 кейсов в языке и дифференциальный раннер (26 файлов, 18187 токенов, 0 расхождений,
+# 1 пропуск с причиной: macro; VM == дерево)
 brev test examples/tests/selfhost_parser_test.brev
 python3 tests/selfhost_parser_diff.py
 
 # файл вне подмножества — явный отказ Rust-дампа (exit 1)
 brev ast examples/macros.brev   # E-AST: ... outside AST subset: item `macro`
+
+# W11: варианты/case/контракты/export/undef тоже дампируются
+brev ast examples/variants.brev
 ```
 - Подмножество, границы и цифры покрытия — `docs/SELFHOST.md`; новые синтаксические формы
-  и примитивы в W9 не добавлялись. `parser.brev` проходит `check` (57 клауз с `:any`) и
-  разбирает свой исходник в дефолтном бюджете 64 МиБ (минимум 63.46 МиБ) — запас мал, это
-  названная граница; изменяемые буферы/GC всё ещё в списке следующих волн.
+  и примитивы в W9–W11 не добавлялись. `parser.brev` проходит `check` (162 клаузы с `:any`)
+  и разбирает свой исходник в дефолтном бюджете 64 МиБ (минимум ≈55.0 МиБ) и 10M шагов
+  (6.50M VM / 7.62M дерево) — запас есть, но изменяемые буферы/GC всё ещё в списке следующих волн.
 - CLI-тесты `ast` — `crates/brev-cli/tests/ast.rs` (2 теста: s-expr и отказ/exit 2).
 
-### S15. Self-hosted принтер подмножества (W10)
+### S15. Self-hosted принтер подмножества (W10–W11)
 
 ```bash
 # печать канонического исходника из AST (как `brev fmt` на подмножестве)
 brev run examples/selfhost/print.brev -- examples/fact.brev
-# 48 кейсов: точный текст, parse→print→reparse с тем же AST, идемпотентность
+# 73 кейса: точный текст, parse→print→reparse с тем же AST, идемпотентность
 brev test examples/tests/selfhost_printer_test.brev
-# дифф с Rust `brev fmt`: 9 фикстур без комментариев, 88 строк, 2025 байт,
-# 9/9 побайтово, 0 расхождений; VM == дерево; идемпотентность + Rust-AST
+# дифф с Rust `brev fmt`: 12 фикстур без комментариев, 106 строк, 2681 байт,
+# 12/12 побайтово, 0 расхождений; VM == дерево; идемпотентность + Rust-AST
 python3 tests/selfhost_fmt_diff.py
 ```
 - Фикстуры: `examples/selfhost/fixtures/fmt_*.brev` (basics, patterns, pipes, cond, lambda,
-  records, precedence, strings, mixed) — без комментариев, потому что парсер W9 их не хранит.
-- Честные границы: комментарии и аннотации `:any` не сохраняются (на корпусе 24 файлов
-  подмножества принтер совпадает с `brev fmt` в 21/24, остальные 3 — только из-за `:any`);
+  records, precedence, strings, mixed + W11: variants, case, contracts) — без комментариев,
+  потому что парсер W9–W11 их не хранит.
+- Честные границы: комментарии и аннотации `:any` не сохраняются (на корпусе 26 файлов
+  подмножества принтер совпадает с `brev fmt` в 23/26, остальные 3 — только из-за `:any`);
   канонический вид намеренно не сохраняет разбиение строк и нормализует префиксный конвейер
-  в pipe-идиому; полного `fmt`/чекера/VM на BREV по-прежнему нет.
+  в pipe-идиому; макросы/квазицитата/цитата вне подмножества; полного `fmt`/чекера/VM на BREV
+  по-прежнему нет.
 
 ## Фикстуры
 

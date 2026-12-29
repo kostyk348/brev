@@ -1,0 +1,8 @@
+contract clamp needs n >= 0 ensures result >= 1.
+clamp(n) = 1 when n <= 1.
+clamp(n) = n.
+contract sum needs n >= 0 and n is int.
+sum(n) = 0 when n = 0.
+sum(n) = n + sum(n - 1).
+export clamp sum.
+undef old_helper.

@@ -9,14 +9,17 @@
 #   ("bind" NAME BODY)
 #   ("expr" BODY)
 #   ("record" NAME (FIELD...))
+#   ("variant" NAME (("ctor" NAME FIELD...) ...))
+#   ("contract" NAME NEEDS ENSURES)  nil node when a clause is absent
+#   ("export" NAME...) / ("undef" NAME...)
 # Output is canonical BREV source for the documented subset, aligned with the
 # Rust `brev fmt` canonical form: one item per line, no blank lines, minimal
 # parentheses, infix operators restored, `if`/`cond`, `\(x) body`, pipe
 # idiom for map/filter/reduce/join/split on a subject-shaped last argument,
 # canonical numbers/strings.
 # Not preserved (honest limits, docs/SELFHOST.md): comments (the parser does
-# not retain them), `:any` clause annotations, and macros/variants/contracts/
-# quote (outside the parser subset). AST formatting is strict: printing an
+# not retain them), `:any` clause annotations, and macros/quote/quasiquote
+# (outside the parser subset). AST formatting is strict: printing an
 # unknown node tag is an error, never silent garbage.
 
 pr_pipe_heads = list("map" "filter" "reduce" "join" "split").
@@ -76,8 +79,10 @@ pr_prec(nd :any) = pr_prec_form(nd) when pr_tag(nd) = "form".
 pr_prec(nd :any) = 7.
 
 pr_prec_form(nd :any) = 0 when pr_head_is?(nd "cond") and pr_argc(nd) >= 1.
+pr_prec_form(nd :any) = 0 when pr_head_is?(nd "case") and pr_argc(nd) >= 2.
 pr_prec_form(nd :any) = 0 when pr_head_is?(nd "if") and pr_argc(nd) = 3.
 pr_prec_form(nd :any) = 7 when pr_head_is?(nd "lambda") and pr_argc(nd) = 2.
+pr_prec_form(nd :any) = 3 when pr_head_is?(nd "is") and pr_argc(nd) = 2 and pr_tag(nth(nd 3)) = "key".
 pr_prec_form(nd :any) = pr_op_prec(pr_head_name(nd)) when pr_is_infix?(nd).
 pr_prec_form(nd :any) = 6 when pr_is_prefix?(nd).
 pr_prec_form(nd :any) = 1 when pr_is_pipe?(nd).
@@ -97,8 +102,10 @@ pr_text(nd :any) = ":" + nth(nd 1) when pr_tag(nd) = "key".
 pr_text(nd :any) = error("printer: cannot print node tag `" + pr_tag(nd) + "` as an expression").
 
 pr_form_text(nd :any) = pr_cond_text(nd) when pr_head_is?(nd "cond") and pr_argc(nd) >= 1.
+pr_form_text(nd :any) = pr_case_text(nd) when pr_head_is?(nd "case") and pr_argc(nd) >= 2.
 pr_form_text(nd :any) = pr_if_text(nd) when pr_head_is?(nd "if") and pr_argc(nd) = 3.
 pr_form_text(nd :any) = pr_lambda_text(nd) when pr_head_is?(nd "lambda") and pr_argc(nd) = 2.
+pr_form_text(nd :any) = pr_is_text(nd) when pr_head_is?(nd "is") and pr_argc(nd) = 2 and pr_tag(nth(nd 3)) = "key".
 pr_form_text(nd :any) = pr_infix_text(nd) when pr_is_infix?(nd).
 pr_form_text(nd :any) = pr_unary_text(nd) when pr_is_prefix?(nd).
 pr_form_text(nd :any) = pr_pipe_text(nd) when pr_is_pipe?(nd).
@@ -122,6 +129,13 @@ pr_cond_text(nd :any) = pr_cond_pairs(pr_args(nd) 0 "cond").
 pr_cond_pairs(args i acc :any) = pr_cond_pairs(args i + 2 acc + " " + pr_e(nth(args i) 0) + " then " + pr_e(nth(args i + 1) 0)) when i + 1 < len(args).
 pr_cond_pairs(args i acc :any) = pr_cond_pairs(args i + 1 acc + " else " + pr_e(nth(args i) 0)) when i < len(args).
 pr_cond_pairs(args i acc :any) = acc.
+
+pr_case_text(nd :any) = "case " + pr_e(nth(nd 2) 0) + join("" map(pr_case_branch slice(nd 3 len(nd)))).
+pr_case_branch(b :any) = " when " + pr_e(nth(b 2) 0) + " then " + pr_e(nth(b 3) 0) when pr_tag(b) = "case-branch" and nth(b 1) = "when".
+pr_case_branch(b :any) = " else " + pr_e(nth(b 2) 0) when pr_tag(b) = "case-branch" and nth(b 1) = "else".
+pr_case_branch(b :any) = error("printer: malformed case branch").
+
+pr_is_text(nd :any) = pr_e(nth(nd 2) 3) + " is " + nth(nth(nd 3) 1).
 
 pr_pipe_text(nd :any) = pr_pipe_from(pr_head_name(nd) pr_args(nd)).
 pr_pipe_from(head args :any) = pr_subject_text(nth(args len(args) - 1)) + "|" + head + "(" + join(" " map(pr_arg_false slice(args 0 len(args) - 1))) + ")".
@@ -155,7 +169,11 @@ pr_pat(nd :any) = ":" + nth(nd 1) when pr_tag(nd) = "key".
 pr_pat(nd :any) = join(" | " map(pr_pat slice(nd 1 len(nd)))) when pr_tag(nd) = "pat-or".
 pr_pat(nd :any) = "{" + join(" " slice(nd 1 len(nd))) + "}" when pr_tag(nd) = "pat-map".
 pr_pat(nd :any) = pr_pat_list(nth(nd 1) nth(nd 2)) when pr_tag(nd) = "pat-list".
+pr_pat(nd :any) = pr_pat_ctor(nd) when pr_tag(nd) = "pat-ctor".
 pr_pat(nd :any) = error("printer: cannot print node tag `" + pr_tag(nd) + "` as a pattern").
+
+pr_pat_ctor(nd :any) = nth(nd 1) when len(nd) = 2.
+pr_pat_ctor(nd :any) = nth(nd 1) + "(" + join(" " map(pr_pat slice(nd 2 len(nd)))) + ")".
 
 pr_pat_list(el tail :any) = "[" + join(" " map(pr_pat el)) + pr_pat_tail(el tail) + "]".
 pr_pat_tail(el tail :any) = "" when pr_tag(tail) = "nil".
@@ -173,9 +191,22 @@ pr_item(nd :any) = pr_clause_item(nd) when pr_tag(nd) = "clause".
 pr_item(nd :any) = pr_bind_item(nd) when pr_tag(nd) = "bind".
 pr_item(nd :any) = pr_expr_item(nd) when pr_tag(nd) = "expr".
 pr_item(nd :any) = pr_record_item(nd) when pr_tag(nd) = "record".
+pr_item(nd :any) = pr_variant_item(nd) when pr_tag(nd) = "variant".
+pr_item(nd :any) = pr_contract_item(nd) when pr_tag(nd) = "contract".
+pr_item(nd :any) = pr_names_item(nd) when pr_tag(nd) = "export".
+pr_item(nd :any) = pr_names_item(nd) when pr_tag(nd) = "undef".
 pr_item(nd :any) = error("printer: unknown item tag `" + pr_tag(nd) + "`").
 
 pr_record_item(nd :any) = "record " + nth(nd 1) + "(" + join(" " nth(nd 2)) + ").\n".
+pr_variant_item(nd :any) = "variant " + nth(nd 1) + "(" + join(" " map(pr_ctor nth(nd 2))) + ").\n".
+pr_ctor(c :any) = nth(c 1) when len(c) = 2.
+pr_ctor(c :any) = nth(c 1) + "(" + join(" " slice(c 2 len(c))) + ")".
+pr_contract_item(nd :any) = "contract " + nth(nd 1) + pr_needs_text(nth(nd 2)) + pr_ensures_text(nth(nd 3)) + ".\n".
+pr_needs_text(g :any) = "" when pr_tag(g) = "nil".
+pr_needs_text(g :any) = " needs " + pr_e(g 0).
+pr_ensures_text(g :any) = "" when pr_tag(g) = "nil".
+pr_ensures_text(g :any) = " ensures " + pr_e(g 0).
+pr_names_item(nd :any) = pr_tag(nd) + " " + join(" " slice(nd 1 len(nd))) + ".\n".
 
 pr_clause_item(nd :any) = nth(nd 1) + "(" + join(" " map(pr_pat nth(nd 2))) + ") = " + pr_e(nth(nd 4) 0) + pr_guard_text(nth(nd 3)) + ".\n".
 pr_guard_text(g :any) = "" when pr_tag(g) = "nil".

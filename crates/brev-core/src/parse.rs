@@ -449,10 +449,37 @@ fn ast_item(item: &Item) -> Result<String, Error> {
             Ok(format!("(record {} ({}))", name, fields.join(" ")))
         }
         Item::Macro { .. } => Err(ast_err("item `macro`")),
-        Item::Variant { .. } => Err(ast_err("item `variant`")),
-        Item::Contract { .. } => Err(ast_err("item `contract`")),
-        Item::Export { .. } => Err(ast_err("item `export`")),
-        Item::Undef { .. } => Err(ast_err("item `undef`")),
+        Item::Variant { name, ctors, .. } => {
+            let parts: Vec<String> = ctors
+                .iter()
+                .map(|(ctor, fields)| {
+                    if fields.is_empty() {
+                        ctor.to_string()
+                    } else {
+                        format!("{}({})", ctor, fields.join(" "))
+                    }
+                })
+                .collect();
+            Ok(format!("(variant {} ({}))", name, parts.join(" ")))
+        }
+        Item::Contract {
+            name,
+            needs,
+            ensures,
+            ..
+        } => {
+            let n = match needs {
+                Some(v) => ast_expr(v)?,
+                None => "nil".to_string(),
+            };
+            let e = match ensures {
+                Some(v) => ast_expr(v)?,
+                None => "nil".to_string(),
+            };
+            Ok(format!("(contract {} {} {})", name, n, e))
+        }
+        Item::Export { names, .. } => Ok(format!("(export {})", names.join(" "))),
+        Item::Undef { names, .. } => Ok(format!("(undef {})", names.join(" "))),
     }
 }
 
@@ -486,7 +513,13 @@ fn ast_pat(pat: &Pat) -> Result<String, Error> {
             }
             Ok(parts.join(" | "))
         }
-        Pat::Ctor(name, _) => Err(ast_err(format!("constructor pattern `{}`", name))),
+        Pat::Ctor(name, args) => {
+            let mut parts = Vec::new();
+            for a in args {
+                parts.push(ast_pat(a)?);
+            }
+            Ok(format!("{}({})", name, parts.join(" ")))
+        }
     }
 }
 
@@ -558,8 +591,7 @@ fn ast_form(items: &[Val]) -> Result<String, Error> {
     match &**head {
         "quote" => Err(ast_err("quote `'`")),
         "quasiquote" | "unquote" => Err(ast_err("quasiquote `` ` ``")),
-        "case" => Err(ast_err("`case`")),
-        "is" => Err(ast_err("`is` operator")),
+        "case" => ast_case(items),
         "lambda" => {
             if items.len() != 3 {
                 return Err(ast_err("malformed lambda"));
@@ -587,6 +619,52 @@ fn ast_form(items: &[Val]) -> Result<String, Error> {
             }
             Ok(format!("({})", parts.join(" ")))
         }
+    }
+}
+
+/// `case` branches in the AST dump: `(case v (when pat body)... (else body))`.
+/// `pat` is the runtime data shape (`(some x)`, `none`, `_`, literals).
+fn ast_case(items: &[Val]) -> Result<String, Error> {
+    if items.len() < 3 {
+        return Err(ast_err("malformed `case` expression"));
+    }
+    let mut parts = vec!["case".to_string(), ast_expr(&items[1])?];
+    for branch in &items[2..] {
+        let Val::List(bs) = branch else {
+            return Err(ast_err("malformed `case` branch"));
+        };
+        let Some(Val::Sym(kind)) = bs.first() else {
+            return Err(ast_err("malformed `case` branch"));
+        };
+        if &**kind == "when" && bs.len() == 3 {
+            parts.push(format!(
+                "(when {} {})",
+                ast_case_pat(&bs[1])?,
+                ast_expr(&bs[2])?
+            ));
+        } else if &**kind == "else" && bs.len() == 2 {
+            parts.push(format!("(else {})", ast_expr(&bs[1])?));
+        } else {
+            return Err(ast_err("malformed `case` branch"));
+        }
+    }
+    Ok(format!("({})", parts.join(" ")))
+}
+
+fn ast_case_pat(v: &Val) -> Result<String, Error> {
+    match v {
+        Val::Sym(s) => Ok(s.to_string()),
+        Val::List(items) => {
+            let Some(Val::Sym(head)) = items.first() else {
+                return Err(ast_err("malformed `case` pattern"));
+            };
+            let mut parts = vec![head.to_string()];
+            for it in &items[1..] {
+                parts.push(ast_case_pat(it)?);
+            }
+            Ok(format!("({})", parts.join(" ")))
+        }
+        other => ast_atom(other),
     }
 }
 
@@ -2852,6 +2930,35 @@ mod tests {
             .expect_err("macro")
             .msg
             .contains("outside AST subset"));
+    }
+
+    #[test]
+    fn ast_dump_covers_w11_variants_case_contracts_exports() {
+        let src = "variant Opt(some(x) none).\n\
+                   contract f needs n >= 0 and n is int ensures result >= 1.\n\
+                   export f g.\n\
+                   undef h.\n\
+                   unwrap(v) = case v when some(x) then x when none then 0 else -1.\n\
+                   is_some(some(_)) = true.\n";
+        let dump = ast_dump(src).expect("ast");
+        assert_eq!(
+            dump,
+            "(variant Opt (some(x) none))\n\
+             (contract f (and (>= n 0) (is n :int)) (>= result 1))\n\
+             (export f g)\n\
+             (undef h)\n\
+             (clause unwrap (v) nil (case v (when (some x) x) (when none 0) (else (- 1))))\n\
+             (clause is_some (some(_)) nil true)"
+        );
+        // Contracts with one side absent print `nil` in the missing slot.
+        assert_eq!(
+            ast_dump("contract h needs x > 0.").expect("contract"),
+            "(contract h (> x 0) nil)"
+        );
+        assert_eq!(
+            ast_dump("contract h ensures result > 0.").expect("contract"),
+            "(contract h nil (> result 0))"
+        );
     }
 
     // ——— макросы: шаблон и `,подстановка` ———

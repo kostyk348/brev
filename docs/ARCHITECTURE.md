@@ -236,12 +236,12 @@ Brev **однопоточный**: нитей, каналов, async-задач 
 3. `eval` детерминирован при одинаковых fuel/caps/аргументах.
 4. Порядок обхода фиксирован (индекс, не хеш): одинаковый ввод → одинаковый вывод.
 
-## Self-hosting (W8–W10)
+## Self-hosting (W8–W11)
 
-`examples/selfhost/tokenizer.brev` (W8) повторяет Rust-лексер (`tokenize(src)` — поток
-`{kind lexeme line}`, `tokenize_json`), `examples/selfhost/parser.brev` (W9) разбирает
+`examples/selfhost/tokenizer.brev` (W8/W11) повторяет Rust-лексер (`tokenize(src)` — поток
+`{kind lexeme line}`, `tokenize_json`), `examples/selfhost/parser.brev` (W9–W11) разбирает
 подмножество синтаксиса в tagged-list AST, `ast_program_text` печатает его как s-expr,
-`examples/selfhost/printer.brev` (W10) печатает тот же AST обратно в канонический исходник
+`examples/selfhost/printer.brev` (W10–W11) печатает тот же AST обратно в канонический исходник
 (`print_program(ast)`, `print_expr(nd)`), согласованный с Rust `brev fmt`;
 эталон в Rust — `parse::ast_dump` (`brev ast FILE`) и `fmt::format_program` (`brev fmt`),
 дифф-раннеры — `tests/selfhost_diff.py`, `tests/selfhost_parser_diff.py` и
@@ -251,7 +251,11 @@ Brev **однопоточный**: нитей, каналов, async-задач 
 байткод→дерево: только `ErrKind::Unbound` и под `Vm.in_fallback`, иначе настоящая `error(...)`
 на глубине d откатывалась на каждом уровне (2^d шагов → `E-FUEL` вместо `E-RUNTIME`).
 W10 не добавляла синтаксических форм/примитивов и не сохраняет комментарии/`:any` (их нет
-в AST W9); полного `fmt`, чекера и VM на BREV по-прежнему нет.
+в AST). W11 расширила подмножество на `variant`, конструкторные паттерны, `case`,
+`contract needs/ensures`, `export`/`undef`, `is`; оптимизировала токенизатор (чанки 96,
+кэш `mode`/`cur`) и горячие lookup-функции парсера, а также исправила списание бюджета
+аллокаций за read-only `get`/`nth`/предикаты (`charges_result` в `eval.rs`). Полного `fmt`,
+чекера и VM на BREV по-прежнему нет.
 
 ## Известные пробелы M0–M1 (честно)
 
