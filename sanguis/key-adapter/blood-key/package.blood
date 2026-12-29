@@ -1,0 +1,7 @@
+Package {
+    name: "sanguis_key_adapter"
+    version: "0.1.0"
+    entry: "sanguis_key_adapter.main"
+    deps: [Dep { name: "vt", source: .Blood }]
+    ffi: Ffi { symbols: ["malloc", "free", "sanguis_*"] }
+}

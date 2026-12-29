@@ -1,0 +1,16 @@
+[package]
+name = "sanguis-key-adapter"
+version = "0.1.0"
+edition = "2021"
+description = "Sanguis-5 key-adapter pilot: winit-like key vectors -> pkg/vt encode_key (Blood cdylib)"
+publish = false
+
+# Standalone crate: keep it out of the brev workspace at the repo root.
+[workspace]
+
+[[bin]]
+name = "sanguis-key-adapter"
+path = "src/main.rs"
+
+# Zero external crates: std only, linked against libsanguiskeyadapter.so via build.rs.
+[dependencies]

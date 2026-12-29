@@ -1,0 +1,92 @@
+{
+  "classes": {
+    "tadterm-api-no-super": {
+      "kind": "adapter norm: super support",
+      "why": "tadterm::keys::encode_key_ex has no super parameter; the adapter forwards super to vt.KeyMods.super_key (Kitty mods +8, xterm mods +8, modifyOtherKeys Other/All). Mismatches are vectors where super changes the bytes (legacy super+ctrl unmapped, kitty CSI-u/report_all)."
+    },
+    "legacy-fkeys-dropped": {
+      "kind": "adapter norm: legacy F-keys encoded",
+      "why": "pkg/vt encodes F1..F12 in legacy mode (SS3 OP..OS / CSI 15~..24~ with modifiers); tadterm encode_key returns None for F1..F12 when kitty_flags==0."
+    },
+    "legacy-modified-nav": {
+      "kind": "adapter norm: legacy modified arrows/nav",
+      "why": "pkg/vt emits xterm modifier forms (CSI 1;2A, CSI 3;5~, CSI 1;3H ...); tadterm ignores Shift/Ctrl on named arrows/nav (Alt only prefixes ESC)."
+    },
+    "legacy-shift-tab": {
+      "kind": "adapter norm: legacy Shift+Tab backtab",
+      "why": "pkg/vt sends CSI Z for Shift+Tab; tadterm sends TAB."
+    },
+    "legacy-ctrl-backspace": {
+      "kind": "adapter norm: legacy Ctrl+Backspace 0x08",
+      "why": "pkg/vt sends 0x08 for Ctrl+Backspace (no Alt); tadterm sends DEL 0x7f."
+    },
+    "legacy-ctrl-unmapped": {
+      "kind": "adapter norm: Ctrl+non-control key falls back to text",
+      "why": "For Ctrl+1/Ctrl+-/Ctrl+Space etc. pkg/vt finds no control code and falls back to the printable text; tadterm returns None (key lost). Product may prefer either, but a dropped key is a bug."
+    },
+    "legacy-repeat-dropped": {
+      "kind": "adapter norm: legacy repeat encoded, release dropped",
+      "why": "pkg/vt legacy path drops Release but encodes Repeat as a normal press; tadterm drops both repeat and release when kitty_flags==0."
+    },
+    "kitty-mods-dropped": {
+      "kind": "adapter norm: kitty fallback preserves Ctrl/Alt",
+      "why": "With kitty_flags set but neither DISAMBIGUATE nor REPORT_ALL (bits 2/4/16), tadterm falls back to encode_key(..., false, false, ...) and loses Ctrl/Alt; pkg/vt preserves them (control bytes, ESC prefix, CSI 32;3u ...)."
+    },
+    "kitty-uppercase-key-code": {
+      "kind": "adapter norm: kitty base key code lowercased",
+      "why": "pkg/vt normalises ASCII uppercase key codepoints to their lowercase base in CSI-u (A+ctrl -> CSI 97;5u); tadterm sends the winit logical codepoint 65. The adapter passes the codepoint unchanged and relies on pkg/vt."
+    },
+    "kitty-alternate-keys": {
+      "kind": "adapter norm: kitty ALTERNATE_KEYS (bit 2)",
+      "why": "With REPORT_ALL|ALTERNATE_KEYS pkg/vt adds the shifted-key field (CSI 97:65;2u); tadterm (post-S7) emits CSI 97;2u. With ALTERNATE_KEYS alone tadterm forces CSI-u with :shifted while pkg/vt stays legacy (the kitty rule: alternate fields only on CSI-u paths)."
+    },
+    "kitty-report-text": {
+      "kind": "adapter norm: kitty REPORT_TEXT (bit 4)",
+      "why": "pkg/vt appends the text codepoints (CSI 97;;97u); tadterm ignores bit 4 (flags capped to bits 0..3)."
+    },
+    "kitty-report-all-nav": {
+      "kind": "adapter norm: kitty REPORT_ALL keeps legacy nav/F forms",
+      "why": "With REPORT_ALL tadterm emits Kitty PUA CSI-u codes for arrows/nav/F-keys (CSI 57352u); pkg/vt emits legacy CSI forms with modifiers (CSI A, CSI 1;2A, CSI 15~)."
+    },
+    "kitty-fkey-plain": {
+      "kind": "adapter norm: kitty plain F-key CSI P..",
+      "why": "With any kitty flag, plain F1..F4 are CSI P/Q/R/S in pkg/vt; tadterm emits SS3 OP/OQ/OR/OS."
+    },
+    "kitty-disambig-special": {
+      "kind": "adapter norm: kitty DISAMBIGUATE unmodified specials",
+      "why": "With DISAMBIGUATE but no REPORT_ALL, unmodified Enter/Tab/Backspace stay legacy CR/TAB/DEL in pkg/vt; tadterm emits CSI 13u/9u/127u."
+    },
+    "kitty-events-modified-special": {
+      "kind": "adapter norm: kitty EVENT_TYPES modified specials",
+      "why": "With EVENT_TYPES (no DISAMBIGUATE), pkg/vt upgrades modified Enter/Tab/Backspace to CSI-u (CSI 13;2u); tadterm leaves legacy CR."
+    },
+    "kitty-disambig-shifted-space": {
+      "kind": "semantic decision: DISAMBIGUATE + Shift+Space",
+      "why": "pkg/vt keeps legacy space text for Shift+Space under DISAMBIGUATE (shift alone does not trigger CSI-u); tadterm emits CSI 32;2u. Needs an explicit choice; pkg/vt matches its encode tests."
+    },
+    "kitty-events-unmodified-special": {
+      "kind": "semantic decision: EVENT_TYPES unmodified Enter repeat/release",
+      "why": "With EVENT_TYPES alone, pkg/vt keeps legacy CR on unmodified Enter repeat and drops release; tadterm emits CSI 13;1:2u / 13;1:3u. pkg/vt gating treats unmodified specials as legacy; could be raised upstream if kitty spec strictness matters."
+    },
+    "multichar-text-bypass": {
+      "kind": "semantic decision: multi-scalar/IME text bypass",
+      "why": "For multi-scalar winit text or logical key (IME commit, paste-like), tadterm forwards the text bytes; pkg/vt takes Key.Char(first) and emits CSI-u under REPORT_ALL. A real adapter should route IME commits to the text/commit path before key encoding."
+    },
+    "legacy-ctrl-cyrillic": {
+      "kind": "semantic decision: Cyrillic Ctrl mapping",
+      "why": "tadterm maps Cyrillic letters to 0x01..0x1a by alphabet index (Ctrl+ж -> 0x07); pkg/vt has only ASCII control code mapping and falls back to the UTF-8 text (no 0x07). If Cyrillic Ctrl combos are required, the adapter must pre-map them or a pkg/vt change is needed."
+    },
+    "text-none-fallback": {
+      "kind": "semantic decision: text=None on Character",
+      "why": "When winit reports text=None for a Character key (dead key / composing), pkg/vt falls back to the key codepoint; tadterm returns None (drops the key). Adapter may suppress or pass through depending on compose state."
+    },
+    "tadterm-mode-api": {
+      "kind": "adapter norm/ext: newline_mode, modifyOtherKeys, option_as_alt",
+      "why": "tadterm encode_key_ex receives no mode snapshot; the adapter feeds pkg/vt Modes.newline_mode (LNM -> CRLF), modify_other_keys (Off/Other/All -> CSI 27;mods;code~) and OptionAsAlt side (Left/Right/Both/None). Differences are new modes, not bugs."
+    },
+    "tadterm-no-layout-fields": {
+      "kind": "adapter norm/ext: shifted_key/base_layout_key",
+      "why": "The adapter can forward winit physical-key layout data (shifted_key/base_layout_key) so pkg/vt emits CSI 97:65:97;2u; tadterm's API has no such parameters."
+    }
+  }
+}

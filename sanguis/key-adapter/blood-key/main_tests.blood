@@ -1,0 +1,72 @@
+/// Fixed-case tests for the extended Blood key-adapter wrapper.
+namespace sanguis_key_adapter
+
+fn av(id: str, key: str, mods: str, kitty: u64, event: str) -> AdapterVec {
+    AdapterVec { id: id.clone(), key: key.clone(), mods: mods.clone(), kitty_flags: kitty, event: event.clone() }
+}
+
+test "char:<cp> keys, text and super modifier" {
+    let v = av("a", "char:97", "none", 0u64, "press")
+    v.text = "a"
+    assert encode_vector(v).hex == "61"
+    let sup = av("sup", "char:97", "super+ctrl", 8u64, "press")
+    sup.text = "a"
+    assert encode_vector(sup).hex == "1b5b39373b313375"
+    let cyr = av("cyr", "char:1078", "none", 0u64, "press")
+    cyr.text = "ж"
+    assert encode_vector(cyr).hex == "d0b6"
+}
+
+test "named space maps to Char(32), legacy and kitty" {
+    let sp = av("sp", "space", "none", 0u64, "press")
+    sp.text = " "
+    assert encode_vector(sp).hex == "20"
+    let sp2 = av("sp2", "space", "none", 0u64, "press")
+    sp2.text = ""
+    assert encode_vector(sp2).hex == "20"
+    let spc = av("spc", "space", "ctrl", 2u64, "press")
+    spc.text = " "
+    assert encode_vector(spc).hex == "1b5b33323b3575"
+}
+
+test "newline_mode, modify_other_keys, option_as_alt" {
+    let nl = av("enter_nl", "enter", "none", 0u64, "press")
+    nl.newline_mode = true
+    nl.app_cursor = true
+    assert encode_vector(nl).hex == "0d0a"
+    let mok = av("enter_mok", "enter", "ctrl", 0u64, "press")
+    mok.modify_other_keys = 2u64
+    assert encode_vector(mok).hex == "1b5b32373b353b31337e"
+    let alt = av("alt_a", "char:97", "alt", 0u64, "press")
+    alt.text = "a"
+    alt.option_as_alt = "both"
+    assert encode_vector(alt).hex == "1b61"
+    let alt_none = av("alt_none", "char:97", "alt", 0u64, "press")
+    alt_none.text = "a"
+    alt_none.option_as_alt = "none"
+    assert encode_vector(alt_none).hex == "61"
+}
+
+test "shifted/base layout fields take effect with alternate_keys" {
+    let v = av("altkeys", "char:97", "shift", 12u64, "press")
+    v.text = "A"
+    assert encode_vector(v).hex == "1b5b39373a36353b3275"
+    let b = av("altkeys_base", "char:97", "ctrl+shift", 12u64, "press")
+    b.text = "A"
+    b.shifted_key = 65u64
+    b.base_layout_key = 97u64
+    assert encode_vector(b).hex == "1b5b39373a36353a39373b3675"
+    assert opt_u32(0u64).is_none()
+    assert opt_u32(65u64).is_some()
+}
+
+test "jsonl parser decodes extended schema" {
+    let text = "{\"id\":\"x1\",\"key\":\"char:97\",\"text\":\"a\",\"mods\":\"super\",\"kitty_flags\":8,\"event\":\"press\",\"newline_mode\":true,\"modify_other_keys\":1,\"option_as_alt\":\"left\",\"shifted_key\":65,\"base_layout_key\":97}\n"
+    let vs = parse_vectors(text) ?? []
+    assert vs.len() == 1u64
+    assert vs[0].newline_mode
+    assert vs[0].modify_other_keys == 1u64
+    assert vs[0].shifted_key == 65u64
+    assert vs[0].option_as_alt == "left"
+    assert encode_vector(vs[0]).hex.len() > 0u64
+}

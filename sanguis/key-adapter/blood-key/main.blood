@@ -1,0 +1,287 @@
+/// sanguis_key_adapter — Blood side of the Sanguis-5 winit→pkg/vt key-adapter
+/// pilot. Same encoder as `sanguis/key-encode` (vt.encode_key_into) but with
+/// the extended adapter-vector schema:
+///
+///   {id, key, text, mods, kitty_flags, event, app_cursor, newline_mode,
+///    modify_other_keys, option_as_alt, shifted_key, base_layout_key}
+///
+/// `key` is a named key (`enter tab esc backspace delete insert home end pageup
+/// pagedown up down left right f1..f12 space`) or `char:<codepoint>` for any
+/// single Unicode scalar (letters, punctuation, uppercase, Cyrillic, …).
+/// `mods` is a `+`-joined subset of `shift ctrl alt super` (or `none`).
+/// `text` is the winit `KeyEvent.text` string ("" when None); `shifted_key` and
+/// `base_layout_key` are 0 when absent (winit physical-key layout data).
+/// `modify_other_keys` is 0=off, 1=Other, 2=All. `option_as_alt` is
+/// `none|left|right|both` (adapter default: both, the Linux Alt-as-Meta norm).
+///
+/// Two front ends share the same `encode_vector`:
+///   * CLI: reads JSONL vectors (file arg or stdin), prints `{id,hex}` per line.
+///   * cdylib C ABI (`@export`):
+///       uint32_t sanguis_abi_version(void);
+///       Buf      sanguis_encode_key(const uint8_t *vec_json, size_t len);
+///       void     sanguis_free(uint8_t *ptr, uint64_t len);
+///     used by the Rust adapter crate for the FFI parity run + per-call bench.
+namespace sanguis_key_adapter
+
+@derive(std.Json)
+pub struct AdapterVec {
+    pub id: str
+    pub key: str
+    pub text: str = ""
+    pub mods: str = "none"
+    pub kitty_flags: u64 = 0
+    pub event: str = "press"
+    pub app_cursor: bool = false
+    pub newline_mode: bool = false
+    pub modify_other_keys: u64 = 0
+    pub option_as_alt: str = "both"
+    pub shifted_key: u64 = 0
+    pub base_layout_key: u64 = 0
+}
+
+@derive(std.Json)
+pub struct KeyOut {
+    pub id: str
+    pub hex: str
+}
+
+/// C ABI return shape: owned buffer (libc malloc) + byte length.
+@repr(C)
+pub struct Buf {
+    pub ptr: std.ffi.MutPtr<u8>
+    pub len: u64
+}
+
+extern service CHeap {
+    fn malloc(n: u64) -> std.ffi.MutPtr<u8> = "malloc"
+    fn free(p: std.ffi.MutPtr<u8>) = "free"
+}
+
+pub fn hex_bytes(data: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(data.len() * 2u64)
+    let i = 0u64
+    while i < data.len() {
+        let v = data[i]
+        b.push_byte(std.enc.hex_digit_lower(v.to_u64() >> 4u64))
+        b.push_byte(std.enc.hex_digit_lower(v.to_u64() & 15u64))
+        i += 1u64
+    }
+    b.to_str() ?? ""
+}
+
+pub fn map_key(k: str) -> vt.Key {
+    if k.starts_with("char:") {
+        let cp = std.num.parse_u64(k[5u64..k.len()]) ?? 0u64
+        return .Char(cp.to_u32())
+    }
+    match k {
+        "enter" => .Enter,
+        "tab" => .Tab,
+        "esc" => .Escape,
+        "backspace" => .Backspace,
+        "delete" => .Delete,
+        "insert" => .Insert,
+        "home" => .Home,
+        "end" => .End,
+        "pageup" => .PageUp,
+        "pagedown" => .PageDown,
+        "up" => .Up,
+        "down" => .Down,
+        "left" => .Left,
+        "right" => .Right,
+        "space" => .Char(32u32),
+        "f1" => .F(1u8),
+        "f2" => .F(2u8),
+        "f3" => .F(3u8),
+        "f4" => .F(4u8),
+        "f5" => .F(5u8),
+        "f6" => .F(6u8),
+        "f7" => .F(7u8),
+        "f8" => .F(8u8),
+        "f9" => .F(9u8),
+        "f10" => .F(10u8),
+        "f11" => .F(11u8),
+        "f12" => .F(12u8),
+        _ => .Char(0u32),
+    }
+}
+
+pub fn map_mods(spec: str) -> vt.KeyMods {
+    let m = vt.KeyMods.none()
+    if spec == "none" || spec.len() == 0u64 {
+        return m
+    }
+    for part in std.text.split(spec, "+") {
+        match part {
+            "shift" => { m.shift = true }
+            "ctrl" => { m.ctrl = true }
+            "alt" => { m.alt = true }
+            "super" => { m.super_key = true }
+            _ => {}
+        }
+    }
+    m
+}
+
+pub fn map_action(ev: str) -> vt.KeyAction {
+    match ev {
+        "repeat" => .Repeat,
+        "release" => .Release,
+        _ => .Press,
+    }
+}
+
+pub fn map_option_as_alt(s: str) -> vt.OptionAsAlt {
+    match s {
+        "none" => .None,
+        "left" => .Left,
+        "right" => .Right,
+        _ => .Both,
+    }
+}
+
+pub fn opt_u32(v: u64) -> Option<u32> {
+    if v == 0u64 { Option<u32>.None } else { .Some(v.to_u32()) }
+}
+
+/// Terminal mode snapshot: Modes.default() with app_cursor / newline_mode /
+/// modify_other_keys toggled through the public Terminal feed API (Modes has
+/// private fields, so an external package cannot build a struct literal).
+pub fn modes_for(v: AdapterVec) -> vt.Modes {
+    let t = vt.Terminal.new(1u64, 1u64)
+    if v.app_cursor {
+        t.feed_str("\x1b[?1h")
+    }
+    if v.newline_mode {
+        t.feed_str("\x1b[20h")
+    }
+    if v.modify_other_keys == 1u64 {
+        t.feed_str("\x1b[>4;1m")
+    } else if v.modify_other_keys == 2u64 {
+        t.feed_str("\x1b[>4;2m")
+    } else {
+    }
+    t.modes()
+}
+
+pub fn encode_vector(v: AdapterVec) -> KeyOut {
+    let ev = vt.KeyEvent {
+        key: map_key(v.key),
+        mods: map_mods(v.mods),
+        action: map_action(v.event),
+        text: v.text.clone(),
+        shifted_key: opt_u32(v.shifted_key),
+        base_layout_key: opt_u32(v.base_layout_key),
+    }
+    let config = vt.KeyEncodeConfig {
+        modes: modes_for(v),
+        kitty: vt.KittyFlags.from_bits((v.kitty_flags & 31u64).to_u8()),
+        option_as_alt: map_option_as_alt(v.option_as_alt),
+    }
+    let out = std.bytes.Bytes.new()
+    vt.encode_key_into(ev, config, mut out)
+    KeyOut { id: v.id.clone(), hex: hex_bytes(out.view_of()) }
+}
+
+pub fn parse_vectors(text: str) -> Vec<AdapterVec> fails { std.json.Bad } {
+    let out = Vec.new<AdapterVec>()
+    for line in std.text.lines(text) {
+        if line.len() == 0u64 {
+            continue
+        }
+        let v = std.json.decode<AdapterVec>(line)?
+        out.push(v)
+    }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let arg = std.sys.Env.arg(0)
+    let path = match arg {
+        .Some(p) => p,
+        .None => "-",
+    }
+    try {
+        let text = if path == "-" {
+            let bytes = std.sys.Stdio.read_all_bytes(64u64 * 1024u64 * 1024u64)?
+            bytes.to_str() ?? ""
+        } else {
+            std.sys.Fs.read_text(path)?
+        }
+        let vecs = parse_vectors(text)?
+        let out = ""
+        for v in vecs {
+            let r = encode_vector(v)
+            out.push("${std.json.encode(r)}\n")
+        }
+        std.sys.Stdio.write_out(out)?
+        0
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("sanguis-key-adapter: cannot read $path")
+            1
+        }
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("sanguis-key-adapter: bad JSON vector in $path")
+            1
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("sanguis-key-adapter: $path is not valid UTF-8")
+            1
+        }
+    }
+}
+
+/// Copy `data` into a libc-malloc'd NUL-terminated buffer.
+fn alloc_copy(data: [u8]) -> Buf needs { CHeap, std.Unsafe } {
+    let p = CHeap.malloc(data.len() + 1u64)
+    if p.is_null() {
+        return Buf { ptr: p, len: 0u64 }
+    }
+    let i = 0u64
+    while i < data.len() {
+        p.write_at(i, data[i])
+        i += 1u64
+    }
+    p.write_at(data.len(), 0u8)
+    Buf { ptr: p, len: data.len() }
+}
+
+fn null_buf() -> Buf {
+    Buf { ptr: std.ffi.MutPtr.null<u8>(), len: 0u64 }
+}
+
+@export("sanguis_abi_version")
+pub fn sanguis_abi_version() -> u32 {
+    1u32
+}
+
+/// One adapter vector JSON object -> lowercase hex bytes in a malloc'd buffer.
+/// Returns {NULL, 0} on malformed input; free with sanguis_key_adapter_free.
+@export("sanguis_encode_key")
+pub fn sanguis_encode_key(vec_json: [u8]) -> Buf {
+    provide { sanguis_key_adapter.CHeap, std.Unsafe } {
+        let parsed = try {
+            let text = std.text.from_utf8_slice(vec_json)?
+            let v = std.json.decode<AdapterVec>(text)?
+            let r = encode_vector(v)
+            let bytes = std.bytes.of_str(r.hex)
+            alloc_copy(bytes.view_of())
+        } catch {
+            std.Malformed { .. } => null_buf(),
+            std.json.Bad { .. } => null_buf(),
+        }
+        parsed
+    }
+}
+
+/// Release a buffer returned by sanguis_encode_key.
+@export("sanguis_key_adapter_free")
+pub fn sanguis_key_adapter_free(ptr: std.ffi.MutPtr<u8>, len: u64) {
+    provide { sanguis_key_adapter.CHeap } {
+        if !ptr.is_null() {
+            let _ = len
+            CHeap.free(ptr)
+        }
+    }
+}

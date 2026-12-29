@@ -11,7 +11,7 @@ dependencies = [
 
 [[package]]
 name = "tadd-vt"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "unicode-segmentation",
  "unicode-width",

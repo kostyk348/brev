@@ -34,7 +34,7 @@
     },
     "kitty-alternate-keys": {
       "kind": "kitty ALTERNATE_KEYS (bit 2) semantics differ",
-      "why": "pkg/vt only adds the shifted-key field (97:65) when CSI-u is already triggered (e.g. REPORT_ALL|ALTERNATE_KEYS -> '\\x1b[97:65;2u'); with ALTERNATE_KEYS alone pkg/vt stays legacy ('a'/'A'/' '). S7-B's tadterm patch makes bit2 alone force CSI-u ('\\x1b[97;2u', '\\x1b[65;2u', '\\x1b[32;2u') and emits no shifted-key field when combined with REPORT_ALL ('\\x1b[97;2u')."
+      "why": "After S7 (tadd 1099118) tadterm handles bit 2 on Shift+ASCII letters, so 3 of the original 5 vectors now match (remaining 2). Remaining diffs: with ALTERNATE_KEYS alone (4) tadterm forces CSI-u with shifted field ('\\x1b[97:65;2u') while pkg/vt stays legacy ('A'/'a'/' '); with REPORT_ALL|ALTERNATE_KEYS (12) tadterm emits CSI 97;2u without the shifted field while pkg/vt emits '\\x1b[97:65;2u'. pkg/vt only adds shifted/base fields when CSI-u is already triggered."
     },
     "kitty-report-all-nav": {
       "kind": "kitty REPORT_ALL: PUA CSI-u vs legacy arrow/F forms",
