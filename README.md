@@ -1,4 +1,8 @@
-<div align="center">
+<p align="center"><img src="docs/icon.svg" width="88" height="88" alt="brev icon"></p>
+
+<p align="center"><img src="docs/banner.svg" alt="brev" width="100%"></p>
+
+<p align="center"><img src="docs/badge-rust.svg" alt="rust 0.27.0"> <img src="docs/badge-version.svg" alt="version 0.27.0"> <img src="docs/badge-license.svg" alt="MITPA-1.3"> <img src="docs/badge-tests.svg" alt="tests 254 passing"> <img src="docs/badge-stack.svg" alt="zero deps"></p>
 
 # BREV
 
